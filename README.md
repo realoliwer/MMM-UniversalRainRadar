@@ -187,6 +187,12 @@ node --run test    # Node built-in test runner + Ajv schema validation
 
 ---
 
+## Note on Development
+
+Large parts of this module were developed with AI assistance and manually reviewed and tested against the live radar services.
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
