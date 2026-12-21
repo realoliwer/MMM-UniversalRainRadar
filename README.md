@@ -1,20 +1,20 @@
 # MMM-UniversalRainRadar
 
-A **zero-config, worldwide Rain & Snow Radar** module for [MagicMirror²](https://magicmirror.builders/) with **real forecast nowcasting everywhere** — built with **zero runtime dependencies**, **zero external CDNs**, and **zero API keys**.
+A worldwide rain and snow radar module for [MagicMirror²](https://magicmirror.builders/) that shows recent precipitation along with an animated short-term forecast.
 
-Inspired by and engineered on the same Raspberry-Pi-optimized architecture as [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), `MMM-UniversalRainRadar` automatically routes your GPS coordinates to the best free, forecast-capable meteorological radar provider for your region — or lets you choose any provider manually via `config.js`.
+Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it automatically picks a suitable free weather radar service for your coordinates — or lets you choose one manually in `config.js`. No API keys or extra packages are required.
 
 ---
 
-## Highlights
+## Features
 
-- **100% Forecast-Capable (No Past-Only Providers):** Every single built-in radar provider delivers both recent radar history **and** animated precipitation forecast/nowcast frames on the map.
-- **Zero API Keys & Zero Runtime Dependencies:** Just clone the repository — no `npm install`, no Leaflet/OpenLayers, no `cdn.jsdelivr.net`, no API sign-ups.
-- **Automatic Geo-Routing + Manual Provider Selection:** Works out of the box anywhere on Earth (`provider: "auto"`), or force any specific provider via `provider: "dwd" | "geosphere" | "knmi" | "metno" | "eccc" | "iem" | "jma" | "librewxr" | "metno-global"`.
-- **Worldwide Smart Auto-Hide, Dynamic Sparkline & Countdown:** Uses native raw radar grids in DWD coverage and pairs all other providers with free, keyless [Open-Meteo](https://open-meteo.com/) point forecasts so `alwaysVisible: false`, radar-horizon-matched intensity bar charts, rain/snow/sleet/hail detection, and `displayMode: "chartOnly"` work reliably everywhere on Earth.
-- **36 Built-In Languages:** Covers Europe, the Americas, Asia, Oceania, and the Middle East (`ar`, `bg`, `cs`, `da`, `de`, `el`, `en`, `es`, `et`, `fi`, `fr`, `hi`, `hr`, `hu`, `id`, `is`, `it`, `ja`, `ko`, `lt`, `lv`, `nb`, `nl`, `pl`, `pt`, `ro`, `ru`, `sk`, `sl`, `sv`, `th`, `tr`, `uk`, `vi`, `zh-cn`, `zh-tw`).
-- **Raspberry Pi & PIR-Friendly:** Drift-compensated FPS timer (`animationFps`), GPU-friendly Canvas rendering (advection morphing for DWD, smooth crossfade for WMS/tile providers), CSS `contain: layout style paint`, and automatic 0%-GPU pause on `USER_PRESENCE`, `SCREEN_OFF`, `MONITOR_OFF`, `MONITOR_STATUS`, and `visibilitychange`.
-- **Secure Backend Caching & Rate-Limit Protection:** All upstream WMS/tile requests are fetched, validated, rate-limited, and cached in `node_helper.js` and served via a token-only local route (zero CORS issues, zero SSRF surface, strict 1 req/s throttling for KNMI).
+- **Radar + short-term forecast everywhere:** All built-in weather services provide both recent precipitation and an animated forecast on the map (typically 1–2 hours ahead).
+- **No API keys, no extra install:** Just clone the repository and enter your coordinates. No account sign-ups and no `npm install` needed.
+- **Automatic region selection:** Uses a local weather service where available (such as DWD, GeoSphere Austria, KNMI, MET Norway, ECCC, IEM, or JMA) and falls back to global coverage elsewhere. You can also select a specific provider manually.
+- **Auto-hide, forecast chart & countdown:** Can stay hidden while it is dry and appear automatically when rain or snow approaches, with a compact precipitation bar chart and countdown. Also supports a chart-only mode without a map.
+- **Dark & bright mode:** Suitable for dark two-way mirrors as well as bright dashboards, with configurable legend placement and automatic layout scaling for narrow columns.
+- **36 languages included:** Follows your MagicMirror² language setting automatically or can be configured per instance.
+- **Light on resources:** Designed to run smoothly on a Raspberry Pi and pauses animations automatically when the screen or PIR sensor turns off.
 
 ---
 
@@ -22,15 +22,15 @@ Inspired by and engineered on the same Raspberry-Pi-optimized architecture as [M
 
 | Provider ID | Agency / Service | Auto-Routed Region | Map Forecast Horizon | Notes |
 |---|---|---|---|---|
-| `dwd` | **DWD / Bright Sky** | Germany, Switzerland, Liechtenstein, Czechia, Luxembourg, Eastern France, Western Poland | `+120 min` (5 min) | Raw 1×1 km grid, smooth advection morphing, official DWD weather alerts |
-| `geosphere` | **GeoSphere Austria (INCA)** | Austria, Slovenia, Western Slovakia (Bratislava), Northern Croatia (Zagreb), Western Hungary, South Tyrol / NE Italy | `+120 min` (15 min; up to `+180 min`) | Official 1×1 km raw numeric INCA nowcast grid (`latlon`), smooth advection morphing (CC BY 4.0) |
-| `knmi` | **KNMI ADAGUC WMS** | Netherlands & Belgium core (`lon ≤ 6.0°E`) | `+120 min` (10–15 min) | Smooth bilinear WMS + strict 1 req/s backend queue + LRU frame cache |
-| `metno` | **MET Norway / Yr** | Scandinavia / Nordics (NO, SE, FI, DK) | `+115 min` (5 min) | Official Yr observations + nowcast decoded to numeric mm/h with DWD-grade advection (CC BY 4.0) |
-| `eccc` | **ECCC MSC GeoMet** | Canada (separated via US/CA border curve) | `+72 min` (6 min) | 1 km radar + extrapolation; auto-switches rain/snow layer |
-| `iem` | **IEM NEXRAD + HRRR** | USA (CONUS) | `+120 min` (15 min HRRR) | Dynamic `model_init_utc` alignment + NEXRAD fallback |
-| `jma` | **JMA Bosai Nowcast** | Japan | `+60 min` (5 min) | High-resolution Japan nowcast tiles up to zoom 10 |
-| `librewxr` | **LibreWXR** | Worldwide fallback (UK, IE, FR, ES, PT, IT, Baltics, AU, BR, …) | `+60 min` (10 min) | Raw dBZ (`scheme=0`) decoded to mm/h with DWD-grade advection & radar-synced sparkline; supports `customApiUrl` |
-| `metno-global` | **MET Norway Global** | Worldwide resilience fallback / manual | `+3h+` (1h) | Official MET Norway global precipitation forecast backup |
+| `dwd` | **DWD / Bright Sky** | Germany, Switzerland, Liechtenstein, Czechia, Luxembourg, Eastern France, Western Poland | `+120 min` (5 min) | 1×1 km radar grid, smooth animation, official DWD weather warnings |
+| `geosphere` | **GeoSphere Austria (INCA)** | Austria, Slovenia, Western Slovakia (Bratislava), Northern Croatia (Zagreb), Western Hungary, South Tyrol / NE Italy | `+120 min` (15 min; up to `+180 min`) | 1×1 km INCA nowcast grid, smooth animation (CC BY 4.0) |
+| `knmi` | **KNMI** | Netherlands & Belgium core (`lon ≤ 6.0°E`) | `+120 min` (10–15 min) | Radar & forecast map with built-in request throttling and caching |
+| `metno` | **MET Norway / Yr** | Scandinavia / Nordics (NO, SE, FI, DK) | `+115 min` (5 min) | Yr radar observations and nowcast, smooth animation (CC BY 4.0) |
+| `eccc` | **ECCC MSC GeoMet** | Canada (separated via US/CA border curve) | `+72 min` (6 min) | 1 km radar and forecast; automatically switches between rain and snow |
+| `iem` | **IEM NEXRAD + HRRR** | USA (CONUS) | `+120 min` (15 min HRRR) | NEXRAD radar combined with HRRR precipitation forecast |
+| `jma` | **JMA Bosai Nowcast** | Japan | `+60 min` (5 min) | High-resolution Japan precipitation nowcast |
+| `librewxr` | **LibreWXR** | Worldwide fallback (UK, IE, FR, ES, PT, IT, Baltics, AU, BR, …) | `+60 min` (10 min) | Global radar and forecast with smooth animation; supports `customApiUrl` |
+| `metno-global` | **MET Norway Global** | Worldwide resilience fallback / manual | `+3h+` (1h) | Global precipitation forecast backup |
 
 > For full technical details, European API audit, and a complete 195+ country lookup table, see the **[Wiki: Providers & Coverage](wiki/Providers-and-Coverage.md)**, **[Wiki: Worldwide Country Coverage](wiki/Worldwide-Country-Coverage.md)**, and **[Wiki: FAQ](wiki/FAQ.md)**.
 
@@ -51,7 +51,7 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
 
 ## Quick Configuration
 
-### Minimal Zero-Config Example (Auto-Routing)
+### Minimal Configuration (Automatic Provider Selection)
 
 ```js
 {
@@ -84,7 +84,7 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
 }
 ```
 
-### Compact Chart-Only Mode (Zero Map / Zero GPU Load)
+### Compact Chart-Only Mode (Without Map)
 
 ```js
 {
@@ -124,7 +124,7 @@ All options are validated against [config.schema.json](config.schema.json).
 | `timePast` | `integer` | `30` | Minutes of radar history to animate (`0`–`120`) |
 | `timeFuture` | `integer` | `120` | Minutes of forecast nowcast to animate (`0`–`120`) |
 | `frameStep` | `integer` | `10` | Target minute interval between frames (`5`–`60`) |
-| `smoothAnimation` | `boolean` | `true` | Advection morphing (DWD) / smooth crossfade (WMS & tiles); `false` for discrete steps |
+| `smoothAnimation` | `boolean` | `true` | Smooth transitions between radar frames; `false` for discrete steps |
 | `animationFps` | `integer` | `15` | Target FPS when `smoothAnimation: true` (`1`–`30`) |
 | `animationSpeed` | `integer` | `2000` | Milliseconds per `frameStep` interval (`200`–`60000`) |
 | `nowFrameDelay` | `integer` | `0` | Extra pause in ms on the NOW (`0 Min`) frame (`0`–`60000`) |
@@ -133,7 +133,7 @@ All options are validated against [config.schema.json](config.schema.json).
 | `border` | `string` | `"none"` | CSS border around the module container |
 | `markerSymbol` | `string \| null` | `"fa-home"` | FontAwesome icon class (`null` or `""` hides the marker) |
 | `markerColor` | `string` | `"#ff0000"` | CSS color of the center marker |
-| `cloudBlur` | `number` | `12` | Value-space Gaussian smoothing for DWD raw grids (`0` disables) |
+| `cloudBlur` | `number` | `12` | Smoothing radius for raw-grid providers like DWD (`0` disables) |
 | `darkMode` | `boolean` | `true` | `true` for two-way mirrors (dark inverted map), `false` for bright dashboards |
 | `mapOpacity` | `number \| null` | `null` | Base map opacity (`null` → `0.4` dark / `1.0` bright) |
 | `radarOpacity` | `number` | `0.75` | Radar precipitation overlay opacity (`0.0`–`1.0`) |
@@ -188,8 +188,6 @@ node --run test    # Node built-in test runner + Ajv schema validation
 
 ---
 
-## Data Attribution & License
-
-Radar and forecast data are automatically attributed in the UI according to the active provider (DWD/Bright Sky, KNMI, MET Norway/Yr CC BY 4.0, ECCC MSC GeoMet, IEM/NOAA, JMA, LibreWXR CC BY 4.0, Open-Meteo CC BY 4.0, and `© OpenStreetMap contributors`).
+## License
 
 Licensed under the [MIT License](LICENSE).
