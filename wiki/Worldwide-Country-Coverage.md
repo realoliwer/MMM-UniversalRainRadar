@@ -252,4 +252,4 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 
 ---
 
-> **Want to add a new free, keyless, forecast-capable regional radar provider?** See **[Adding New Providers](Adding-Providers.md)** for the step-by-step developer guide.
+> Know of a free, keyless regional radar service with map forecasts that is not included yet? Feel free to open an issue on GitHub so we can evaluate adding it.

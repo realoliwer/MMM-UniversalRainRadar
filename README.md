@@ -157,7 +157,6 @@ All options are validated against [config.schema.json](config.schema.json).
 - **[Providers & Coverage](wiki/Providers-and-Coverage.md)** — Full provider reference, rate limits, European national API audit, fallback chain, and self-hosting
 - **[Worldwide Country Coverage](wiki/Worldwide-Country-Coverage.md)** — Complete list of all 195+ countries worldwide and their automatic provider routing
 - **[FAQ & Troubleshooting](wiki/FAQ.md)** — Open-Meteo hybrid model, PIR power saving, multi-instance setups, and debugging
-- **[Adding New Providers](wiki/Adding-Providers.md)** — Developer guide for extending `providers/`
 
 ---
 
