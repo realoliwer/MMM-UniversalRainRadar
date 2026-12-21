@@ -1,0 +1,187 @@
+"use strict";
+
+const {
+    fetchSafeText,
+    fetchCachedImageUrl,
+    formatWmsTimeIso,
+    parseWmsLayerDimensions,
+    selectFrameTimestamps,
+    parseFiniteNumber,
+    isInsideCanada,
+    mapWithConcurrency
+} = require("./base.js");
+
+const ECCC_WMS_BASE = "https://geo.weather.gc.ca/geomet";
+const ECCC_MAX_FRAMES = 24;
+
+function isAvailable(lat, lon) {
+    return lat >= 20.0 && lat <= 70.0 && lon >= -165.0 && lon <= -50.0;
+}
+
+function buildEcccGetMapUrl({ layer, timeIso, referenceTimeIso, viewport }) {
+    const params = new URLSearchParams({
+        SERVICE: "WMS",
+        VERSION: "1.3.0",
+        REQUEST: "GetMap",
+        LAYERS: layer,
+        STYLES: "",
+        CRS: "EPSG:3857",
+        BBOX: viewport.bboxStr,
+        WIDTH: String(viewport.wmsW),
+        HEIGHT: String(viewport.wmsH),
+        FORMAT: "image/png",
+        TRANSPARENT: "true",
+        TIME: timeIso
+    });
+    if (referenceTimeIso) {
+        params.set("DIM_REFERENCE_TIME", referenceTimeIso);
+    }
+    return `${ECCC_WMS_BASE}?${params.toString()}`;
+}
+
+async function fetchLayerCaps(layer, metadataCache, log) {
+    const cacheKey = `eccc:caps:${layer}`;
+    const cached = metadataCache.get(cacheKey);
+    if (cached) return cached;
+
+    const url = `${ECCC_WMS_BASE}?service=WMS&version=1.3.0&request=GetCapabilities&layer=${encodeURIComponent(layer)}`;
+    log("DEBUG", `[ECCC] Fetching capabilities for ${layer}`);
+    const xml = await fetchSafeText(url, 512 * 1024, `ECCC ${layer} Capabilities`);
+    const dims = parseWmsLayerDimensions(xml, layer);
+    if (!dims || dims.timestampsMs.length === 0) {
+        return null;
+    }
+    metadataCache.set(cacheKey, dims, 4 * 60 * 1000);
+    return dims;
+}
+
+async function fetchData({ config, nowMs, viewport, precipType, frameCache, metadataCache, log = () => {} }) {
+    const useSnow = precipType === "snow";
+    const obsLayer = useSnow ? "RADAR_1KM_RSNO" : "RADAR_1KM_RRAI";
+    const extrapLayer = useSnow
+        ? "Radar_1km_SnowPrecipRate-Extrapolation"
+        : "Radar_1km_RainPrecipRate-Extrapolation";
+    if (useSnow) {
+        log("INFO", `[eccc] Snow detected — switching to snow radar (${obsLayer}) & snow extrapolation layers.`);
+    }
+
+    const [obsCaps, extrapCaps] = await Promise.all([
+        fetchLayerCaps(obsLayer, metadataCache, log).catch(() => null),
+        fetchLayerCaps(extrapLayer, metadataCache, log).catch(() => null)
+    ]);
+
+    const obsTs = obsCaps?.timestampsMs || [];
+    const extrapTs = extrapCaps?.timestampsMs || [];
+
+    if (obsTs.length === 0 && extrapTs.length === 0) {
+        const err = new Error("ECCC GeoMet returned no radar or extrapolation timestamps");
+        err.errorCode = "NO_DATA";
+        throw err;
+    }
+
+    const latestObsMs = obsTs.length > 0 ? obsTs[obsTs.length - 1] : (extrapCaps?.referenceTimeDefaultMs || nowMs);
+    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 120);
+    const clampedFuture = parseFiniteNumber(config.timeFuture, 72, 0, 120);
+    const configuredStep = parseFiniteNumber(config.frameStep, 12, 6, 60);
+    const effectiveStep = config.smoothAnimation === false ? configuredStep : 6;
+
+    // Combine past observations (<= latestObsMs) and future extrapolation (> latestObsMs).
+    // If extrapolation GetCapabilities timed out, synthesize the standard 6-min +6..+72m grid directly.
+    const entryByTs = new Map();
+    for (const ts of obsTs) {
+        entryByTs.set(ts, { ts, layer: obsLayer, refIso: null, isForecast: false });
+    }
+    const forecastTimestamps = extrapTs.length > 0
+        ? extrapTs
+        : Array.from({ length: 12 }, (_, idx) => latestObsMs + (idx + 1) * 6 * 60000);
+    if (extrapTs.length === 0 && clampedFuture > 0) {
+        log("INFO", `[eccc] Extrapolation GetCapabilities unavailable; synthesizing official 6-min (+6..+72 min) forecast slots.`);
+    }
+    for (const ts of forecastTimestamps) {
+        if (ts > latestObsMs || !entryByTs.has(ts)) {
+            entryByTs.set(ts, { ts, layer: extrapLayer, refIso: null, isForecast: ts > latestObsMs });
+        }
+    }
+
+    const selectedTs = selectFrameTimestamps({
+        availableMs: [...entryByTs.keys()],
+        nowMs: latestObsMs,
+        timePast: clampedPast,
+        timeFuture: clampedFuture,
+        stepMin: effectiveStep,
+        maxFrames: ECCC_MAX_FRAMES
+    });
+
+    if (selectedTs.length === 0) {
+        const err = new Error("No ECCC frames matched the requested time window");
+        err.errorCode = "STALE_DATA";
+        throw err;
+    }
+
+    const frames = await mapWithConcurrency(selectedTs, 4, async (ts) => {
+        const meta = entryByTs.get(ts);
+        const timeIso = formatWmsTimeIso(ts);
+        const url = buildEcccGetMapUrl({
+            layer: meta.layer,
+            timeIso,
+            referenceTimeIso: meta.refIso,
+            viewport
+        });
+        const cacheKey = `eccc|${meta.layer}|${timeIso}|${meta.refIso || ""}|${viewport.bboxStr}|${viewport.wmsW}x${viewport.wmsH}`;
+        try {
+            const frameUrl = await fetchCachedImageUrl({
+                cacheKey,
+                url,
+                label: "ECCC WMS",
+                frameCache,
+                ttlMs: meta.isForecast ? 15 * 60 * 1000 : 45 * 60 * 1000
+            });
+            return frameUrl
+                ? {
+                    timestamp: timeIso,
+                    mins: Math.round((ts - latestObsMs) / 60000),
+                    frameUrl
+                }
+                : null;
+        } catch (error) {
+            log("DEBUG", `[ECCC] Skipping frame ${timeIso} (${meta.layer}): ${error.message}`);
+            return null;
+        }
+    });
+
+    const validFrames = frames.filter(Boolean);
+    if (validFrames.length === 0) {
+        const err = new Error("All ECCC WMS frame requests failed");
+        err.errorCode = "NO_DATA";
+        throw err;
+    }
+
+    return {
+        renderMode: "wms",
+        bbox3857: viewport.bbox3857,
+        frames: validFrames
+    };
+}
+
+module.exports = {
+    id: "eccc",
+    name: "ECCC MSC GeoMet (Canada)",
+    attribution: "ECCC GeoMet",
+    attributionUrl: "https://eccc-msc.github.io/open-data/msc-geomet/readme_en/",
+    renderMode: "wms",
+    supportsForecast: true,
+    supportsAlerts: false,
+    nativePrecipitationData: false,
+    maxZoom: 18,
+    maxPastMin: 120,
+    maxFutureMin: 72,
+    nativeStepMin: 6,
+    legendGradient: {
+        dark: "linear-gradient(to right, #38bdf8, #22c55e, #facc15, #f97316, #ef4444, #d946ef)",
+        light: "linear-gradient(to right, #0284c7, #16a34a, #ca8a04, #ea580c, #dc2626, #a21caf)"
+    },
+    isAvailable,
+    isAutoRouteCanada: isInsideCanada,
+    buildEcccGetMapUrl,
+    fetchData
+};

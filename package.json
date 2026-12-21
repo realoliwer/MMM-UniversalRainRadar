@@ -1,0 +1,47 @@
+{
+  "name": "mmm-universalrainradar",
+  "version": "0.1.0",
+  "type": "commonjs",
+  "description": "Zero-config worldwide Rain & Snow Radar with forecast nowcasting for MagicMirror² using free, keyless meteorological APIs.",
+  "main": "MMM-UniversalRainRadar.js",
+  "scripts": {
+    "lint": "eslint",
+    "test": "node --test"
+  },
+  "keywords": [
+    "magicmirror",
+    "weather",
+    "rain",
+    "snow",
+    "map",
+    "radar",
+    "nowcast",
+    "forecast",
+    "dwd",
+    "knmi",
+    "metno",
+    "iem",
+    "eccc",
+    "jma",
+    "librewxr",
+    "open-meteo"
+  ],
+  "author": "RealOliwer",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/realoliwer/MMM-UniversalRainRadar.git"
+  },
+  "bugs": {
+    "url": "https://github.com/realoliwer/MMM-UniversalRainRadar/issues"
+  },
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "ajv": "^8.17.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0"
+  }
+}

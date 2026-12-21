@@ -1,0 +1,422 @@
+"use strict";
+
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const Ajv = require("ajv");
+
+const repoRoot = path.resolve(__dirname, "..");
+const rendererSource = fs.readFileSync(path.join(repoRoot, "radarRenderer.js"), "utf8");
+const moduleSource = fs.readFileSync(path.join(repoRoot, "MMM-UniversalRainRadar.js"), "utf8");
+const enTranslations = JSON.parse(fs.readFileSync(path.join(repoRoot, "translations", "en.json"), "utf8"));
+const deTranslations = JSON.parse(fs.readFileSync(path.join(repoRoot, "translations", "de.json"), "utf8"));
+const schema = JSON.parse(fs.readFileSync(path.join(repoRoot, "config.schema.json"), "utf8"));
+const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+
+function createFakeEl(tag, drawCalls) {
+    const classes = new Set();
+    const el = {
+        tagName: tag.toUpperCase(),
+        className: "",
+        dataset: {},
+        href: "",
+        target: "",
+        rel: "",
+        src: "",
+        alt: "",
+        decoding: "",
+        referrerPolicy: "",
+        width: 0,
+        height: 0,
+        clientWidth: 350,
+        clientHeight: 280,
+        isConnected: true,
+        classList: {
+            add: (...cs) => cs.forEach(c => classes.add(c)),
+            remove: (...cs) => cs.forEach(c => classes.delete(c)),
+            contains: (c) => classes.has(c),
+            toggle: (c, force) => (force ? classes.add(c) : classes.delete(c))
+        },
+        style: {},
+        children: [],
+        textContent: "",
+        addEventListener() {},
+        appendChild(c) { this.children.push(c); return c; },
+        replaceChildren(...cs) { this.children = cs; }
+    };
+
+    if (tag.toLowerCase() === "canvas") {
+        el.getContext = () => ({
+            globalAlpha: 1,
+            imageSmoothingEnabled: true,
+            createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+            getImageData: (x, y, w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+            clearRect: (x, y, w, h) => { drawCalls.push({ op: "clearRect", x, y, w, h }); },
+            putImageData: (imgData, x, y, dx, dy, dw, dh) => { drawCalls.push({ op: "putImageData", x, y, dx, dy, dw, dh }); },
+            drawImage: (img, dx, dy, dw, dh) => { drawCalls.push({ op: "drawImage", img, dx, dy, dw, dh }); }
+        });
+    }
+
+    return el;
+}
+
+function createModuleHarness(mirrorLanguage = "en", identifier = "module_1_MMM-UniversalRainRadar") {
+    let registered = null;
+    const scheduledTimeouts = [];
+    const drawCalls = [];
+    const logs = [];
+    const sentSockets = [];
+    const createdImages = [];
+
+    const mirrorDict = mirrorLanguage === "de" ? deTranslations : enTranslations;
+    let nextTimerId = 1;
+
+    class FakeImage {
+        constructor() {
+            this.decoding = "";
+            this.onload = null;
+            this.onerror = null;
+            this._src = "";
+            createdImages.push(this);
+        }
+        set src(v) {
+            this._src = v;
+            if (typeof this.onload === "function") this.onload();
+        }
+        get src() { return this._src; }
+    }
+
+    const sandbox = {
+        console, Date, Math, Object, String, Array, Number, Boolean, Float32Array, Float64Array, Uint8Array, Uint8ClampedArray, Uint32Array, Buffer,
+        Image: FakeImage,
+        atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
+        setInterval: (fn, delay) => {
+            const id = nextTimerId++;
+            scheduledTimeouts.push({ id, fn, delay, isInterval: true, cleared: false });
+            return id;
+        },
+        clearInterval: (id) => {
+            const entry = scheduledTimeouts.find(t => t.id === id);
+            if (entry) entry.cleared = true;
+        },
+        setTimeout: (fn, delay) => {
+            const id = nextTimerId++;
+            scheduledTimeouts.push({ id, fn, delay, cleared: false });
+            return id;
+        },
+        clearTimeout: (id) => {
+            const entry = scheduledTimeouts.find(t => t.id === id);
+            if (entry) entry.cleared = true;
+        },
+        Log: {
+            info: (m) => logs.push(["INFO", m]),
+            error: (m) => logs.push(["ERROR", m])
+        },
+        document: {
+            hidden: false,
+            _listeners: {},
+            addEventListener(type, fn) {
+                this._listeners[type] = this._listeners[type] || [];
+                this._listeners[type].push(fn);
+            },
+            createElement: (tag) => createFakeEl(tag, drawCalls),
+            createTextNode: (t) => ({ nodeType: 3, textContent: t })
+        },
+        ResizeObserver: class {
+            observe() {}
+            disconnect() {}
+        },
+        fetch: async (url) => {
+            const filePath = path.join(repoRoot, url);
+            return { ok: true, json: async () => JSON.parse(fs.readFileSync(filePath, "utf8")) };
+        },
+        Module: {
+            register(name, def) {
+                registered = Object.assign({
+                    name,
+                    identifier,
+                    config: {},
+                    sendSocketNotification(n, p) { sentSockets.push({ n, p }); },
+                    file: (relPath) => relPath,
+                    translate: (key, vars) => {
+                        const tmpl = mirrorDict[key] ?? key;
+                        if (!vars) return tmpl;
+                        return tmpl.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m));
+                    },
+                    updateDom() {
+                        this.lastDom = this.getDom();
+                    }
+                }, def);
+            }
+        }
+    };
+
+    const context = vm.createContext(sandbox);
+    vm.runInContext(rendererSource, context);
+    vm.runInContext(moduleSource, context);
+
+    return { mod: registered, scheduledTimeouts, drawCalls, logs, sentSockets, createdImages, context };
+}
+
+function collectText(node) {
+    if (!node) return "";
+    if (node.nodeType === 3) return node.textContent || "";
+    const parts = [];
+    if (node.textContent) parts.push(node.textContent);
+    if (Array.isArray(node.children)) {
+        for (const c of node.children) parts.push(collectText(c));
+    }
+    return parts.join("");
+}
+
+describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", () => {
+    it("has zero runtime dependencies, zero CDN/Leaflet/OpenLayers references, and valid Ajv Draft-07 schema", () => {
+        assert.equal(pkg.dependencies, undefined, "package.json must not declare runtime dependencies");
+        assert.ok(!moduleSource.includes("cdn.jsdelivr.net"));
+        assert.ok(!moduleSource.includes("innerHTML"));
+        assert.ok(!rendererSource.includes("leaflet"));
+        assert.ok(!rendererSource.includes("ol.js"));
+
+        const ajv = new Ajv({ allErrors: true });
+        const validate = ajv.compile(schema);
+        const { mod } = createModuleHarness();
+        assert.equal(mod.requiresVersion, "2.25.0");
+        assert.equal(validate(mod.defaults), true, JSON.stringify(validate.errors));
+
+        for (const providerId of ["auto", "dwd", "geosphere", "knmi", "metno", "eccc", "iem", "jma", "librewxr", "metno-global"]) {
+            assert.equal(validate({ ...mod.defaults, provider: providerId }), true);
+        }
+        assert.equal(validate({ ...mod.defaults, provider: "invalid_provider" }), false);
+        assert.equal(validate({ ...mod.defaults, unknownKey: 123 }), false);
+
+        // Translation parity & placeholder integrity across all registered languages (36)
+        const registeredLangs = Object.keys(mod.getTranslations()).sort();
+        assert.ok(registeredLangs.length >= 36, `Expected >= 36 translations, got ${registeredLangs.length}`);
+        const schemaLangs = schema.properties.language.enum.filter(l => l !== "auto").sort();
+        assert.deepEqual(schemaLangs, registeredLangs, "config.schema.json language enum must match SUPPORTED_TRANSLATIONS");
+
+        const baseKeys = Object.keys(enTranslations).sort();
+        const extractPlaceholders = (str) => [...String(str).matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
+        for (const lang of registeredLangs) {
+            assert.equal(validate({ ...mod.defaults, language: lang }), true, `Schema rejected language '${lang}'`);
+            const dict = JSON.parse(fs.readFileSync(path.join(repoRoot, "translations", `${lang}.json`), "utf8"));
+            assert.deepEqual(Object.keys(dict).sort(), baseKeys, `Translation keys mismatch in ${lang}.json`);
+            for (const key of baseKeys) {
+                assert.equal(typeof dict[key], "string", `${lang}.json[${key}] must be a string`);
+                assert.ok(dict[key].length > 0, `${lang}.json[${key}] must not be empty`);
+                assert.deepEqual(
+                    extractPlaceholders(dict[key]),
+                    extractPlaceholders(enTranslations[key]),
+                    `Placeholder mismatch in ${lang}.json[${key}]`
+                );
+            }
+        }
+    });
+
+    it("decodes MET Norway RGB palette to numeric mm/h and blends RGBA frames without mid-transition opacity dip", () => {
+        const { context } = createModuleHarness();
+        const lib = context.MMMUniversalRainRadar;
+        const imgData = {
+            width: 4,
+            height: 1,
+            data: new Uint8ClampedArray([
+                0, 0, 0, 255,         // dry -> 0
+                255, 255, 255, 255,   // no-data -> 0
+                0, 170, 255, 255,     // 0.65 mm/h
+                122, 0, 135, 255      // 22.0 mm/h
+            ])
+        };
+        const mmh = lib.decodeYrImageDataToMmH(imgData);
+        assert.equal(mmh[0], 0);
+        assert.equal(mmh[1], 0);
+        assert.ok(mmh[2] > 0.5 && mmh[2] < 1.0);
+        assert.ok(mmh[3] >= 20);
+
+        const dbzData = {
+            width: 3,
+            height: 1,
+            data: new Uint8ClampedArray([
+                0, 0, 0, 0,         // transparent -> 0
+                47, 47, 47, 255,    // 15 dBZ -> ~0.31 mm/h
+                68, 68, 68, 255     // 36 dBZ -> ~6.48 mm/h
+            ])
+        };
+        const dbzMmh = lib.decodeDbzRawImageDataToMmH(dbzData);
+        assert.equal(dbzMmh[0], 0);
+        assert.ok(dbzMmh[1] > 0.25 && dbzMmh[1] < 0.4);
+        assert.ok(dbzMmh[2] > 5.5 && dbzMmh[2] < 7.5);
+
+        lib.applyYrChromaKey(imgData);
+        assert.equal(imgData.data[3], 0);
+        assert.equal(imgData.data[7], 0);
+        assert.equal(imgData.data[11], 255);
+
+        // Premultiplied RGBA extraction tracks active bounds cleanly
+        const rgba = {
+            width: 2,
+            height: 2,
+            data: new Uint8ClampedArray([
+                0, 0, 0, 0,
+                0, 200, 255, 255,
+                0, 0, 0, 0,
+                0, 0, 0, 0
+            ])
+        };
+        const ext = lib.extractPremultipliedFrameData(rgba);
+        assert.deepEqual({ ...ext.bounds }, { minX: 1, maxX: 1, minY: 0, maxY: 0 });
+        assert.equal(ext.premul[4 + 1], 200);
+        assert.equal(ext.premul[4 + 3], 255);
+    });
+
+    it("renders WMS frames with dynamic provider legend, dynamic Open-Meteo attribution, and pauses on PIR SCREEN_OFF", () => {
+        const { mod, drawCalls, scheduledTimeouts, createdImages } = createModuleHarness("de");
+        mod.config = { lat: 52.3676, lon: 4.9041, provider: "knmi", alwaysVisible: true, showLegend: true, legendPosition: "bottom" };
+        mod.start();
+
+        const nowMs = Date.now();
+        mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: mod.getInstanceId(),
+            show: true,
+            providerMeta: {
+                id: "knmi",
+                name: "KNMI",
+                attribution: "KNMI",
+                usesOpenMeteo: true,
+                renderMode: "wms",
+                legendGradient: {
+                    dark: "linear-gradient(to right, #84c5ff, #3b82f6, #e11d48)",
+                    light: "linear-gradient(to right, #60a5fa, #2563eb, #dc2626)"
+                }
+            },
+            precipType: "rain",
+            rainSummary: { isOngoing: false, startsInMin: 15, durationMin: 30, continuesBeyondForecast: false },
+            rainTimeline: [
+                { mins: 0, rateMmH: 0 },
+                { mins: 15, rateMmH: 1.5 },
+                { mins: 30, rateMmH: 2.0 }
+            ],
+            radarPayload: {
+                renderMode: "wms",
+                bbox3857: [500000, 6800000, 600000, 6900000],
+                frames: [
+                    { timestamp: new Date(nowMs - 15 * 60000).toISOString(), mins: -15, frameUrl: "/MMM-UniversalRainRadar/frame/0123456789abcdef01234567" },
+                    { timestamp: new Date(nowMs).toISOString(), mins: 0, frameUrl: "/MMM-UniversalRainRadar/frame/abcdef0123456789abcdef01" },
+                    { timestamp: new Date(nowMs + 15 * 60000).toISOString(), mins: 15, frameUrl: "/MMM-UniversalRainRadar/frame/fedcba9876543210fedcba98" }
+                ]
+            }
+        });
+
+        // Trigger DOM check interval to attach basemap & start rendering
+        const domCheck = scheduledTimeouts.find(t => t.isInterval && !t.cleared);
+        assert.ok(domCheck);
+        domCheck.fn();
+
+        assert.equal(createdImages.length, 3);
+        assert.ok(drawCalls.some(c => c.op === "drawImage"));
+        assert.equal(mod.domRefs.legendBar.style.background, "linear-gradient(to right, #84c5ff, #3b82f6, #e11d48)");
+        const attrText = collectText(mod.domRefs.attribution);
+        assert.ok(attrText.includes("KNMI") && attrText.includes("Open-Meteo") && attrText.includes("OpenStreetMap"));
+
+        // PIR SCREEN_OFF pauses animation immediately
+        mod.notificationReceived("SCREEN_OFF");
+        assert.equal(mod.isAnimationPaused(), true);
+        assert.equal(mod.animationTimer, null);
+
+        // SCREEN_ON resumes
+        mod.notificationReceived("SCREEN_ON");
+        assert.equal(mod.isAnimationPaused(), false);
+        assert.ok(mod.animationTimer !== null);
+    });
+
+    it("aligns sparkline axis & dry horizon dynamically to the active radar forecast horizon (e.g. 60 min)", () => {
+        const { mod } = createModuleHarness("de");
+        mod.config = { alwaysVisible: true, showRainChart: true };
+        mod.start();
+
+        mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "librewxr", attribution: "LibreWXR", usesOpenMeteo: true },
+            forecastHorizonMin: 60,
+            precipType: "rain",
+            rainSummary: { isOngoing: true, startsInMin: 0, durationMin: 60, continuesBeyondForecast: true },
+            rainTimeline: [
+                { mins: 0, rateMmH: 1.0 },
+                { mins: 15, rateMmH: 1.5 },
+                { mins: 30, rateMmH: 2.0 },
+                { mins: 45, rateMmH: 1.2 },
+                { mins: 60, rateMmH: 0.8 }
+            ]
+        });
+
+        const text = collectText(mod.lastDom);
+        assert.ok(text.includes("+30m") && text.includes("+1h"), `Expected +30m/+1h axis, got: ${text}`);
+        assert.ok(!text.includes("+2h"), `Axis must not exceed 60 min radar horizon: ${text}`);
+    });
+
+    it("supports displayMode: 'chartOnly' and localized error boxes", () => {
+        const { mod } = createModuleHarness("en");
+        mod.config = { displayMode: "chartOnly", alwaysVisible: true, locationLabel: "Tokyo" };
+        mod.start();
+
+        mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "jma", attribution: "JMA", usesOpenMeteo: true },
+            precipType: "rain",
+            rainSummary: { isOngoing: true, startsInMin: 0, durationMin: 45, continuesBeyondForecast: false },
+            rainTimeline: [{ mins: 0, rateMmH: 2.5 }, { mins: 15, rateMmH: 1.5 }]
+        });
+
+        const text = collectText(mod.lastDom);
+        assert.ok(text.includes("Tokyo") && text.includes("Rain now") && text.includes("Open-Meteo"));
+        assert.ok(!text.includes("OpenStreetMap"));
+    });
+
+    it("renders latlon-projected raw grids (GeoSphere Austria) via RadarGridRenderer", () => {
+        const { context } = createModuleHarness("de");
+        const lib = context.MMMUniversalRainRadar;
+        assert.equal(lib.isValidLatLonBbox([46.8, 10.6, 47.75, 12.2]), true);
+        assert.equal(lib.isValidLatLonBbox([48.0, 12.0, 47.0, 11.0]), false);
+
+        const renderer = new lib.RadarGridRenderer({
+            lat: 47.2692,
+            lon: 11.4041,
+            zoomLevel: 9,
+            width: "200px",
+            height: "200px",
+            radarOpacity: 0.75,
+            cloudBlur: 0,
+            smoothAnimation: true
+        });
+        const uploadedRects = [];
+        const canvas = {
+            width: 0,
+            height: 0,
+            getContext: () => ({
+                createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+                putImageData: (_img, _x, _y, dx, dy, dw, dh) => uploadedRects.push({ dx, dy, dw, dh }),
+                clearRect: () => {}
+            })
+        };
+        const mapContainer = { clientWidth: 100, clientHeight: 100 };
+        const fullWet = Buffer.from(new Uint8Array(16).fill(140)).toString("base64");
+        const ok = renderer.ingestPayload({
+            projection: "latlon",
+            bbox: [46.8, 10.6, 47.75, 12.2],
+            rows: 4,
+            cols: 4,
+            scale: 1,
+            frames: [
+                { timestamp: "2026-12-21T16:00:00Z", mins: 0, b64: fullWet },
+                { timestamp: "2026-12-21T16:15:00Z", mins: 15, b64: fullWet }
+            ]
+        }, canvas, mapContainer);
+        assert.equal(ok, true);
+        renderer.renderAtProgress(0.5, canvas);
+        assert.equal(renderer.hasRenderedPixels, true);
+        assert.ok(uploadedRects.length >= 1);
+    });
+});

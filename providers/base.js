@@ -1,0 +1,788 @@
+"use strict";
+
+const crypto = require("node:crypto");
+const { version: MODULE_VERSION } = require("../package.json");
+
+const USER_AGENT = `MMM-UniversalRainRadar/${MODULE_VERSION} (+https://github.com/realoliwer/MMM-UniversalRainRadar)`;
+const REQUEST_TIMEOUT_MS = 15000;
+const MERCATOR_HALF_WORLD = 20037508.342789244;
+const MERCATOR_RES_Z0 = 156543.03392804097;
+const EARTH_RADIUS = 6378137.0;
+const TILE_SIZE = 256;
+const MAX_WMS_DIM = 480;
+const MAX_TILES_PER_FRAME = 16;
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_XML_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 1024 * 1024;
+const MAX_CACHE_ENTRIES = 260;
+const MAX_CACHE_BYTES = 32 * 1024 * 1024;
+const DEFAULT_CACHE_TTL_MS = 45 * 60 * 1000;
+
+function parseValidCoordinate(value, min, max) {
+    if (value === null || value === undefined || typeof value === "boolean") return null;
+    if (typeof value === "string" && value.trim() === "") return null;
+    const num = Number(value);
+    return Number.isFinite(num) && num >= min && num <= max ? num : null;
+}
+
+function parseFiniteNumber(value, fallback, min, max) {
+    if (value === null || value === undefined || typeof value === "boolean") return fallback;
+    if (typeof value === "string" && value.trim() === "") return fallback;
+    const num = Number(value);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.max(min, Math.min(max, num));
+}
+
+function parsePixelDimension(value, fallback = 350, maxDim = 4096) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+        return Math.min(value, maxDim);
+    }
+    if (typeof value === "string") {
+        const match = value.trim().match(/^(\d+(?:\.\d+)?)\s*px$/i);
+        if (match) {
+            const parsed = Number(match[1]);
+            if (Number.isFinite(parsed) && parsed > 0) return Math.min(parsed, maxDim);
+        }
+    }
+    return fallback;
+}
+
+function lonLatToMercator(lon, lat) {
+    const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+    const x = (lon / 180) * MERCATOR_HALF_WORLD;
+    const y = Math.log(Math.tan(((90 + clampedLat) * Math.PI) / 360)) * EARTH_RADIUS;
+    return { x, y };
+}
+
+/**
+ * Computes the Web Mercator (EPSG:3857) viewport bounding box matching the native OSM basemap.
+ */
+function computeViewportSpec(config) {
+    const lat = parseValidCoordinate(config.lat, -85.0511, 85.0511) ?? 53.5511;
+    const lon = parseValidCoordinate(config.lon, -180, 180) ?? 9.9937;
+    const zoom = parseFiniteNumber(config.zoomLevel, 9, 1, 18);
+    const cssW = Math.max(64, Math.round(parsePixelDimension(config.width, 350)));
+    const cssH = Math.max(64, Math.round(parsePixelDimension(config.height, 350)));
+
+    // Use a slightly padded extent (1.06x) so minor layout changes (footer/header) never expose edges
+    const pad = 1.06;
+    const resCss = MERCATOR_RES_Z0 / (2 ** zoom);
+    const { x: cx, y: cy } = lonLatToMercator(lon, lat);
+    const halfW = (cssW / 2) * resCss * pad;
+    const halfH = (cssH / 2) * resCss * pad;
+
+    const minX = cx - halfW;
+    const maxX = cx + halfW;
+    const minY = cy - halfH;
+    const maxY = cy + halfH;
+
+    const scale = Math.min(1, MAX_WMS_DIM / Math.max(cssW, cssH));
+    const wmsW = Math.max(64, Math.round(cssW * scale));
+    const wmsH = Math.max(64, Math.round(cssH * scale));
+
+    const bbox3857 = [
+        Number(minX.toFixed(2)),
+        Number(minY.toFixed(2)),
+        Number(maxX.toFixed(2)),
+        Number(maxY.toFixed(2))
+    ];
+
+    return {
+        lat,
+        lon,
+        zoom,
+        cssW,
+        cssH,
+        wmsW,
+        wmsH,
+        bbox3857,
+        bboxStr: bbox3857.join(",")
+    };
+}
+
+/**
+ * Computes visible Web Mercator XYZ tiles for a given viewport and provider maxZoom.
+ */
+function computeVisibleTiles(viewport, maxZoom = 18, minZoom = 0) {
+    const tileZoom = Math.max(minZoom, Math.min(maxZoom, Math.round(viewport.zoom)));
+    const scale = 2 ** (viewport.zoom - tileZoom);
+    const scaledTileSize = TILE_SIZE * scale;
+    const numTiles = 2 ** tileZoom;
+
+    const latRad = (viewport.lat * Math.PI) / 180;
+    const centerTileX = ((viewport.lon + 180) / 360) * numTiles;
+    const centerTileY = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * numTiles;
+
+    const halfTilesX = (viewport.cssW / 2) / scaledTileSize;
+    const halfTilesY = (viewport.cssH / 2) / scaledTileSize;
+
+    const minX = Math.floor(centerTileX - halfTilesX);
+    const maxX = Math.floor(centerTileX + halfTilesX);
+    const minY = Math.max(0, Math.floor(centerTileY - halfTilesY));
+    const maxY = Math.min(numTiles - 1, Math.floor(centerTileY + halfTilesY));
+
+    const tiles = [];
+    for (let ty = minY; ty <= maxY && tiles.length < MAX_TILES_PER_FRAME; ty++) {
+        for (let tx = minX; tx <= maxX && tiles.length < MAX_TILES_PER_FRAME; tx++) {
+            const wrappedX = ((tx % numTiles) + numTiles) % numTiles;
+            tiles.push({ z: tileZoom, x: wrappedX, y: ty, tx });
+        }
+    }
+
+    return { tileZoom, tiles };
+}
+
+/**
+ * Piecewise US-Canada border latitude approximation (lon in [-141, -52]).
+ * Accurately separates major Canadian cities (Toronto, Ottawa, Montreal, Vancouver, Halifax)
+ * from US CONUS cities (Seattle, Minneapolis, Chicago, Detroit, Buffalo, New York, Boston).
+ */
+function getUsCanadaBorderLat(lon) {
+    if (lon <= -95.15) return 49.0;
+    if (lon <= -89.5) return 48.0;
+    if (lon <= -84.8) return 46.5;
+    if (lon <= -83.5) return 45.8;
+    if (lon <= -82.4) return 42.3;
+    if (lon <= -79.0) return 42.8;
+    if (lon <= -76.2) return 43.9;
+    if (lon <= -74.7) return 45.0;
+    if (lon <= -71.5) return 45.0;
+    if (lon <= -69.2) return 47.4;
+    if (lon <= -67.8) return 47.2;
+    return 45.1;
+}
+
+function isInsideCanada(lat, lon) {
+    if (lon < -141.0 || lon > -52.0 || lat < 41.6 || lat > 70.0) {
+        return false;
+    }
+    return lat >= getUsCanadaBorderLat(lon);
+}
+
+function isInsideUsConus(lat, lon) {
+    if (lat < 24.0 || lat > 49.5 || lon < -125.5 || lon > -66.5) {
+        return false;
+    }
+    return !isInsideCanada(lat, lon);
+}
+
+function isInsideBeneluxKnmi(lat, lon) {
+    return lat >= 49.5 && lat <= 53.8 && lon >= 0.5 && lon <= 6.0;
+}
+
+function parseIsoDurationMs(isoStr) {
+    if (typeof isoStr !== "string") return null;
+    const m = isoStr.trim().match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
+    if (!m) return null;
+    const hours = Number(m[1] || 0);
+    const mins = Number(m[2] || 0);
+    const secs = Number(m[3] || 0);
+    const total = (hours * 3600 + mins * 60 + secs) * 1000;
+    return total > 0 ? total : null;
+}
+
+/**
+ * Formats an epoch timestamp as strict WMS 1.3.0 ISO8601 UTC without milliseconds (YYYY-MM-DDTHH:mm:ssZ).
+ */
+function formatWmsTimeIso(ms) {
+    return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/**
+ * Extracts time & reference_time dimensions from a WMS GetCapabilities XML document for a layer.
+ */
+function parseWmsLayerDimensions(xml, layerName) {
+    if (typeof xml !== "string" || xml.length === 0) return null;
+
+    let targetChunk = xml;
+    if (layerName) {
+        const escaped = layerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const layerMatch = xml.match(new RegExp(`<Name>\\s*${escaped}\\s*</Name>([\\s\\S]*?)</Layer>`, "i"));
+        if (layerMatch) {
+            targetChunk = layerMatch[1];
+        }
+    }
+
+    const result = {
+        timeDefaultMs: null,
+        referenceTimeDefaultMs: null,
+        timestampsMs: [],
+        stepMs: null
+    };
+
+    const dimRe = /<Dimension\b([^>]*)>([\s\S]*?)<\/Dimension>/gi;
+    let match;
+    while ((match = dimRe.exec(targetChunk)) !== null) {
+        const attrs = match[1] || "";
+        const body = (match[2] || "").trim();
+        const nameMatch = attrs.match(/\bname="([^"]+)"/i);
+        const dimName = nameMatch ? nameMatch[1].toLowerCase() : "";
+        const defMatch = attrs.match(/\bdefault="([^"]+)"/i);
+        const defMs = defMatch ? Date.parse(defMatch[1]) : NaN;
+
+        if (dimName === "reference_time") {
+            if (Number.isFinite(defMs)) result.referenceTimeDefaultMs = defMs;
+            continue;
+        }
+        if (dimName !== "time") continue;
+
+        if (Number.isFinite(defMs)) result.timeDefaultMs = defMs;
+
+        const intervals = body.split(",").map(s => s.trim()).filter(Boolean);
+        const expanded = [];
+        for (const token of intervals) {
+            if (token.includes("/")) {
+                const [startStr, endStr, periodStr] = token.split("/");
+                const startMs = Date.parse(startStr);
+                const endMs = Date.parse(endStr);
+                const stepMs = parseIsoDurationMs(periodStr);
+                if (Number.isFinite(startMs) && Number.isFinite(endMs) && stepMs) {
+                    result.stepMs = stepMs;
+                    // Only expand the recent/future window (at most 12h back, 6h forward) to avoid huge loops
+                    const minKeep = endMs - 12 * 3600000;
+                    const clampedStart = Math.max(startMs, endMs - Math.floor((endMs - minKeep) / stepMs) * stepMs);
+                    for (let t = clampedStart; t <= endMs; t += stepMs) {
+                        expanded.push(t);
+                    }
+                }
+            } else {
+                const ts = Date.parse(token);
+                if (Number.isFinite(ts)) expanded.push(ts);
+            }
+        }
+        result.timestampsMs = [...new Set(expanded)].sort((a, b) => a - b);
+    }
+
+    return result;
+}
+
+/**
+ * Selects evenly spaced past/now/future timestamps from available candidates, respecting
+ * user timeframe settings and provider rate-limit frame budgets.
+ */
+function selectFrameTimestamps({
+    availableMs,
+    nowMs,
+    timePast = 60,
+    timeFuture = 120,
+    stepMin = 10,
+    maxFrames = 24
+}) {
+    if (!Array.isArray(availableMs) || availableMs.length === 0) return [];
+    const sorted = [...new Set(availableMs.filter(Number.isFinite))].sort((a, b) => a - b);
+    if (sorted.length === 0) return [];
+
+    // Anchor "now" to the closest available timestamp at or just before nowMs (or closest overall)
+    let anchorMs = sorted[0];
+    let bestDiff = Infinity;
+    for (const ts of sorted) {
+        const diff = Math.abs(ts - nowMs);
+        if (ts <= nowMs + 60000 && diff <= bestDiff) {
+            bestDiff = diff;
+            anchorMs = ts;
+        }
+    }
+    if (bestDiff === Infinity) {
+        anchorMs = sorted[0];
+    }
+
+    const startMs = anchorMs - Math.max(0, timePast) * 60000;
+    const endMs = anchorMs + Math.max(0, timeFuture) * 60000;
+    const inWindow = sorted.filter(ts => ts >= startMs - 60000 && ts <= endMs + 60000);
+    if (inWindow.length === 0) return [];
+
+    const desiredStepMs = Math.max(5, stepMin) * 60000;
+    const picked = [];
+    const pickWithStep = (list, stepMs) => {
+        const out = [];
+        let lastTs = -Infinity;
+        for (let i = 0; i < list.length; i++) {
+            const ts = list[i];
+            const isBoundary = i === 0 || i === list.length - 1 || ts === anchorMs;
+            if (isBoundary || ts - lastTs >= stepMs - 30000) {
+                out.push(ts);
+                lastTs = ts;
+            }
+        }
+        return out;
+    };
+
+    let stepMs = desiredStepMs;
+    let candidate = pickWithStep(inWindow, stepMs);
+    while (candidate.length > maxFrames && stepMs < 60 * 60000) {
+        stepMs += 5 * 60000;
+        candidate = pickWithStep(inWindow, stepMs);
+    }
+
+    if (candidate.length > maxFrames) {
+        // Uniformly thin while keeping first, anchor, and last
+        const stride = candidate.length / maxFrames;
+        for (let i = 0; i < maxFrames; i++) {
+            picked.push(candidate[Math.min(candidate.length - 1, Math.floor(i * stride))]);
+        }
+        if (!picked.includes(anchorMs) && inWindow.includes(anchorMs)) picked.push(anchorMs);
+        if (!picked.includes(candidate[candidate.length - 1])) picked.push(candidate[candidate.length - 1]);
+        return [...new Set(picked)].sort((a, b) => a - b);
+    }
+
+    return candidate;
+}
+
+/**
+ * Per-provider async rate limiter ensuring minimum start-to-start spacing between uncached upstream requests.
+ */
+function createRateLimiter(minIntervalMs = 0) {
+    let nextAvailableMs = 0;
+
+    return function schedule(fn) {
+        if (minIntervalMs <= 0) {
+            return Promise.resolve().then(fn);
+        }
+        const now = Date.now();
+        const scheduledMs = Math.max(now, nextAvailableMs);
+        nextAvailableMs = scheduledMs + minIntervalMs;
+        const waitMs = scheduledMs - now;
+        if (waitMs <= 0) {
+            return Promise.resolve().then(fn);
+        }
+        return new Promise(resolve => setTimeout(resolve, waitMs)).then(fn);
+    };
+}
+
+function isPngBuffer(buf) {
+    return Buffer.isBuffer(buf)
+        && buf.length >= 8
+        && buf[0] === 0x89
+        && buf[1] === 0x50
+        && buf[2] === 0x4e
+        && buf[3] === 0x47
+        && buf[4] === 0x0d
+        && buf[5] === 0x0a
+        && buf[6] === 0x1a
+        && buf[7] === 0x0a;
+}
+
+function isWebpBuffer(buf) {
+    return Buffer.isBuffer(buf)
+        && buf.length >= 12
+        && buf.toString("ascii", 0, 4) === "RIFF"
+        && buf.toString("ascii", 8, 12) === "WEBP";
+}
+
+function sanitizeHttpsUrl(url) {
+    if (typeof url !== "string") return null;
+    const trimmed = url.trim();
+    if (!/^https:\/\//i.test(trimmed)) return null;
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "https:") return null;
+        return parsed.toString();
+    } catch {
+        return null;
+    }
+}
+
+async function fetchSafeBuffer(url, {
+    maxBytes = MAX_IMAGE_BYTES,
+    label = "API",
+    accept = "*/*",
+    expectedContentType = null,
+    timeoutMs = REQUEST_TIMEOUT_MS
+} = {}) {
+    const res = await fetch(url, {
+        headers: { "User-Agent": USER_AGENT, Accept: accept },
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs)
+    });
+
+    const cancelBody = async () => {
+        try {
+            if (res.body && typeof res.body.cancel === "function") {
+                await res.body.cancel();
+            }
+        } catch {
+            // Ignore cleanup errors
+        }
+    };
+
+    if (!res.ok) {
+        await cancelBody();
+        const err = new Error(`${label} status ${res.status}`);
+        err.httpStatus = res.status;
+        throw err;
+    }
+
+    const headers = res.headers;
+    let contentType = "";
+    if (headers && typeof headers.get === "function") {
+        contentType = String(headers.get("content-type") || "").toLowerCase();
+        if (expectedContentType && contentType && !contentType.includes(expectedContentType)) {
+            await cancelBody();
+            throw new Error(`${label} unexpected content-type`);
+        }
+        const contentLength = Number(headers.get("content-length"));
+        if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+            await cancelBody();
+            throw new Error(`${label} response exceeds size limit`);
+        }
+    }
+
+    let buffer;
+    if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value || !value.byteLength) continue;
+                totalBytes += value.byteLength;
+                if (totalBytes > maxBytes) {
+                    await reader.cancel();
+                    throw new Error(`${label} response exceeds size limit`);
+                }
+                chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+            }
+        } finally {
+            if (typeof reader.releaseLock === "function") {
+                reader.releaseLock();
+            }
+        }
+        buffer = Buffer.concat(chunks, totalBytes);
+    } else if (typeof res.arrayBuffer === "function") {
+        const ab = await res.arrayBuffer();
+        if (ab.byteLength > maxBytes) {
+            throw new Error(`${label} response exceeds size limit`);
+        }
+        buffer = Buffer.from(ab);
+    } else if (typeof res.text === "function") {
+        const str = await res.text();
+        buffer = Buffer.from(str, "utf8");
+    } else {
+        throw new Error(`${label} unreadable response body`);
+    }
+
+    return { buffer, contentType };
+}
+
+async function fetchSafeJson(url, maxBytes = MAX_JSON_BYTES, label = "JSON API", timeoutMs = REQUEST_TIMEOUT_MS) {
+    const res = await fetch(url, {
+        headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs)
+    });
+    const cancelBody = async () => {
+        try {
+            if (res.body && typeof res.body.cancel === "function") {
+                await res.body.cancel();
+            }
+        } catch {
+            // Ignore stream cleanup errors
+        }
+    };
+    if (!res.ok) {
+        await cancelBody();
+        const err = new Error(`${label} status ${res.status}`);
+        err.httpStatus = res.status;
+        throw err;
+    }
+
+    const headers = res.headers;
+    if (headers && typeof headers.get === "function") {
+        const contentType = headers.get("content-type");
+        if (contentType && !contentType.toLowerCase().includes("json")) {
+            await cancelBody();
+            throw new Error(`${label} unexpected content-type`);
+        }
+        const contentLength = Number(headers.get("content-length"));
+        if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+            await cancelBody();
+            throw new Error(`${label} response exceeds size limit`);
+        }
+    }
+
+    let data;
+    if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value || !value.byteLength) continue;
+                totalBytes += value.byteLength;
+                if (totalBytes > maxBytes) {
+                    await reader.cancel();
+                    throw new Error(`${label} response exceeds size limit`);
+                }
+                chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+            }
+        } finally {
+            if (typeof reader.releaseLock === "function") {
+                reader.releaseLock();
+            }
+        }
+        data = JSON.parse(Buffer.concat(chunks, totalBytes).toString("utf8"));
+    } else {
+        data = await res.json();
+    }
+
+    if (data === null || typeof data !== "object") {
+        throw new Error(`${label} invalid JSON payload`);
+    }
+    return data;
+}
+
+async function fetchSafeText(url, maxBytes = MAX_XML_BYTES, label = "XML API") {
+    const { buffer } = await fetchSafeBuffer(url, {
+        maxBytes,
+        label,
+        accept: "application/xml, text/xml, text/plain, */*"
+    });
+    return buffer.toString("utf8");
+}
+
+async function fetchSafeImage(url, label = "Radar Image", maxBytes = MAX_IMAGE_BYTES) {
+    const { buffer, contentType } = await fetchSafeBuffer(url, {
+        maxBytes,
+        label,
+        accept: "image/png, image/webp, image/*"
+    });
+    if (isPngBuffer(buffer)) {
+        return { buffer, contentType: "image/png" };
+    }
+    if (isWebpBuffer(buffer)) {
+        return { buffer, contentType: "image/webp" };
+    }
+    if (contentType && contentType.includes("image/")) {
+        throw new Error(`${label} invalid image signature`);
+    }
+    throw new Error(`${label} unexpected non-image response`);
+}
+
+/**
+ * Bounded LRU in-memory frame cache keyed by deterministic request key -> opaque token.
+ * Express serves ONLY tokens registered here (zero SSRF surface).
+ */
+class FrameCache {
+    constructor({
+        maxEntries = MAX_CACHE_ENTRIES,
+        maxBytes = MAX_CACHE_BYTES,
+        ttlMs = DEFAULT_CACHE_TTL_MS,
+        routePrefix = "/MMM-UniversalRainRadar/frame"
+    } = {}) {
+        this.maxEntries = maxEntries;
+        this.maxBytes = maxBytes;
+        this.ttlMs = ttlMs;
+        this.routePrefix = routePrefix;
+        this.byToken = new Map();
+        this.keyToToken = new Map();
+        this.totalBytes = 0;
+    }
+
+    computeToken(cacheKey) {
+        return crypto.createHash("sha256").update(String(cacheKey)).digest("hex").slice(0, 24);
+    }
+
+    getCachedUrl(cacheKey, nowMs = Date.now()) {
+        const token = this.keyToToken.get(cacheKey);
+        if (!token) return null;
+        const entry = this.byToken.get(token);
+        if (!entry) {
+            this.keyToToken.delete(cacheKey);
+            return null;
+        }
+        if (nowMs > entry.expiresAt) {
+            this.deleteToken(token);
+            return null;
+        }
+        // Touch LRU order
+        this.byToken.delete(token);
+        this.byToken.set(token, entry);
+        return `${this.routePrefix}/${token}`;
+    }
+
+    put(cacheKey, buffer, contentType = "image/png", ttlMs = this.ttlMs, nowMs = Date.now()) {
+        if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+            return null;
+        }
+        const token = this.computeToken(cacheKey);
+        if (this.byToken.has(token)) {
+            this.deleteToken(token);
+        }
+
+        const entry = {
+            token,
+            cacheKey,
+            buffer,
+            contentType,
+            bytes: buffer.length,
+            expiresAt: nowMs + Math.max(10000, ttlMs)
+        };
+        this.byToken.set(token, entry);
+        this.keyToToken.set(cacheKey, token);
+        this.totalBytes += entry.bytes;
+        this.evictIfNeeded(nowMs);
+        return `${this.routePrefix}/${token}`;
+    }
+
+    getByToken(token, nowMs = Date.now()) {
+        if (typeof token !== "string" || !/^[a-f0-9]{24}$/.test(token)) {
+            return null;
+        }
+        const entry = this.byToken.get(token);
+        if (!entry) return null;
+        if (nowMs > entry.expiresAt) {
+            this.deleteToken(token);
+            return null;
+        }
+        this.byToken.delete(token);
+        this.byToken.set(token, entry);
+        return { buffer: entry.buffer, contentType: entry.contentType };
+    }
+
+    deleteToken(token) {
+        const entry = this.byToken.get(token);
+        if (!entry) return;
+        this.byToken.delete(token);
+        if (this.keyToToken.get(entry.cacheKey) === token) {
+            this.keyToToken.delete(entry.cacheKey);
+        }
+        this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
+    }
+
+    evictIfNeeded(nowMs = Date.now()) {
+        for (const [token, entry] of this.byToken.entries()) {
+            if (nowMs > entry.expiresAt) {
+                this.deleteToken(token);
+            }
+        }
+        while (this.byToken.size > this.maxEntries || this.totalBytes > this.maxBytes) {
+            const oldest = this.byToken.keys().next().value;
+            if (!oldest) break;
+            this.deleteToken(oldest);
+        }
+    }
+
+    clear() {
+        this.byToken.clear();
+        this.keyToToken.clear();
+        this.totalBytes = 0;
+    }
+}
+
+/**
+ * Fetches an image via cache + optional provider rate limiter, returning the local route URL.
+ */
+async function fetchCachedImageUrl({
+    cacheKey,
+    url,
+    label,
+    frameCache,
+    rateLimiter = null,
+    ttlMs = DEFAULT_CACHE_TTL_MS
+}) {
+    const existing = frameCache.getCachedUrl(cacheKey);
+    if (existing) return existing;
+
+    const runner = () => fetchSafeImage(url, label);
+    const { buffer, contentType } = rateLimiter ? await rateLimiter(runner) : await runner();
+    return frameCache.put(cacheKey, buffer, contentType, ttlMs);
+}
+
+/**
+ * Simple TTL cache for GetCapabilities / metadata JSON responses to avoid redundant metadata polls.
+ */
+class MetadataCache {
+    constructor(defaultTtlMs = 4 * 60 * 1000) {
+        this.defaultTtlMs = defaultTtlMs;
+        this.entries = new Map();
+    }
+
+    get(key, nowMs = Date.now()) {
+        const entry = this.entries.get(key);
+        if (!entry) return null;
+        if (nowMs > entry.expiresAt) {
+            this.entries.delete(key);
+            return null;
+        }
+        return entry.value;
+    }
+
+    set(key, value, ttlMs = this.defaultTtlMs, nowMs = Date.now()) {
+        if (this.entries.size > 64) {
+            const oldest = this.entries.keys().next().value;
+            if (oldest) this.entries.delete(oldest);
+        }
+        this.entries.set(key, { value, expiresAt: nowMs + ttlMs });
+    }
+
+    clear() {
+        this.entries.clear();
+    }
+}
+
+/**
+ * Runs async tasks with bounded concurrency (preserves input order).
+ */
+async function mapWithConcurrency(items, concurrency, worker) {
+    const limit = Math.max(1, concurrency);
+    const results = new Array(items.length);
+    let nextIdx = 0;
+
+    async function runWorker() {
+        while (nextIdx < items.length) {
+            const current = nextIdx++;
+            results[current] = await worker(items[current], current);
+        }
+    }
+
+    const workers = [];
+    for (let i = 0; i < Math.min(limit, items.length); i++) {
+        workers.push(runWorker());
+    }
+    await Promise.all(workers);
+    return results;
+}
+
+module.exports = {
+    USER_AGENT,
+    REQUEST_TIMEOUT_MS,
+    MERCATOR_HALF_WORLD,
+    MERCATOR_RES_Z0,
+    EARTH_RADIUS,
+    TILE_SIZE,
+    MAX_WMS_DIM,
+    MAX_TILES_PER_FRAME,
+    MAX_JSON_BYTES,
+    MAX_XML_BYTES,
+    MAX_IMAGE_BYTES,
+    parseValidCoordinate,
+    parseFiniteNumber,
+    parsePixelDimension,
+    lonLatToMercator,
+    computeViewportSpec,
+    computeVisibleTiles,
+    getUsCanadaBorderLat,
+    isInsideCanada,
+    isInsideUsConus,
+    isInsideBeneluxKnmi,
+    parseIsoDurationMs,
+    formatWmsTimeIso,
+    parseWmsLayerDimensions,
+    selectFrameTimestamps,
+    createRateLimiter,
+    isPngBuffer,
+    isWebpBuffer,
+    sanitizeHttpsUrl,
+    fetchSafeBuffer,
+    fetchSafeJson,
+    fetchSafeText,
+    fetchSafeImage,
+    fetchCachedImageUrl,
+    FrameCache,
+    MetadataCache,
+    mapWithConcurrency
+};

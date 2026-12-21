@@ -1,0 +1,335 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "MMM-UniversalRainRadar Configuration",
+  "description": "Configuration schema for the MagicMirror² MMM-UniversalRainRadar module (worldwide zero-config rain & snow radar with forecast nowcasting).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "lat": {
+      "type": "number",
+      "title": "Latitude",
+      "description": "Latitude of your location anywhere on Earth (-85.0511 to 85.0511).",
+      "minimum": -85.0511,
+      "maximum": 85.0511,
+      "default": 53.5511
+    },
+    "lon": {
+      "type": "number",
+      "title": "Longitude",
+      "description": "Longitude of your location anywhere on Earth (-180 to 180).",
+      "minimum": -180,
+      "maximum": 180,
+      "default": 9.9937
+    },
+    "provider": {
+      "type": "string",
+      "title": "Radar Provider",
+      "description": "Radar data provider selection. 'auto' automatically selects the best free forecast-capable provider for your coordinates. Set a specific provider ID to override auto-routing.",
+      "enum": [
+        "auto",
+        "dwd",
+        "geosphere",
+        "knmi",
+        "metno",
+        "eccc",
+        "iem",
+        "jma",
+        "librewxr",
+        "metno-global"
+      ],
+      "default": "auto"
+    },
+    "customApiUrl": {
+      "type": ["string", "null"],
+      "title": "Custom LibreWXR / Weather-Maps JSON URL",
+      "description": "Optional HTTPS URL to a self-hosted LibreWXR (or RainViewer-v2-compatible) weather-maps.json endpoint used when provider is 'librewxr' or during global fallback.",
+      "default": null
+    },
+    "zoomLevel": {
+      "type": "number",
+      "title": "Map Zoom Level",
+      "description": "Initial Web Mercator map zoom level (7-10 recommended for regional view; tile providers with lower native maxZoom automatically upscale smoothly).",
+      "minimum": 1,
+      "maximum": 18,
+      "default": 9
+    },
+    "updateInterval": {
+      "type": "integer",
+      "title": "Update Interval (ms)",
+      "description": "How often to poll for updated radar and precipitation data in milliseconds (minimum 60000 ms, maximum 86400000 ms).",
+      "minimum": 60000,
+      "maximum": 86400000,
+      "default": 600000
+    },
+    "showIfRainWithin": {
+      "type": "integer",
+      "title": "Show If Rain Within (min)",
+      "description": "Minutes ahead to check for expected precipitation when alwaysVisible is false.",
+      "minimum": 5,
+      "maximum": 120,
+      "default": 120
+    },
+    "rainSearchRadius": {
+      "type": "number",
+      "title": "Rain Search Radius (km)",
+      "description": "Area scan radius in km around your location (used by raw-grid providers like DWD; 0 checks exact location cell, max 50 km).",
+      "minimum": 0,
+      "maximum": 50,
+      "default": 0
+    },
+    "minPrecipitation": {
+      "type": "number",
+      "title": "Minimum Precipitation (mm/h)",
+      "description": "Minimum precipitation rate in mm/h required to trigger the radar when alwaysVisible is false (0 triggers on any detection).",
+      "minimum": 0,
+      "default": 0.1
+    },
+    "alwaysVisible": {
+      "type": "boolean",
+      "title": "Always Visible",
+      "description": "If true, the radar map is always shown. If false, it only appears when precipitation is detected within showIfRainWithin.",
+      "default": false
+    },
+    "displayMode": {
+      "type": "string",
+      "title": "Display Mode",
+      "description": "Visual mode: 'map' shows the full radar map with sparkline; 'chartOnly' renders a compact 2-hour bar chart & countdown card without map tiles or canvas GPU load.",
+      "enum": ["map", "chartOnly"],
+      "default": "map"
+    },
+    "locationLabel": {
+      "type": ["string", "null"],
+      "title": "Location Label",
+      "description": "Optional short label shown in the header (e.g. 'Home' or 'Office') to distinguish multiple radar instances.",
+      "default": null
+    },
+    "timePast": {
+      "type": "integer",
+      "title": "Past Timeframe (min)",
+      "description": "How many minutes into the past the radar animation shows (default 30, max 120; clamped to the active provider's available history).",
+      "minimum": 0,
+      "maximum": 120,
+      "default": 30
+    },
+    "timeFuture": {
+      "type": "integer",
+      "title": "Future Timeframe (min)",
+      "description": "How many minutes into the future the radar nowcast animation shows (max 120; clamped to the active provider's forecast horizon).",
+      "minimum": 0,
+      "maximum": 120,
+      "default": 120
+    },
+    "smoothAnimation": {
+      "type": "boolean",
+      "title": "Smooth Animation",
+      "description": "Continuously advect/morph clouds on raw-grid providers (DWD) and crossfade smoothly between frames on WMS/tile providers (set false for discrete frame steps).",
+      "default": true
+    },
+    "animationFps": {
+      "type": "integer",
+      "title": "Smooth Animation FPS",
+      "description": "Target frame rate (1-30 FPS) when smoothAnimation is true. Default 15 FPS keeps Raspberry Pi GPU load low while clouds glide smoothly.",
+      "minimum": 1,
+      "maximum": 30,
+      "default": 15
+    },
+    "frameStep": {
+      "type": "integer",
+      "title": "Frame Step (min)",
+      "description": "Target minute increment between radar frames (minimum 5, maximum 60). Rate-limited providers like KNMI may widen the effective step automatically to stay well below request limits.",
+      "minimum": 5,
+      "maximum": 60,
+      "default": 10
+    },
+    "animationSpeed": {
+      "type": "integer",
+      "title": "Animation Speed (ms)",
+      "description": "Milliseconds per frameStep interval (controls playback speed in both smooth and discrete modes).",
+      "minimum": 200,
+      "maximum": 60000,
+      "default": 2000
+    },
+    "nowFrameDelay": {
+      "type": "integer",
+      "title": "NOW Frame Delay (ms)",
+      "description": "Optional extra pause in milliseconds when crossing the current NOW (0 min) frame (0 disables pause).",
+      "minimum": 0,
+      "maximum": 60000,
+      "default": 0
+    },
+    "loopEndDelay": {
+      "type": "integer",
+      "title": "Loop End Delay (ms)",
+      "description": "Extra pause in milliseconds on the last forecast frame before restarting the loop (0 disables pause).",
+      "minimum": 0,
+      "maximum": 60000,
+      "default": 1500
+    },
+    "width": {
+      "type": "string",
+      "title": "Width",
+      "description": "CSS width of the module container (e.g. '350px').",
+      "default": "350px"
+    },
+    "height": {
+      "type": "string",
+      "title": "Height",
+      "description": "CSS height of the module container (e.g. '350px').",
+      "default": "350px"
+    },
+    "border": {
+      "type": "string",
+      "title": "Border",
+      "description": "CSS border property for the module container (e.g. 'none' or '2px solid #fff').",
+      "default": "none"
+    },
+    "markerSymbol": {
+      "type": ["string", "null"],
+      "title": "Marker Symbol",
+      "description": "FontAwesome icon class name for the center location marker (set to null or '' to hide the center marker).",
+      "default": "fa-home"
+    },
+    "markerColor": {
+      "type": "string",
+      "title": "Marker Color",
+      "description": "CSS color of the center location marker.",
+      "default": "#ff0000"
+    },
+    "cloudBlur": {
+      "type": "number",
+      "title": "Cloud Smoothing",
+      "description": "Value-space Gaussian smoothing strength applied to raw-grid radar data (DWD) before coloring (0 = crisp bilinear interpolation only).",
+      "minimum": 0,
+      "default": 12
+    },
+    "darkMode": {
+      "type": "boolean",
+      "title": "Dark Mode Map",
+      "description": "Use inverted dark map tiles for two-way mirrors (true) or original full-color bright OSM tiles for dashboards (false).",
+      "default": true
+    },
+    "mapOpacity": {
+      "type": ["number", "null"],
+      "title": "Base Map Opacity",
+      "description": "Opacity (0.0 to 1.0) of the base map layer. Leave null for automatic defaults (0.4 in darkMode, 1.0 in bright mode).",
+      "minimum": 0,
+      "maximum": 1,
+      "default": null
+    },
+    "radarOpacity": {
+      "type": "number",
+      "title": "Radar Layer Opacity",
+      "description": "Opacity (0.0 to 1.0) of the radar precipitation overlay for two-way mirror tuning.",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.75
+    },
+    "mapTileUrl": {
+      "type": "string",
+      "title": "Map Tile URL",
+      "description": "Custom XYZ tile server URL template containing {z}, {x}, and {y} (plus optional {s} subdomain) placeholders.",
+      "default": "https://tile.openstreetmap.de/{z}/{x}/{y}.png"
+    },
+    "showLegend": {
+      "type": "boolean",
+      "title": "Show Legend",
+      "description": "Display the provider-aware precipitation intensity color scale legend.",
+      "default": true
+    },
+    "legendPosition": {
+      "type": "string",
+      "title": "Legend Position",
+      "description": "Placement of the color scale legend ('bottom' and 'top' dock compactly outside the map; 'left' and 'right' render as vertical map overlays).",
+      "enum": ["top", "bottom", "left", "right"],
+      "default": "bottom"
+    },
+    "showCountdown": {
+      "type": "boolean",
+      "title": "Show Countdown",
+      "description": "Show the precipitation start and duration countdown below the frame timestamp.",
+      "default": true
+    },
+    "showRainChart": {
+      "type": "boolean",
+      "title": "Show Rain Intensity Chart",
+      "description": "Display the 2-hour mini precipitation intensity sparkline bar chart docked cleanly below the map.",
+      "default": true
+    },
+    "showTimeline": {
+      "type": "boolean",
+      "title": "Show Timeline Bar",
+      "description": "Display the subtle animation progress bar with a NOW marker at the top edge above the timestamp.",
+      "default": true
+    },
+    "showAlerts": {
+      "type": "boolean",
+      "title": "Show Weather Alerts",
+      "description": "Display a compact color-coded badge when an official weather warning is active (supported by DWD / Bright Sky).",
+      "default": true
+    },
+    "showSearchRadius": {
+      "type": "boolean",
+      "title": "Show Search Radius Circle",
+      "description": "Draw a subtle dashed circle on the map representing your configured rainSearchRadius in km.",
+      "default": false
+    },
+    "showErrorStatus": {
+      "type": "boolean",
+      "title": "Show Outage / Error Status",
+      "description": "Display a compact localized status notice (or inline stale-data warning) when the API fails repeatedly.",
+      "default": true
+    },
+    "language": {
+      "type": "string",
+      "title": "Module Language",
+      "description": "Language for module labels ('auto' follows MagicMirror's global language; set any supported ISO language code to override just for this module).",
+      "enum": [
+        "auto",
+        "ar",
+        "bg",
+        "cs",
+        "da",
+        "de",
+        "el",
+        "en",
+        "es",
+        "et",
+        "fi",
+        "fr",
+        "hi",
+        "hr",
+        "hu",
+        "id",
+        "is",
+        "it",
+        "ja",
+        "ko",
+        "lt",
+        "lv",
+        "nb",
+        "nl",
+        "pl",
+        "pt",
+        "ro",
+        "ru",
+        "sk",
+        "sl",
+        "sv",
+        "th",
+        "tr",
+        "uk",
+        "vi",
+        "zh-cn",
+        "zh-tw"
+      ],
+      "default": "auto"
+    },
+    "logLevel": {
+      "type": "string",
+      "title": "Log Level",
+      "description": "Console/PM2 log verbosity.",
+      "enum": ["NONE", "ERROR", "INFO", "DEBUG"],
+      "default": "ERROR"
+    }
+  }
+}

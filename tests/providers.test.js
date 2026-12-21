@@ -1,0 +1,361 @@
+"use strict";
+
+const { describe, it, beforeEach, afterEach } = require("node:test");
+const assert = require("node:assert/strict");
+
+const base = require("../providers/base.js");
+const openMeteo = require("../providers/openMeteo.js");
+const dwd = require("../providers/dwd.js");
+const geosphere = require("../providers/geosphere.js");
+const knmi = require("../providers/knmi.js");
+const metno = require("../providers/metno.js");
+const eccc = require("../providers/eccc.js");
+const iem = require("../providers/iem.js");
+const jma = require("../providers/jma.js");
+const librewxr = require("../providers/librewxr.js");
+const registry = require("../providers/index.js");
+
+const TINY_PNG = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52
+]);
+
+describe("providers/index.js — Geo-Routing & Manual Provider Selection", () => {
+    it("routes all regional and global areas automatically to forecast-capable providers", () => {
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 53.5511, 9.9937).provider.id, "dwd"); // Hamburg
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 50.9375, 6.9603).provider.id, "dwd"); // Cologne
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 48.1351, 11.5820).provider.id, "dwd"); // Munich (stays DWD!)
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 47.3769, 8.5417).provider.id, "dwd"); // Zurich (stays DWD!)
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 50.0755, 14.4378).provider.id, "dwd"); // Prague
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 48.2082, 16.3738).provider.id, "geosphere"); // Vienna
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 47.2692, 11.4041).provider.id, "geosphere"); // Innsbruck
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 48.1486, 17.1077).provider.id, "geosphere"); // Bratislava
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 46.0569, 14.5058).provider.id, "geosphere"); // Ljubljana
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 45.8150, 15.9819).provider.id, "geosphere"); // Zagreb
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 46.4983, 11.3548).provider.id, "geosphere"); // Bolzano
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 52.3676, 4.9041).provider.id, "knmi"); // Amsterdam (Option A)
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 50.8503, 4.3517).provider.id, "knmi"); // Brussels (Option A)
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 55.6761, 12.5683).provider.id, "metno"); // Copenhagen (full Nordic composite)
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 60.1699, 24.9384).provider.id, "metno"); // Helsinki
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 59.3293, 18.0686).provider.id, "metno"); // Stockholm
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 59.9139, 10.7522).provider.id, "metno"); // Oslo
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 59.4370, 24.7536).provider.id, "librewxr"); // Tallinn (Baltics excluded from MET Norway)
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 56.9496, 24.1052).provider.id, "librewxr"); // Riga
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 43.6532, -79.3832).provider.id, "eccc"); // Toronto
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 45.5017, -73.5673).provider.id, "eccc"); // Montreal
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 49.2827, -123.1207).provider.id, "eccc"); // Vancouver
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 41.8781, -87.6298).provider.id, "iem"); // Chicago
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 47.6062, -122.3321).provider.id, "iem"); // Seattle
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 40.7128, -74.006).provider.id, "iem"); // New York
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 35.6895, 139.6917).provider.id, "jma"); // Tokyo
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 51.5074, -0.1278).provider.id, "librewxr"); // London
+        assert.equal(registry.resolveProvider({ provider: "auto" }, -33.8688, 151.2093).provider.id, "librewxr"); // Sydney
+    });
+
+    it("supports explicit manual override and rejects unknown or out-of-coverage providers", () => {
+        const forcedDwdInAms = registry.resolveProvider({ provider: "dwd" }, 52.3676, 4.9041);
+        assert.equal(forcedDwdInAms.errorCode, null);
+        assert.equal(forcedDwdInAms.provider.id, "dwd");
+
+        const outOfCoverage = registry.resolveProvider({ provider: "jma" }, 53.5511, 9.9937);
+        assert.equal(outOfCoverage.errorCode, "OUT_OF_COVERAGE");
+
+        const invalid = registry.resolveProvider({ provider: "nonexistent" }, 53.5511, 9.9937);
+        assert.equal(invalid.errorCode, "INVALID_PROVIDER");
+
+        const list = registry.listProviders();
+        assert.ok(list.length >= 9);
+        assert.ok(list.every(p => p.supportsForecast === true), "All registered providers must support forecast");
+    });
+});
+
+describe("providers/base.js — FrameCache, Viewport, WMS Parser & Security", () => {
+    it("enforces strict token format and LRU eviction in FrameCache (zero SSRF)", () => {
+        const cache = new base.FrameCache({ maxEntries: 2, maxBytes: 1024 });
+        const url1 = cache.put("k1", TINY_PNG, "image/png");
+        const url2 = cache.put("k2", TINY_PNG, "image/png");
+        assert.match(url1, /^\/MMM-UniversalRainRadar\/frame\/[a-f0-9]{24}$/);
+        const token1 = url1.split("/").pop();
+        assert.ok(cache.getByToken(token1));
+
+        // Adding a 3rd entry evicts oldest (k2 since k1 was touched)
+        cache.put("k3", TINY_PNG, "image/png");
+        assert.equal(cache.getByToken(url2.split("/").pop()), null);
+        assert.equal(cache.getByToken("../etc/passwd"), null);
+        assert.equal(cache.getByToken("https://evil.com"), null);
+    });
+
+    it("parses WMS ISO8601 time & reference_time dimensions and selects balanced frames", () => {
+        const xml = `
+            <Layer>
+                <Name>precipitationfc</Name>
+                <Dimension name="time" units="ISO8601" default="2026-12-21T17:00:00Z">2026-12-21T15:00:00Z/2026-12-21T17:00:00Z/PT5M</Dimension>
+                <Dimension name="reference_time" units="ISO8601" default="2026-12-21T15:00:00Z">2026-12-21T14:00:00Z/2026-12-21T15:00:00Z/PT5M</Dimension>
+            </Layer>`;
+        const dims = base.parseWmsLayerDimensions(xml, "precipitationfc");
+        assert.equal(dims.referenceTimeDefaultMs, Date.parse("2026-12-21T15:00:00Z"));
+        assert.equal(dims.timestampsMs.length, 25);
+
+        const picked = base.selectFrameTimestamps({
+            availableMs: dims.timestampsMs,
+            nowMs: Date.parse("2026-12-21T15:00:00Z"),
+            timePast: 0,
+            timeFuture: 120,
+            stepMin: 15,
+            maxFrames: 10
+        });
+        assert.ok(picked.length <= 10 && picked.length >= 5);
+        assert.equal(picked[0], Date.parse("2026-12-21T15:00:00Z"));
+        assert.equal(picked[picked.length - 1], Date.parse("2026-12-21T17:00:00Z"));
+    });
+
+    it("sanitizes HTTPS URLs and computes clamped Web Mercator viewports & visible tiles", () => {
+        assert.equal(base.sanitizeHttpsUrl("http://insecure.example/x.json"), null);
+        assert.equal(base.sanitizeHttpsUrl("javascript:alert(1)"), null);
+        assert.equal(base.sanitizeHttpsUrl("https://api.example.com/maps.json"), "https://api.example.com/maps.json");
+
+        const vp = base.computeViewportSpec({ lat: 35.6895, lon: 139.6917, zoomLevel: 9, width: "350px", height: "350px" });
+        assert.equal(vp.bbox3857.length, 4);
+        assert.ok(vp.bbox3857[2] > vp.bbox3857[0] && vp.bbox3857[3] > vp.bbox3857[1]);
+
+        const vis = base.computeVisibleTiles(vp, 6, 0);
+        assert.equal(vis.tileZoom, 6);
+        assert.ok(vis.tiles.length >= 1 && vis.tiles.length <= 4);
+    });
+});
+
+describe("providers/openMeteo.js — Global Hybrid Forecast Analysis", () => {
+    it("converts 15-min precipitation (mm/15min -> mm/h), classifies snow/sleet/hail, and computes countdown", () => {
+        const nowMs = Date.parse("2026-12-21T15:00:00Z");
+        const sample = {
+            minutely_15: {
+                time: [
+                    "2026-12-21T15:00",
+                    "2026-12-21T15:15",
+                    "2026-12-21T15:30",
+                    "2026-12-21T15:45",
+                    "2026-12-21T16:00"
+                ],
+                precipitation: [0, 0.25, 0.5, 0, 0],
+                rain: [0, 0, 0, 0, 0],
+                snowfall: [0, 0.2, 0.4, 0, 0],
+                weather_code: [3, 73, 73, 3, 3]
+            }
+        };
+        const res = openMeteo.analyzeOpenMeteoData(sample, nowMs, 120, 0.1);
+        assert.equal(res.hasPrecipitation, true);
+        assert.equal(res.precipType, "snow");
+        assert.equal(res.rainSummary.isOngoing, false);
+        assert.equal(res.rainSummary.startsInMin, 15);
+        assert.equal(res.rainSummary.durationMin, 30);
+        assert.equal(res.rainSummary.peakRateMmH, 2.0);
+        assert.equal(res.rainTimeline.length, 5);
+        assert.equal(res.rainTimeline[1].rateMmH, 1.0);
+        assert.equal(openMeteo.classifyOpenMeteoPrecipType(96, 1, 0), "hail");
+        assert.equal(openMeteo.classifyOpenMeteoPrecipType(67, 1, 1), "sleet");
+    });
+
+    it("falls back cleanly to hourly data when minutely_15 contains nulls", () => {
+        const nowMs = Date.parse("2026-12-21T15:00:00Z");
+        const sample = {
+            minutely_15: {
+                time: ["2026-12-21T15:00"],
+                precipitation: [null]
+            },
+            hourly: {
+                time: ["2026-12-21T15:00", "2026-12-21T16:00"],
+                precipitation: [0.8, 0.0],
+                rain: [0.8, 0],
+                snowfall: [0, 0],
+                weather_code: [61, 3]
+            }
+        };
+        const res = openMeteo.analyzeOpenMeteoData(sample, nowMs, 120, 0.1);
+        assert.equal(res.hasPrecipitation, true);
+        assert.equal(res.precipType, "rain");
+        assert.equal(res.rainSummary.isOngoing, true);
+        assert.equal(res.rainSummary.durationMin, 60);
+    });
+});
+
+describe("Provider-specific logic (IEM HRRR, JMA, ECCC Snow, KNMI, MET Norway, LibreWXR)", () => {
+    let origFetch;
+    beforeEach(() => { origFetch = global.fetch; });
+    afterEach(() => { global.fetch = origFetch; });
+
+    it("computes dynamic HRRR offset minutes relative to model_init_utc and parses JMA timestamps", () => {
+        const initMs = Date.parse("2026-12-21T13:00:00Z");
+        const targetMs = Date.parse("2026-12-21T15:30:00Z");
+        assert.equal(iem.computeHrrrOffsetMinutes(targetMs, initMs), 150);
+        assert.equal(iem.computeHrrrOffsetMinutes(Date.parse("2026-12-21T12:00:00Z"), initMs), null);
+
+        assert.equal(jma.parseJmaTimestampMs("20261221152000"), Date.UTC(2026, 11, 21, 15, 20, 0));
+        assert.ok(Number.isNaN(jma.parseJmaTimestampMs("invalid")));
+
+        assert.equal(librewxr.getEffectiveApiUrl({ customApiUrl: "https://my-wxr.test/maps.json" }), "https://my-wxr.test/maps.json");
+        assert.equal(librewxr.getEffectiveApiUrl({ customApiUrl: "http://bad.test/maps.json" }), librewxr.DEFAULT_LIBREWXR_URL);
+        assert.equal(librewxr.maxPastMin, 120);
+        assert.equal(jma.maxPastMin, 60);
+
+        const lwxrAnalysis = librewxr.buildRadarAnalysisFromTimeline([
+            { mins: 0, rateMmH: 5.5, timestampMs: Date.parse("2026-12-21T17:20:00Z") },
+            { mins: 10, rateMmH: 1.4, timestampMs: Date.parse("2026-12-21T17:30:00Z") },
+            { mins: 20, rateMmH: 0.0, timestampMs: Date.parse("2026-12-21T17:40:00Z") }
+        ], 0.1);
+        assert.equal(lwxrAnalysis.hasPrecipitation, true);
+        assert.equal(lwxrAnalysis.rainSummary.isOngoing, true);
+        assert.equal(lwxrAnalysis.rainSummary.durationMin, 20);
+        assert.equal(lwxrAnalysis.rainSummary.peakRateMmH, 5.5);
+    });
+
+    it("switches ECCC layers to snow + snow extrapolation when precipType === 'snow'", async () => {
+        const requestedUrls = [];
+        global.fetch = async (url) => {
+            requestedUrls.push(String(url));
+            if (String(url).includes("GetCapabilities")) {
+                const layer = String(url).includes("Extrapolation")
+                    ? "Radar_1km_SnowPrecipRate-Extrapolation"
+                    : "RADAR_1KM_RSNO";
+                const xml = layer.includes("Extrapolation")
+                    ? `<Layer><Name>${layer}</Name><Dimension name="time" default="2026-12-21T15:18:00Z">2026-12-21T15:18:00Z/2026-12-21T15:30:00Z/PT6M</Dimension><Dimension name="reference_time" default="2026-12-21T15:18:00Z">2026-12-21T15:18:00Z</Dimension></Layer>`
+                    : `<Layer><Name>${layer}</Name><Dimension name="time" default="2026-12-21T15:12:00Z">2026-12-21T15:00:00Z/2026-12-21T15:12:00Z/PT6M</Dimension></Layer>`;
+                return { ok: true, status: 200, headers: new Headers({ "content-type": "text/xml" }), arrayBuffer: async () => Buffer.from(xml) };
+            }
+            return { ok: true, status: 200, headers: new Headers({ "content-type": "image/png" }), arrayBuffer: async () => TINY_PNG };
+        };
+
+        const frameCache = new base.FrameCache();
+        const metadataCache = new base.MetadataCache();
+        const viewport = base.computeViewportSpec({ lat: 43.6532, lon: -79.3832, zoomLevel: 8, width: "350px", height: "350px" });
+        const result = await eccc.fetchData({
+            config: { timePast: 12, timeFuture: 18, frameStep: 6 },
+            nowMs: Date.parse("2026-12-21T15:12:00Z"),
+            viewport,
+            precipType: "snow",
+            frameCache,
+            metadataCache
+        });
+
+        assert.equal(result.renderMode, "wms");
+        assert.ok(result.frames.length >= 2);
+        assert.ok(requestedUrls.some(u => u.includes("RADAR_1KM_RSNO")));
+        assert.ok(requestedUrls.some(u => u.includes("Radar_1km_SnowPrecipRate-Extrapolation")));
+    });
+
+    it("loads MET Norway observations + nowcast tiles with yr-chroma pixel mode", async () => {
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("precipitation-observations/available.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        maxzoom: 6,
+                        times: [{ time: "2026-12-21T14:50:00Z", tiles: { png: "https://tiles.yr.no/obs/t1/{z}/{x}/{y}.png" } }]
+                    })
+                };
+            }
+            if (s.includes("precipitation-nowcast/available.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        maxzoom: 6,
+                        times: [
+                            { time: "2026-12-21T15:00:00Z", tiles: { png: "https://tiles.yr.no/fc/t2/{z}/{x}/{y}.png" } },
+                            { time: "2026-12-21T15:30:00Z", tiles: { png: "https://tiles.yr.no/fc/t3/{z}/{x}/{y}.png" } }
+                        ]
+                    })
+                };
+            }
+            return { ok: true, status: 200, headers: new Headers({ "content-type": "image/png" }), arrayBuffer: async () => TINY_PNG };
+        };
+
+        const frameCache = new base.FrameCache();
+        const metadataCache = new base.MetadataCache();
+        const viewport = base.computeViewportSpec({ lat: 60.1699, lon: 24.9384, zoomLevel: 9, width: "350px", height: "350px" });
+        const result = await metno.fetchData({
+            config: { timePast: 30, timeFuture: 60, frameStep: 10 },
+            nowMs: Date.parse("2026-12-21T15:00:00Z"),
+            viewport,
+            frameCache,
+            metadataCache
+        });
+
+        assert.equal(result.renderMode, "tiles");
+        assert.equal(result.tilePixelMode, "yr-chroma");
+        assert.equal(result.tileZoom, 6);
+        assert.equal(result.frames.length, 3);
+        assert.ok(result.frames[0].tiles[0].url.startsWith("/MMM-UniversalRainRadar/frame/"));
+    });
+
+    it("builds distinct KNMI datasets for past (precipitation) and forecast (precipitationfc)", () => {
+        const vp = base.computeViewportSpec({ lat: 52.3676, lon: 4.9041, zoomLevel: 9, width: "350px", height: "350px" });
+        const pastUrl = knmi.buildKnmiGetMapUrl({
+            dataset: "radar_reflectivity_composites",
+            layer: "precipitation",
+            timeIso: "2026-12-21T14:30:00Z",
+            referenceTimeIso: null,
+            viewport: vp
+        });
+        const fcUrl = knmi.buildKnmiGetMapUrl({
+            dataset: "radar_forecast",
+            layer: "precipitationfc",
+            timeIso: "2026-12-21T16:00:00Z",
+            referenceTimeIso: "2026-12-21T15:00:00Z",
+            viewport: vp
+        });
+        assert.ok(pastUrl.includes("DATASET=radar_reflectivity_composites") && !pastUrl.includes("DIM_REFERENCE_TIME"));
+        assert.ok(fcUrl.includes("DATASET=radar_forecast") && fcUrl.includes("DIM_REFERENCE_TIME="));
+    });
+
+    it("quantizes and encodes DWD precipitation grids cleanly", () => {
+        const vals = new Uint16Array([0, 0, 10, 0, 100]);
+        const b64 = dwd.quantizeAndByteRleEncode(vals);
+        assert.ok(typeof b64 === "string" && b64.length > 0);
+        assert.equal(dwd.isAvailable(53.5511, 9.9937), true);
+        assert.equal(dwd.isAvailable(35.6895, 139.6917), false);
+    });
+
+    it("rasterizes GeoSphere Austria INCA GeoJSON frames into latlon RLE grids", async () => {
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("/metadata")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        available_forecast_reftimes: ["2026-12-21T16:00+00:00", "2026-12-21T15:30+00:00"]
+                    })
+                };
+            }
+            const isPast = s.includes("forecast_offset=");
+            return {
+                ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                json: async () => ({
+                    timestamps: isPast
+                        ? ["2026-12-21T15:30+00:00", "2026-12-21T15:45+00:00"]
+                        : ["2026-12-21T16:00+00:00", "2026-12-21T16:15+00:00", "2026-12-21T16:30+00:00"],
+                    features: [
+                        { geometry: { coordinates: [11.35, 47.25] }, properties: { parameters: { rr: { data: isPast ? [0.2, 0.3] : [0.5, 0.4, 0.1] } } } },
+                        { geometry: { coordinates: [11.45, 47.30] }, properties: { parameters: { rr: { data: isPast ? [0.0, 0.1] : [0.2, 0.1, 0.0] } } } }
+                    ]
+                })
+            };
+        };
+
+        const metadataCache = new base.MetadataCache();
+        const viewport = base.computeViewportSpec({ lat: 47.2692, lon: 11.4041, zoomLevel: 9, width: "300px", height: "300px" });
+        const result = await geosphere.fetchData({
+            config: { timePast: 30, timeFuture: 60 },
+            nowMs: Date.parse("2026-12-21T16:00:00Z"),
+            viewport,
+            metadataCache
+        });
+
+        assert.equal(result.renderMode, "grid");
+        assert.equal(result.projection, "latlon");
+        assert.equal(result.bbox.length, 4);
+        assert.equal(result.frames.length, 5);
+        assert.equal(result.frames[0].mins, -30);
+        assert.equal(result.frames[4].mins, 30);
+        assert.ok(result.frames.every(f => typeof f.b64 === "string" && f.b64.length > 0));
+    });
+});

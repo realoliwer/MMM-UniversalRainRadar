@@ -1,0 +1,346 @@
+"use strict";
+
+const { describe, it, beforeEach, afterEach } = require("node:test");
+const assert = require("node:assert/strict");
+const Module = require("node:module");
+const path = require("node:path");
+const zlib = require("node:zlib");
+
+const helperPath = path.resolve(__dirname, "..", "node_helper.js");
+
+const TINY_PNG = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52
+]);
+
+function loadFreshHelper() {
+    const notifications = [];
+    const logs = [];
+    const routes = new Map();
+    const origLoad = Module._load;
+
+    Module._load = function(request, parent, isMain) {
+        if (request === "node_helper") {
+            return {
+                create(def) {
+                    return Object.assign({
+                        name: "MMM-UniversalRainRadar",
+                        expressApp: {
+                            get(routePath, handler) {
+                                routes.set(routePath, handler);
+                            }
+                        },
+                        sendSocketNotification(notification, payload) {
+                            notifications.push({ notification, payload });
+                        }
+                    }, def);
+                }
+            };
+        }
+        if (request === "logger") {
+            return {
+                info: (msg) => logs.push(["INFO", msg]),
+                warn: (msg) => logs.push(["WARN", msg]),
+                debug: (msg) => logs.push(["DEBUG", msg]),
+                error: (msg) => logs.push(["ERROR", msg])
+            };
+        }
+        return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+        delete require.cache[helperPath];
+        const helper = require(helperPath);
+        helper.start();
+        return { helper, notifications, logs, routes };
+    } finally {
+        Module._load = origLoad;
+    }
+}
+
+function encodeCompressedGrid(grid2d) {
+    const rows = grid2d.length;
+    const cols = grid2d[0].length;
+    const buf = Buffer.alloc(rows * cols * 2);
+    let idx = 0;
+    for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+            buf.writeUInt16LE(grid2d[r][c], idx * 2);
+            idx++;
+        }
+    }
+    return zlib.deflateSync(buf).toString("base64");
+}
+
+describe("node_helper.js", () => {
+    let origFetch;
+    let helper;
+    let notifications;
+    let logs;
+    let routes;
+
+    beforeEach(() => {
+        origFetch = global.fetch;
+        ({ helper, notifications, logs, routes } = loadFreshHelper());
+    });
+
+    afterEach(() => {
+        helper.stop();
+        global.fetch = origFetch;
+    });
+
+    it("serves cached frame buffers on Express route and returns 404 for unknown/invalid tokens", () => {
+        const handler = routes.get("/MMM-UniversalRainRadar/frame/:token");
+        assert.equal(typeof handler, "function");
+
+        const url = helper.frameCache.put("test-key", TINY_PNG, "image/png");
+        const token = url.split("/").pop();
+
+        const resHeaders = {};
+        let sentBody = null;
+        let endedStatus = null;
+        handler(
+            { params: { token } },
+            {
+                set(k, v) { resHeaders[k] = v; },
+                send(b) { sentBody = b; },
+                status(code) { endedStatus = code; return { end() {} }; }
+            }
+        );
+        assert.equal(resHeaders["Content-Type"], "image/png");
+        assert.equal(resHeaders["X-Content-Type-Options"], "nosniff");
+        assert.deepEqual(sentBody, TINY_PNG);
+        assert.equal(endedStatus, null);
+
+        // Unknown / malicious token -> 404
+        let badStatus = null;
+        handler(
+            { params: { token: "../../secret" } },
+            {
+                status(code) { badStatus = code; return { end() {} }; }
+            }
+        );
+        assert.equal(badStatus, 404);
+    });
+
+    it("runs native DWD path for Hamburg without calling Open-Meteo", async () => {
+        const nowMs = Math.floor(Date.now() / (5 * 60000)) * (5 * 60000);
+        const calledUrls = [];
+        const grid = [[0, 0, 0], [0, 10, 0], [0, 0, 0]];
+        const b64 = encodeCompressedGrid(grid);
+
+        global.fetch = async (url) => {
+            const s = String(url);
+            calledUrls.push(s);
+            if (s.includes("/radar")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        bbox: [303, 542, 305, 544],
+                        latlon_position: { x: 1, y: 1 },
+                        radar: [
+                            { timestamp: new Date(nowMs).toISOString(), precipitation_5: b64 },
+                            { timestamp: new Date(nowMs + 5 * 60000).toISOString(), precipitation_5: b64 }
+                        ]
+                    })
+                };
+            }
+            if (s.includes("/weather")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ weather: [{ timestamp: new Date(nowMs).toISOString(), condition: "rain" }] })
+                };
+            }
+            if (s.includes("/alerts")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ alerts: [] })
+                };
+            }
+            throw new Error(`Unexpected URL: ${s}`);
+        };
+
+        const state = helper.getOrCreateInstance("hamburg");
+        state.config = { instanceId: "hamburg", lat: 53.5511, lon: 9.9937, provider: "auto", alwaysVisible: false, logLevel: "INFO" };
+        await helper.checkWeather("hamburg");
+
+        assert.ok(!calledUrls.some(u => u.includes("open-meteo")), "DWD must not call Open-Meteo");
+        const msg = notifications.find(n => n.notification === "SHOW_RADAR");
+        assert.ok(msg);
+        assert.equal(msg.payload.show, true);
+        assert.equal(msg.payload.providerMeta.id, "dwd");
+        assert.equal(msg.payload.providerMeta.usesOpenMeteo, false);
+        assert.equal(msg.payload.radarPayload.renderMode, "grid");
+    });
+
+    it("hides radar on dry Open-Meteo forecast without fetching WMS/tile frames when alwaysVisible is false", async () => {
+        const nowMs = Math.floor(Date.now() / (15 * 60000)) * (15 * 60000);
+        const calledUrls = [];
+
+        global.fetch = async (url) => {
+            const s = String(url);
+            calledUrls.push(s);
+            if (s.includes("open-meteo")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        minutely_15: {
+                            time: [0, 15, 30, 45].map(m => new Date(nowMs + m * 60000).toISOString().slice(0, 16)),
+                            precipitation: [0, 0, 0, 0],
+                            rain: [0, 0, 0, 0],
+                            snowfall: [0, 0, 0, 0],
+                            weather_code: [1, 1, 1, 1]
+                        }
+                    })
+                };
+            }
+            throw new Error(`Should not fetch radar tiles when dry & alwaysVisible=false: ${s}`);
+        };
+
+        const state = helper.getOrCreateInstance("tokyo_dry");
+        state.config = { instanceId: "tokyo_dry", lat: 35.6895, lon: 139.6917, provider: "auto", alwaysVisible: false, logLevel: "INFO" };
+        await helper.checkWeather("tokyo_dry");
+
+        assert.equal(calledUrls.length, 1);
+        const msg = notifications.find(n => n.notification === "SHOW_RADAR");
+        assert.ok(msg);
+        assert.equal(msg.payload.show, false);
+        assert.equal(msg.payload.providerMeta.id, "jma");
+        assert.equal(msg.payload.providerMeta.usesOpenMeteo, true);
+    });
+
+    it("falls back automatically from librewxr to metno-global when LibreWXR fails in auto mode", async () => {
+        const nowMs = Math.floor(Date.now() / (15 * 60000)) * (15 * 60000);
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("open-meteo")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        minutely_15: {
+                            time: [0, 15, 30, 45].map(m => new Date(nowMs + m * 60000).toISOString().slice(0, 16)),
+                            precipitation: [0.5, 0.5, 0, 0],
+                            rain: [0.5, 0.5, 0, 0],
+                            snowfall: [0, 0, 0, 0],
+                            weather_code: [61, 61, 3, 3]
+                        }
+                    })
+                };
+            }
+            if (s.includes("librewxr")) {
+                return { ok: false, status: 503, headers: new Headers() };
+            }
+            if (s.includes("precipitation-amount/available.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        maxzoom: 5,
+                        times: [
+                            { time: new Date(nowMs).toISOString(), tiles: { png: "https://tiles.yr.no/global/t0/{z}/{x}/{y}.png" } },
+                            { time: new Date(nowMs + 3600000).toISOString(), tiles: { png: "https://tiles.yr.no/global/t1/{z}/{x}/{y}.png" } }
+                        ]
+                    })
+                };
+            }
+            return { ok: true, status: 200, headers: new Headers({ "content-type": "image/png" }), arrayBuffer: async () => TINY_PNG };
+        };
+
+        const state = helper.getOrCreateInstance("sydney");
+        state.config = { instanceId: "sydney", lat: -33.8688, lon: 151.2093, provider: "auto", alwaysVisible: false, logLevel: "INFO" };
+        await helper.checkWeather("sydney");
+
+        const msg = notifications.find(n => n.notification === "SHOW_RADAR");
+        assert.ok(msg);
+        assert.equal(msg.payload.show, true);
+        assert.equal(msg.payload.providerMeta.id, "metno-global");
+        assert.equal(msg.payload.radarPayload.tilePixelMode, "yr-chroma");
+    });
+
+    it("rejects out-of-coverage manual provider immediately and sanitizes CLIENT_DEBUG", async () => {
+        const state = helper.getOrCreateInstance("bad_cov");
+        state.config = { instanceId: "bad_cov", lat: 53.5511, lon: 9.9937, provider: "jma", logLevel: "DEBUG" };
+        await helper.checkWeather("bad_cov");
+
+        const err = notifications.find(n => n.notification === "RADAR_ERROR");
+        assert.ok(err);
+        assert.equal(err.payload.code, "OUT_OF_COVERAGE");
+
+        logs.length = 0;
+        helper.socketNotificationReceived("CLIENT_DEBUG", { instanceId: "bad_cov", message: "line1\nline2" });
+        assert.ok(logs.some(([lvl, m]) => lvl === "INFO" && m.includes("[Client] line1 line2")));
+    });
+
+    it("logs clear one-time diagnostic notices when config options are clamped or unsupported by the active provider", () => {
+        const state = helper.getOrCreateInstance("diag_test");
+        state.config = {
+            instanceId: "diag_test",
+            timePast: 90,
+            timeFuture: 120,
+            zoomLevel: 10,
+            rainSearchRadius: 15,
+            customApiUrl: "http://insecure.local/maps.json",
+            logLevel: "INFO"
+        };
+        const fakeProvider = {
+            id: "jma",
+            maxPastMin: 60,
+            maxFutureMin: 60,
+            maxZoom: 9,
+            nativeStepMin: 5,
+            nativePrecipitationData: false
+        };
+
+        logs.length = 0;
+        helper.logProviderCapabilityNotices(state, fakeProvider, state.config, false);
+        const firstCount = logs.length;
+        assert.ok(logs.some(([, m]) => m.includes("timePast=90") && m.includes("max 60 min")));
+        assert.ok(logs.some(([, m]) => m.includes("timeFuture=120") && m.includes("max 60 min")));
+        assert.ok(logs.some(([, m]) => m.includes("zoomLevel=10") && m.includes("maxZoom=9")));
+        assert.ok(logs.some(([, m]) => m.includes("rainSearchRadius=15")));
+        assert.ok(logs.some(([lvl, m]) => lvl === "ERROR" && m.includes("customApiUrl")));
+
+        // Subsequent polls must NOT duplicate the same one-time notices
+        helper.logProviderCapabilityNotices(state, fakeProvider, state.config, false);
+        assert.equal(logs.length, firstCount);
+    });
+
+    it("preserves last valid Open-Meteo sparkline when a transient 429 occurs on an alwaysVisible map", async () => {
+        const nowMs = Math.floor(Date.now() / (15 * 60000)) * (15 * 60000);
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("open-meteo")) {
+                return { ok: false, status: 429, headers: new Headers() };
+            }
+            if (s.includes("precipitation-amount/available.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        maxzoom: 5,
+                        times: [
+                            { time: new Date(nowMs).toISOString(), tiles: { png: "https://tiles.yr.no/global/t0/{z}/{x}/{y}.png" } },
+                            { time: new Date(nowMs + 3600000).toISOString(), tiles: { png: "https://tiles.yr.no/global/t1/{z}/{x}/{y}.png" } }
+                        ]
+                    })
+                };
+            }
+            return { ok: true, status: 200, headers: new Headers({ "content-type": "image/png" }), arrayBuffer: async () => TINY_PNG };
+        };
+
+        const state = helper.getOrCreateInstance("om_429");
+        state.config = { instanceId: "om_429", lat: -33.8688, lon: 151.2093, provider: "metno-global", alwaysVisible: true, logLevel: "INFO" };
+        state.lastGoodAnalysis = {
+            hasPrecipitation: true,
+            rainSummary: { isNearbyOnly: false, isOngoing: true, startsInMin: 0, durationMin: 45, continuesBeyondForecast: false, peakRateMmH: 2.0 },
+            rainTimeline: [{ mins: 0, rateMmH: 2.0 }, { mins: 15, rateMmH: 1.5 }],
+            precipType: "rain",
+            stats: { centerPeakMmH: 2.0, areaPeakMmH: 2.0 }
+        };
+
+        await helper.checkWeather("om_429");
+        const msg = notifications.find(n => n.notification === "SHOW_RADAR");
+        assert.ok(msg);
+        assert.equal(msg.payload.show, true);
+        assert.equal(msg.payload.rainTimeline.length, 2);
+        assert.equal(msg.payload.rainSummary.durationMin, 45);
+    });
+});
