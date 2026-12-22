@@ -1,6 +1,5 @@
 "use strict";
 
-const zlib = require("node:zlib");
 const {
     createRateLimiter,
     fetchSafeJson,
@@ -9,6 +8,8 @@ const {
     selectFrameTimestamps,
     sanitizeHttpsUrl,
     parseFiniteNumber,
+    samplePngCenter3x3,
+    buildRadarAnalysisFromTimeline,
     mapWithConcurrency
 } = require("./base.js");
 
@@ -37,179 +38,11 @@ function getEffectiveApiUrl(config) {
  * Averages a 3x3 neighborhood around (px, py) to avoid single-pixel radar speckle.
  */
 function sampleDbzPngMmH(buf, px, py) {
-    if (!Buffer.isBuffer(buf) || buf.length < 33) return 0;
-    try {
-        // Verify PNG signature & IHDR chunk
-        if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return 0;
-        const w = buf.readUInt32BE(16);
-        const h = buf.readUInt32BE(20);
-        const bitDepth = buf[24];
-        const colorType = buf[25];
-        const interlaceMethod = buf[28];
-        if (
-            w <= 0 || h <= 0 || w > 1024 || h > 1024
-            || bitDepth !== 8
-            || interlaceMethod !== 0
-            || ![0, 2, 3, 4, 6].includes(colorType)
-        ) {
-            return 0;
-        }
-
-        let pos = 8;
-        const idats = [];
-        let plte = null;
-        let trns = null;
-        while (pos + 12 <= buf.length) {
-            const len = buf.readUInt32BE(pos);
-            const type = buf.toString("ascii", pos + 4, pos + 8);
-            const dataEnd = pos + 8 + len;
-            if (dataEnd > buf.length) break;
-            const data = buf.subarray(pos + 8, dataEnd);
-            if (type === "IDAT") idats.push(data);
-            else if (type === "PLTE") plte = data;
-            else if (type === "tRNS") trns = data;
-            else if (type === "IEND") break;
-            pos += 12 + len;
-        }
-        if (idats.length === 0) return 0;
-
-        const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
-        const stride = w * bpp;
-        const raw = zlib.inflateSync(Buffer.concat(idats), { maxOutputLength: (stride + 1) * h + 64 });
-        const maxRow = Math.min(h - 1, Math.max(0, py + 1));
-        const minRow = Math.max(0, py - 1);
-        const minCol = Math.max(0, px - 1);
-        const maxCol = Math.min(w - 1, px + 1);
-
-        let prev = Buffer.alloc(stride);
-        let curr = Buffer.alloc(stride);
-        let sumMmh = 0;
-        let count = 0;
-
-        for (let y = 0; y <= maxRow; y++) {
-            const rowStart = y * (stride + 1);
-            if (rowStart + stride >= raw.length) break;
-            const f = raw[rowStart];
-            const srcOff = rowStart + 1;
-            for (let x = 0; x < stride; x++) {
-                const rawB = raw[srcOff + x];
-                const a = x >= bpp ? curr[x - bpp] : 0;
-                const b = prev[x];
-                const c = x >= bpp ? prev[x - bpp] : 0;
-                let val = rawB;
-                if (f === 1) val = (rawB + a) & 255;
-                else if (f === 2) val = (rawB + b) & 255;
-                else if (f === 3) val = (rawB + ((a + b) >> 1)) & 255;
-                else if (f === 4) {
-                    const p = a + b - c;
-                    const pa = Math.abs(p - a);
-                    const pb = Math.abs(p - b);
-                    const pc = Math.abs(p - c);
-                    const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
-                    val = (rawB + pr) & 255;
-                }
-                curr[x] = val;
-            }
-
-            if (y >= minRow) {
-                for (let x = minCol; x <= maxCol; x++) {
-                    const off = x * bpp;
-                    let r = 0;
-                    let alpha = 0;
-                    if (colorType === 3) {
-                        const idx = curr[off];
-                        alpha = trns && idx < trns.length ? trns[idx] : 255;
-                        r = plte && idx * 3 + 2 < plte.length ? plte[idx * 3] : 0;
-                    } else if (colorType === 6) {
-                        r = curr[off];
-                        alpha = curr[off + 3];
-                    } else if (colorType === 4) {
-                        r = curr[off];
-                        alpha = curr[off + 1];
-                    } else {
-                        r = curr[off];
-                        alpha = r > 0 ? 255 : 0;
-                    }
-                    if (alpha >= 16 && r > 36) {
-                        const dbz = r - 32;
-                        sumMmh += Math.pow(10, (dbz - 23.0103) / 16);
-                    }
-                    count++;
-                }
-            }
-
-            if (y < maxRow) {
-                const tmp = prev;
-                prev = curr;
-                curr = tmp;
-            }
-        }
-        return count > 0 ? Number((sumMmh / count).toFixed(2)) : 0;
-    } catch {
-        return 0;
-    }
-}
-
-function buildRadarAnalysisFromTimeline(timeline, minPrecipitation = 0.1, showIfRainWithin = 120) {
-    if (!Array.isArray(timeline) || timeline.length === 0) return null;
-    const thresholdMmH = Math.max(0, Number(minPrecipitation) || 0);
-    const maxTriggerMin = parseFiniteNumber(showIfRainWithin, 120, 5, 120);
-    const isWet = (rate) => rate > 0 && (thresholdMmH === 0 ? true : rate >= thresholdMmH);
-
-    const firstWetIdx = timeline.findIndex(pt => isWet(pt.rateMmH) && pt.mins <= maxTriggerMin);
-    const centerPeakMmH = timeline.reduce(
-        (max, pt) => (pt.mins <= maxTriggerMin ? Math.max(max, pt.rateMmH) : max),
-        0
-    );
-
-    if (firstWetIdx === -1) {
-        return {
-            hasPrecipitation: false,
-            rainSummary: null,
-            rainTimeline: timeline,
-            stats: { centerPeakMmH, areaPeakMmH: centerPeakMmH }
-        };
-    }
-
-    const firstWet = timeline[firstWetIdx];
-    const isOngoing = firstWet.mins <= 0;
-    const startsInMin = isOngoing ? 0 : Math.max(5, Math.round(firstWet.mins / 5) * 5);
-
-    const deltas = [];
-    for (let i = 1; i < timeline.length; i++) {
-        const d = Math.round(timeline[i].mins - timeline[i - 1].mins);
-        if (d > 0) deltas.push(d);
-    }
-    deltas.sort((a, b) => a - b);
-    const nominalStepMin = deltas.length > 0 ? Math.max(5, deltas[Math.floor(deltas.length / 2)]) : 10;
-
-    let lastWetIdx = firstWetIdx;
-    let peakRateMmH = firstWet.rateMmH;
-    for (let i = firstWetIdx + 1; i < timeline.length; i++) {
-        if (isWet(timeline[i].rateMmH)) {
-            lastWetIdx = i;
-            if (timeline[i].rateMmH > peakRateMmH) peakRateMmH = timeline[i].rateMmH;
-        } else {
-            break;
-        }
-    }
-
-    const spanMin = Math.max(0, Math.round(timeline[lastWetIdx].mins - firstWet.mins));
-    return {
-        hasPrecipitation: true,
-        rainSummary: {
-            isNearbyOnly: false,
-            isOngoing,
-            startsInMin,
-            durationMin: spanMin + nominalStepMin,
-            continuesBeyondForecast: lastWetIdx === timeline.length - 1,
-            peakRateMmH,
-            firstTimestampMs: firstWet.timestampMs,
-            firstTimestamp: new Date(firstWet.timestampMs).toISOString()
-        },
-        rainTimeline: timeline,
-        stats: { centerPeakMmH, areaPeakMmH: centerPeakMmH }
-    };
+    return samplePngCenter3x3(buf, px, py, (r, _g, _b, alpha) => {
+        if (alpha < 16 || r <= 36) return 0;
+        const dbz = r - 32;
+        return Math.pow(10, (dbz - 23.0103) / 16);
+    });
 }
 
 async function fetchMetadata(apiUrl, metadataCache, log) {

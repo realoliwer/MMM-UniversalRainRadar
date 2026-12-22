@@ -5,7 +5,8 @@ const {
     EARTH_RADIUS,
     fetchSafeJson,
     parseFiniteNumber,
-    createRateLimiter
+    createRateLimiter,
+    buildRadarAnalysisFromTimeline
 } = require("./base.js");
 const { QUANT_MAX_MMH } = require("../radarRenderer.js");
 
@@ -221,14 +222,55 @@ async function fetchGeoJsonSafe(url, label) {
     }
 }
 
-async function fetchData({ config, nowMs, viewport, metadataCache, log = () => {} }) {
+function sampleIncaGridAtLocation(grid, rows, cols, bbox, lat, lon, searchRadiusKm = 0) {
+    const [minLat, minLon, maxLat, maxLon] = bbox;
+    const latSpan = Math.max(1e-6, maxLat - minLat);
+    const lonSpan = Math.max(1e-6, maxLon - minLon);
+    const centerC = Math.max(0, Math.min(cols - 1, Math.round(((lon - minLon) / lonSpan) * (cols - 1))));
+    const centerR = Math.max(0, Math.min(rows - 1, Math.round(((maxLat - lat) / latSpan) * (rows - 1))));
+    const centerRateMmH = Number((grid[centerR * cols + centerC] || 0).toFixed(2));
+
+    const radiusKm = Math.max(0, Math.min(50, Number(searchRadiusKm) || 0));
+    if (radiusKm <= 0) {
+        return { centerRateMmH, areaRateMmH: centerRateMmH };
+    }
+
+    const midLatRad = (((minLat + maxLat) / 2) * Math.PI) / 180;
+    const kmPerRow = Math.max(0.25, ((maxLat - minLat) * 111.32) / Math.max(1, rows - 1));
+    const kmPerCol = Math.max(0.25, ((maxLon - minLon) * 111.32 * Math.max(0.2, Math.cos(midLatRad))) / Math.max(1, cols - 1));
+    const rSteps = Math.ceil(radiusKm / kmPerRow);
+    const cSteps = Math.ceil(radiusKm / kmPerCol);
+    const rMin = Math.max(0, centerR - rSteps);
+    const rMax = Math.min(rows - 1, centerR + rSteps);
+    const cMin = Math.max(0, centerC - cSteps);
+    const cMax = Math.min(cols - 1, centerC + cSteps);
+    const rSq = radiusKm * radiusKm;
+
+    let maxArea = centerRateMmH;
+    for (let r = rMin; r <= rMax; r++) {
+        const dyKm = (r - centerR) * kmPerRow;
+        const rowOff = r * cols;
+        for (let c = cMin; c <= cMax; c++) {
+            const dxKm = (c - centerC) * kmPerCol;
+            if (dxKm * dxKm + dyKm * dyKm > rSq) continue;
+            const v = grid[rowOff + c] || 0;
+            if (v > maxArea) maxArea = v;
+        }
+    }
+    return { centerRateMmH, areaRateMmH: Number(maxArea.toFixed(2)) };
+}
+
+async function fetchData({ lat, lon, config, nowMs, viewport, metadataCache, log = () => {} }) {
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 75);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 180);
+    const searchRadiusKm = parseFiniteNumber(config.rainSearchRadius, 0, 0, 50);
     const bbox = computeGeoSphereBbox(viewport);
     const bboxStr = bbox.join(",");
     const baseNowMs = Math.floor(nowMs / (SLOT_MINUTES * 60000)) * (SLOT_MINUTES * 60000);
+    const targetLat = Number.isFinite(Number(lat)) ? Number(lat) : viewport.lat;
+    const targetLon = Number.isFinite(Number(lon)) ? Number(lon) : viewport.lon;
 
-    const payloadCacheKey = `geosphere:grid:${bboxStr}:${baseNowMs}:${clampedPast}:${clampedFuture}`;
+    const payloadCacheKey = `geosphere:grid:${bboxStr}:${baseNowMs}:${clampedPast}:${clampedFuture}:${targetLat.toFixed(3)}:${targetLon.toFixed(3)}:${searchRadiusKm}`;
     const cachedPayload = metadataCache.get(payloadCacheKey);
     if (cachedPayload) {
         log("DEBUG", `[GeoSphere] Serving cached INCA nowcast grid (${bboxStr})`);
@@ -286,11 +328,29 @@ async function fetchData({ config, nowMs, viewport, metadataCache, log = () => {
         throw err;
     }
 
-    const frames = sortedTs.map(ts => ({
-        timestamp: new Date(ts).toISOString(),
-        mins: Math.round((ts - baseNowMs) / 60000),
-        b64: quantizeMmHAndRleEncode(framesByTs.get(ts))
-    }));
+    const futurePoints = [];
+    const frames = sortedTs.map(ts => {
+        const grid = framesByTs.get(ts);
+        const mins = Math.round((ts - baseNowMs) / 60000);
+        if (mins >= 0) {
+            const sampled = sampleIncaGridAtLocation(grid, rows, cols, bbox, targetLat, targetLon, searchRadiusKm);
+            futurePoints.push({
+                mins,
+                timestampMs: ts,
+                rateMmH: sampled.centerRateMmH,
+                areaRateMmH: sampled.areaRateMmH
+            });
+        }
+        return {
+            timestamp: new Date(ts).toISOString(),
+            mins,
+            b64: quantizeMmHAndRleEncode(grid)
+        };
+    });
+
+    const radarAnalysis = futurePoints.length >= 2
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120)
+        : null;
 
     const payload = {
         renderMode: "grid",
@@ -299,6 +359,7 @@ async function fetchData({ config, nowMs, viewport, metadataCache, log = () => {
         rows,
         cols,
         scale: 1,
+        radarAnalysis,
         frames
     };
     metadataCache.set(payloadCacheKey, payload, 4 * 60 * 1000);

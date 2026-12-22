@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const zlib = require("node:zlib");
 const { version: MODULE_VERSION } = require("../package.json");
 
 const USER_AGENT = `MMM-UniversalRainRadar/${MODULE_VERSION} (+https://github.com/realoliwer/MMM-UniversalRainRadar)`;
@@ -787,6 +788,235 @@ class MetadataCache {
 }
 
 /**
+ * Pure Node.js (zero-dep) PNG 3x3 center-pixel sampler supporting color types 0, 2, 3, 4, 6.
+ * Calls pixelToMmH(r, g, b, alpha) for each sampled pixel and returns the averaged mm/h rate.
+ */
+function samplePngCenter3x3(buf, px, py, pixelToMmH) {
+    if (!Buffer.isBuffer(buf) || buf.length < 33 || typeof pixelToMmH !== "function") return 0;
+    try {
+        if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return 0;
+        const w = buf.readUInt32BE(16);
+        const h = buf.readUInt32BE(20);
+        const bitDepth = buf[24];
+        const colorType = buf[25];
+        const interlaceMethod = buf[28];
+        if (
+            w <= 0 || h <= 0 || w > 1024 || h > 1024
+            || bitDepth !== 8
+            || interlaceMethod !== 0
+            || ![0, 2, 3, 4, 6].includes(colorType)
+        ) {
+            return 0;
+        }
+
+        let pos = 8;
+        const idats = [];
+        let plte = null;
+        let trns = null;
+        while (pos + 12 <= buf.length) {
+            const len = buf.readUInt32BE(pos);
+            const type = buf.toString("ascii", pos + 4, pos + 8);
+            const dataEnd = pos + 8 + len;
+            if (dataEnd > buf.length) break;
+            const data = buf.subarray(pos + 8, dataEnd);
+            if (type === "IDAT") idats.push(data);
+            else if (type === "PLTE") plte = data;
+            else if (type === "tRNS") trns = data;
+            else if (type === "IEND") break;
+            pos += 12 + len;
+        }
+        if (idats.length === 0) return 0;
+
+        const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
+        const stride = w * bpp;
+        const raw = zlib.inflateSync(Buffer.concat(idats), { maxOutputLength: (stride + 1) * h + 64 });
+        const maxRow = Math.min(h - 1, Math.max(0, py + 1));
+        const minRow = Math.max(0, py - 1);
+        const minCol = Math.max(0, px - 1);
+        const maxCol = Math.min(w - 1, px + 1);
+
+        let prev = Buffer.alloc(stride);
+        let curr = Buffer.alloc(stride);
+        let sumMmh = 0;
+        let count = 0;
+
+        for (let y = 0; y <= maxRow; y++) {
+            const rowStart = y * (stride + 1);
+            if (rowStart + stride >= raw.length) break;
+            const f = raw[rowStart];
+            const srcOff = rowStart + 1;
+            for (let x = 0; x < stride; x++) {
+                const rawB = raw[srcOff + x];
+                const a = x >= bpp ? curr[x - bpp] : 0;
+                const b = prev[x];
+                const c = x >= bpp ? prev[x - bpp] : 0;
+                let val = rawB;
+                if (f === 1) val = (rawB + a) & 255;
+                else if (f === 2) val = (rawB + b) & 255;
+                else if (f === 3) val = (rawB + ((a + b) >> 1)) & 255;
+                else if (f === 4) {
+                    const p = a + b - c;
+                    const pa = Math.abs(p - a);
+                    const pb = Math.abs(p - b);
+                    const pc = Math.abs(p - c);
+                    const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+                    val = (rawB + pr) & 255;
+                }
+                curr[x] = val;
+            }
+
+            if (y >= minRow) {
+                for (let x = minCol; x <= maxCol; x++) {
+                    const off = x * bpp;
+                    let r = 0;
+                    let g = 0;
+                    let bVal = 0;
+                    let alpha = 255;
+                    if (colorType === 3) {
+                        const idx = curr[off];
+                        alpha = trns && idx < trns.length ? trns[idx] : 255;
+                        if (plte && idx * 3 + 2 < plte.length) {
+                            r = plte[idx * 3];
+                            g = plte[idx * 3 + 1];
+                            bVal = plte[idx * 3 + 2];
+                        }
+                    } else if (colorType === 6) {
+                        r = curr[off];
+                        g = curr[off + 1];
+                        bVal = curr[off + 2];
+                        alpha = curr[off + 3];
+                    } else if (colorType === 2) {
+                        r = curr[off];
+                        g = curr[off + 1];
+                        bVal = curr[off + 2];
+                        alpha = 255;
+                    } else if (colorType === 4) {
+                        r = curr[off];
+                        g = r;
+                        bVal = r;
+                        alpha = curr[off + 1];
+                    } else {
+                        r = curr[off];
+                        g = r;
+                        bVal = r;
+                        alpha = r > 0 ? 255 : 0;
+                    }
+                    const mmh = pixelToMmH(r, g, bVal, alpha);
+                    if (Number.isFinite(mmh) && mmh > 0) {
+                        sumMmh += mmh;
+                    }
+                    count++;
+                }
+            }
+
+            if (y < maxRow) {
+                const tmp = prev;
+                prev = curr;
+                curr = tmp;
+            }
+        }
+        return count > 0 ? Number((sumMmh / count).toFixed(2)) : 0;
+    } catch {
+        return 0;
+    }
+}
+
+/**
+ * Builds canonical { hasPrecipitation, rainSummary, rainTimeline, stats } from live radar-sampled
+ * future points (with optional areaRateMmH for rainSearchRadius nearby-only detection).
+ */
+function buildRadarAnalysisFromTimeline(timeline, minPrecipitation = 0.1, showIfRainWithin = 120) {
+    if (!Array.isArray(timeline) || timeline.length === 0) return null;
+    const thresholdMmH = Math.max(0, Number(minPrecipitation) || 0);
+    const maxTriggerMin = parseFiniteNumber(showIfRainWithin, 120, 5, 120);
+    const isWet = (rate) => rate > 0 && (thresholdMmH === 0 ? true : rate >= thresholdMmH);
+
+    const firstCenterWetIdx = timeline.findIndex(pt => isWet(pt.rateMmH) && pt.mins <= maxTriggerMin);
+    const firstAreaWetIdx = timeline.findIndex(pt => isWet(pt.areaRateMmH ?? pt.rateMmH) && pt.mins <= maxTriggerMin);
+    const centerPeakMmH = timeline.reduce(
+        (max, pt) => (pt.mins <= maxTriggerMin ? Math.max(max, pt.rateMmH) : max),
+        0
+    );
+    const areaPeakMmH = timeline.reduce(
+        (max, pt) => (pt.mins <= maxTriggerMin ? Math.max(max, pt.areaRateMmH ?? pt.rateMmH) : max),
+        0
+    );
+    const cleanTimeline = timeline.map(pt => ({ mins: pt.mins, rateMmH: pt.rateMmH, timestampMs: pt.timestampMs }));
+    const maxHorizonMin = timeline[timeline.length - 1]?.mins ?? 0;
+
+    if (firstAreaWetIdx === -1) {
+        return {
+            hasPrecipitation: false,
+            rainSummary: null,
+            rainTimeline: cleanTimeline,
+            maxHorizonMin,
+            stats: { centerPeakMmH, areaPeakMmH }
+        };
+    }
+
+    if (firstCenterWetIdx === -1) {
+        const firstAreaWet = timeline[firstAreaWetIdx];
+        return {
+            hasPrecipitation: true,
+            rainSummary: {
+                isNearbyOnly: true,
+                isOngoing: firstAreaWet.mins <= 0,
+                startsInMin: firstAreaWet.mins <= 0 ? 0 : Math.max(5, Math.round(firstAreaWet.mins / 5) * 5),
+                durationMin: 0,
+                continuesBeyondForecast: false,
+                peakRateMmH: areaPeakMmH,
+                firstTimestampMs: firstAreaWet.timestampMs,
+                firstTimestamp: new Date(firstAreaWet.timestampMs).toISOString()
+            },
+            rainTimeline: cleanTimeline,
+            maxHorizonMin,
+            stats: { centerPeakMmH, areaPeakMmH }
+        };
+    }
+
+    const firstWet = timeline[firstCenterWetIdx];
+    const isOngoing = firstWet.mins <= 0;
+    const startsInMin = isOngoing ? 0 : Math.max(5, Math.round(firstWet.mins / 5) * 5);
+
+    const deltas = [];
+    for (let i = 1; i < timeline.length; i++) {
+        const d = Math.round(timeline[i].mins - timeline[i - 1].mins);
+        if (d > 0) deltas.push(d);
+    }
+    deltas.sort((a, b) => a - b);
+    const nominalStepMin = deltas.length > 0 ? Math.max(5, deltas[Math.floor(deltas.length / 2)]) : 10;
+
+    let lastWetIdx = firstCenterWetIdx;
+    let peakRateMmH = firstWet.rateMmH;
+    for (let i = firstCenterWetIdx + 1; i < timeline.length; i++) {
+        if (isWet(timeline[i].rateMmH)) {
+            lastWetIdx = i;
+            if (timeline[i].rateMmH > peakRateMmH) peakRateMmH = timeline[i].rateMmH;
+        } else {
+            break;
+        }
+    }
+
+    const spanMin = Math.max(0, Math.round(timeline[lastWetIdx].mins - firstWet.mins));
+    return {
+        hasPrecipitation: true,
+        rainSummary: {
+            isNearbyOnly: false,
+            isOngoing,
+            startsInMin,
+            durationMin: spanMin + nominalStepMin,
+            continuesBeyondForecast: lastWetIdx === timeline.length - 1,
+            peakRateMmH,
+            firstTimestampMs: firstWet.timestampMs,
+            firstTimestamp: new Date(firstWet.timestampMs).toISOString()
+        },
+        rainTimeline: cleanTimeline,
+        maxHorizonMin,
+        stats: { centerPeakMmH, areaPeakMmH }
+    };
+}
+
+/**
  * Runs async tasks with bounded concurrency (preserves input order).
  */
 async function mapWithConcurrency(items, concurrency, worker) {
@@ -846,5 +1076,7 @@ module.exports = {
     fetchCachedImageUrl,
     FrameCache,
     MetadataCache,
+    samplePngCenter3x3,
+    buildRadarAnalysisFromTimeline,
     mapWithConcurrency
 };

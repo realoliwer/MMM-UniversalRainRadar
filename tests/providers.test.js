@@ -357,6 +357,8 @@ describe("Provider-specific logic (IEM HRRR, JMA, ECCC Snow, KNMI, MET Norway, L
         assert.equal(result.frames[0].mins, -30);
         assert.equal(result.frames[4].mins, 30);
         assert.ok(result.frames.every(f => typeof f.b64 === "string" && f.b64.length > 0));
+        assert.ok(result.radarAnalysis, "GeoSphere must attach 1:1 radarAnalysis sampled from the INCA grid");
+        assert.equal(result.radarAnalysis.rainTimeline.length, 3);
     });
 
     it("enforces security & edge-case guards across base, Open-Meteo, LibreWXR, and KNMI", async () => {

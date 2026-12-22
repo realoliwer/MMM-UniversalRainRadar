@@ -340,13 +340,20 @@ module.exports = NodeHelper.create({
                 if (needsRefresh && !state.isOutOfCoverage) {
                     const reason = !state.hasCheckedOnce ? "initial" : (state.pollDeferred ? "deferred-poll" : "stale");
                     const ageLabel = Number.isFinite(ageMs) ? `${Math.round(ageMs / 1000)}s` : "none";
-                    state.pollDeferred = false;
-                    this.log(
-                        "DEBUG",
-                        `${tag}[Lifecycle] Client active again -> refreshing radar data (reason=${reason}, age=${ageLabel}).`,
-                        state.config
-                    );
-                    this.checkWeather(state.instanceId);
+                    if (state.isCheckingWeather) {
+                        this.log(
+                            "DEBUG",
+                            `${tag}[Lifecycle] Client active again while check already in flight (reason=${reason}, age=${ageLabel}).`,
+                            state.config
+                        );
+                    } else {
+                        this.log(
+                            "DEBUG",
+                            `${tag}[Lifecycle] Client active again -> refreshing radar data (reason=${reason}, age=${ageLabel}).`,
+                            state.config
+                        );
+                        this.checkWeather(state.instanceId);
+                    }
                 } else {
                     const ageSec = Number.isFinite(ageMs) ? Math.round(ageMs / 1000) : 0;
                     this.log(
@@ -433,6 +440,15 @@ module.exports = NodeHelper.create({
             }
             if (state.retryTimer) {
                 this.log("DEBUG", `${this.formatInstanceTag(state.instanceId)}Skipping regular poll while retry backoff is active.`, state.config);
+                return;
+            }
+            const minGapMs = Math.max(30000, Math.round(interval * 0.75));
+            if (state.lastSuccessMs && (Date.now() - state.lastSuccessMs) < minGapMs) {
+                this.log(
+                    "DEBUG",
+                    `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Skipping regular poll (data already refreshed ${Math.round((Date.now() - state.lastSuccessMs) / 1000)}s ago).`,
+                    state.config
+                );
                 return;
             }
             this.log("DEBUG", `${this.formatInstanceTag(state.instanceId)}Regular update interval reached.`, state.config);
@@ -538,11 +554,12 @@ module.exports = NodeHelper.create({
         }
 
         const reqRadius = Number(config.rainSearchRadius);
-        if (Number.isFinite(reqRadius) && reqRadius > 0 && !activeProvider.nativePrecipitationData) {
+        const supportsRadius = Boolean(activeProvider.nativePrecipitationData || activeProvider.id === "geosphere");
+        if (Number.isFinite(reqRadius) && reqRadius > 0 && !supportsRadius) {
             this.logNoticeOnce(
                 state,
                 `unsupported:radius:${pid}`,
-                `[${pid}] Configured rainSearchRadius=${reqRadius} km is only supported by raw-grid providers like 'dwd'; evaluating exact coordinates instead.`
+                `[${pid}] Configured rainSearchRadius=${reqRadius} km is only supported by raw-grid providers ('dwd', 'geosphere'); evaluating exact coordinates instead.`
             );
         }
 
@@ -646,27 +663,57 @@ module.exports = NodeHelper.create({
             }
         }
 
-        // If the radar provider extracted exact live mm/h rates at the user's location (e.g. LibreWXR raw dBZ tiles),
-        // align the footer sparkline & countdown directly with the radar map so map and bar chart always agree.
+        // If the radar provider extracted exact live mm/h rates at the user's location (LibreWXR, MET Norway, GeoSphere),
+        // align the footer sparkline & countdown directly with the radar map without mutating cached payloads.
         let effectiveAnalysis = analysis;
+        let cleanRadarPayload = radarPayload;
         if (radarPayload && radarPayload.radarAnalysis && Array.isArray(radarPayload.radarAnalysis.rainTimeline) && radarPayload.radarAnalysis.rainTimeline.length > 0) {
-            const ra = radarPayload.radarAnalysis;
-            const omPeak = analysis?.stats?.centerPeakMmH ?? 0;
-            const radarPeak = ra?.stats?.centerPeakMmH ?? 0;
-            if (Math.abs(radarPeak - omPeak) >= 0.5 || Boolean(ra.hasPrecipitation) !== Boolean(analysis.hasPrecipitation)) {
+            const { radarAnalysis: ra, ...payloadWithoutAnalysis } = radarPayload;
+            cleanRadarPayload = payloadWithoutAnalysis;
+
+            const radarMaxMin = Number.isFinite(ra.maxHorizonMin)
+                ? ra.maxHorizonMin
+                : (ra.rainTimeline[ra.rainTimeline.length - 1]?.mins ?? 0);
+            const omStartsBeyondRadar = !ra.hasPrecipitation
+                && Boolean(analysis.hasPrecipitation)
+                && Boolean(analysis.rainSummary)
+                && !analysis.rainSummary.isOngoing
+                && Number(analysis.rainSummary.startsInMin) > radarMaxMin;
+
+            if (omStartsBeyondRadar) {
+                // Live radar is dry up to its horizon (e.g. +60m), but Open-Meteo expects rain later within showIfRainWithin:
+                // keep upcoming Open-Meteo rain for Auto-Hide & countdown and merge 0..horizon radar + beyond-horizon Open-Meteo.
+                const beyondSlots = Array.isArray(analysis.rainTimeline)
+                    ? analysis.rainTimeline.filter(pt => Number(pt?.mins) > radarMaxMin)
+                    : [];
+                effectiveAnalysis = {
+                    hasPrecipitation: true,
+                    rainSummary: analysis.rainSummary,
+                    rainTimeline: [...ra.rainTimeline, ...beyondSlots],
+                    precipType: analysis.precipType || "rain",
+                    stats: analysis.stats
+                };
                 logFn(
                     "INFO",
-                    `[${activeProvider.id}] Syncing footer sparkline & countdown to live radar intensity at location (radar peak ${radarPeak} mm/h vs Open-Meteo NWP ${omPeak} mm/h).`
+                    `[${activeProvider.id}] Live radar dry through +${radarMaxMin} min, keeping Open-Meteo forecast for upcoming rain at +${analysis.rainSummary.startsInMin} min.`
                 );
+            } else {
+                const omPeak = analysis?.stats?.centerPeakMmH ?? 0;
+                const radarPeak = ra?.stats?.centerPeakMmH ?? 0;
+                if (Math.abs(radarPeak - omPeak) >= 0.5 || Boolean(ra.hasPrecipitation) !== Boolean(analysis.hasPrecipitation)) {
+                    logFn(
+                        "INFO",
+                        `[${activeProvider.id}] Syncing footer sparkline & countdown to live radar intensity at location (radar peak ${radarPeak} mm/h vs Open-Meteo NWP ${omPeak} mm/h).`
+                    );
+                }
+                effectiveAnalysis = {
+                    hasPrecipitation: ra.hasPrecipitation,
+                    rainSummary: ra.rainSummary,
+                    rainTimeline: ra.rainTimeline,
+                    precipType: ra.hasPrecipitation ? (analysis.precipType || "rain") : null,
+                    stats: ra.stats
+                };
             }
-            effectiveAnalysis = {
-                hasPrecipitation: ra.hasPrecipitation,
-                rainSummary: ra.rainSummary,
-                rainTimeline: ra.rainTimeline,
-                precipType: ra.hasPrecipitation ? (analysis.precipType || "rain") : null,
-                stats: ra.stats
-            };
-            delete radarPayload.radarAnalysis;
         }
 
         return {
@@ -675,7 +722,7 @@ module.exports = NodeHelper.create({
             analysis: effectiveAnalysis,
             precipType: effectiveAnalysis.precipType,
             activeAlert: null,
-            radarPayload,
+            radarPayload: cleanRadarPayload,
             openMeteoFailed
         };
     },
@@ -692,6 +739,7 @@ module.exports = NodeHelper.create({
         }
 
         state.isCheckingWeather = true;
+        state.pollDeferred = false;
         const runVersion = state.configVersion || 0;
         const isCurrentRun = () => this.isInstanceActive(state) && (state.configVersion || 0) === runVersion;
         const config = state.config;

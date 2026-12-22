@@ -539,7 +539,7 @@
                     } else {
                         this.debugClient(`[PIR] Document visible (visibilitychange) -> screenOff=${this.isScreenOff}, suspended=${this.isSuspended}, animationPaused=${this.isAnimationPaused()}.`);
                         if (this.showRadar && !this.isAnimationPaused()) {
-                            if (!this.basemapInitialized && !this.isMapAttached()) {
+                            if (!this.basemapInitialized && !this.hasVisibleMapLayout()) {
                                 this.waitForMapContainer();
                             } else {
                                 this.applyRadarUpdate();
@@ -1083,18 +1083,29 @@
             if (payload.instanceId && payload.instanceId !== this.getInstanceId()) return;
 
             if (notification === "RADAR_ERROR") {
-                if (!this.config.showErrorStatus) return;
-
                 const nextError = {
                     code: typeof payload.code === "string" ? payload.code : "UNKNOWN",
                     status: Number.isInteger(payload.status) ? payload.status : null,
                     isStale: Boolean(payload.isStale)
                 };
-                this.radarError = nextError;
                 this.log("DEBUG", `Received RADAR_ERROR (code=${nextError.code}, status=${nextError.status ?? "n/a"}, stale=${nextError.isStale}).`);
 
+                const mustHideStale = this.showRadar
+                    && ((!this.config.alwaysVisible && nextError.isStale) || nextError.code === "OUT_OF_COVERAGE");
+
+                if (!this.config.showErrorStatus) {
+                    if (mustHideStale) {
+                        this.radarError = null;
+                        this.resetVisibleRadarState();
+                        this.updateDom(300);
+                    }
+                    return;
+                }
+
+                this.radarError = nextError;
+
                 if (this.showRadar) {
-                    if ((!this.config.alwaysVisible && nextError.isStale) || nextError.code === "OUT_OF_COVERAGE") {
+                    if (mustHideStale) {
                         this.resetVisibleRadarState();
                         this.updateDom(300);
                     } else {

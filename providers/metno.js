@@ -7,6 +7,8 @@ const {
     selectFrameTimestamps,
     sanitizeHttpsUrl,
     parseFiniteNumber,
+    samplePngCenter3x3,
+    buildRadarAnalysisFromTimeline,
     mapWithConcurrency
 } = require("./base.js");
 
@@ -14,6 +16,40 @@ const YR_OBS_META_URL = "https://tiles.yr.no/api/precipitation-observations/avai
 const YR_NOWCAST_META_URL = "https://tiles.yr.no/api/precipitation-nowcast/available.json";
 const METNO_MAX_ZOOM = 6;
 const METNO_MAX_FRAMES = 36;
+
+// Official MET Norway / Yr precipitation RGB palette -> numeric mm/h values
+const YR_PALETTE = [
+    { r: 0, g: 0, b: 0, mmh: 0 },
+    { r: 255, g: 255, b: 255, mmh: 0 },
+    { r: 145, g: 228, b: 255, mmh: 0.09 },
+    { r: 94, g: 215, b: 255, mmh: 0.20 },
+    { r: 0, g: 170, b: 255, mmh: 0.65 },
+    { r: 0, g: 128, b: 255, mmh: 2.50 },
+    { r: 0, g: 85, b: 255, mmh: 9.00 },
+    { r: 122, g: 0, b: 135, mmh: 22.0 }
+];
+
+function sampleYrPngMmH(buf, px, py) {
+    return samplePngCenter3x3(buf, px, py, (r, g, b, alpha) => {
+        if (alpha < 16 || (r < 12 && g < 12 && b < 12) || (r > 246 && g > 246 && b > 246)) {
+            return 0;
+        }
+        let bestDist = Infinity;
+        let bestMmh = 0;
+        for (let k = 0; k < YR_PALETTE.length; k++) {
+            const c = YR_PALETTE[k];
+            const dr = r - c.r;
+            const dg = g - c.g;
+            const db = b - c.b;
+            const dist = dr * dr + dg * dg + db * db;
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestMmh = c.mmh;
+            }
+        }
+        return bestMmh;
+    });
+}
 
 function isAvailable(lat, lon) {
     return lat >= 53.152 && lat <= 74.0 && lon >= -7.981 && lon <= 40.611;
@@ -116,8 +152,19 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     const { tileZoom, tiles } = computeVisibleTiles(viewport, meta.maxZoom, 0);
     const baseNowMs = Math.floor(nowMs / (5 * 60000)) * (5 * 60000);
 
+    // Exact center tile & pixel coordinate for 1:1 radar-synced footer sparkline
+    const numTiles = 2 ** tileZoom;
+    const exactTileX = ((viewport.lon + 180) / 360) * numTiles;
+    const latRad = (viewport.lat * Math.PI) / 180;
+    const exactTileY = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * numTiles;
+    const centerTileX = ((Math.floor(exactTileX) % numTiles) + numTiles) % numTiles;
+    const centerTileY = Math.max(0, Math.min(numTiles - 1, Math.floor(exactTileY)));
+    const centerPx = Math.max(0, Math.min(255, Math.floor((exactTileX - Math.floor(exactTileX)) * 256)));
+    const centerPy = Math.max(0, Math.min(255, Math.floor((exactTileY - Math.floor(exactTileY)) * 256)));
+
     const frames = await mapWithConcurrency(selectedTs, 4, async (ts) => {
         const entry = byTs.get(ts);
+        let centerRateMmH = null;
         const frameTiles = [];
         for (const tile of tiles) {
             const tileUrl = entry.template
@@ -134,6 +181,13 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                     ttlMs: 45 * 60 * 1000
                 });
                 if (proxiedUrl) {
+                    if (tile.x === centerTileX && tile.y === centerTileY) {
+                        const token = proxiedUrl.split("/").pop();
+                        const cachedEntry = frameCache.getByToken(token);
+                        if (cachedEntry?.buffer) {
+                            centerRateMmH = sampleYrPngMmH(cachedEntry.buffer, centerPx, centerPy);
+                        }
+                    }
                     frameTiles.push({ z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl });
                 }
             } catch (error) {
@@ -143,7 +197,9 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         return frameTiles.length > 0
             ? {
                 timestamp: new Date(ts).toISOString(),
+                timestampMs: ts,
                 mins: Math.round((ts - baseNowMs) / 60000),
+                centerRateMmH,
                 tiles: frameTiles
             }
             : null;
@@ -156,12 +212,24 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         throw err;
     }
 
+    const futurePoints = validFrames
+        .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
+        .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
+    const radarAnalysis = futurePoints.length >= 2
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120)
+        : null;
+
     return {
         renderMode: "tiles",
         tilePixelMode: "yr-chroma",
         tileZoom,
         maxZoom: meta.maxZoom,
-        frames: validFrames
+        radarAnalysis,
+        frames: validFrames.map(({ timestamp, mins, tiles: frameTiles }) => ({
+            timestamp,
+            mins,
+            tiles: frameTiles
+        }))
     };
 }
 

@@ -562,4 +562,27 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         refreshRenderer.renderAtProgress(0, refreshCanvas);
         assert.equal(clearCalls, 0, "Must not clearRect while replacement frames are still loading");
     });
+
+    it("hides stale Auto-Hide radar on RADAR_ERROR even when showErrorStatus is false", () => {
+        const { mod } = createModuleHarness("en");
+        mod.config = { alwaysVisible: false, showErrorStatus: false };
+        mod.start();
+
+        mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainTimeline: [{ mins: 0, rateMmH: 1.5 }]
+        });
+        assert.equal(mod.showRadar, true);
+
+        mod.socketNotificationReceived("RADAR_ERROR", {
+            instanceId: mod.getInstanceId(),
+            code: "TIMEOUT",
+            status: null,
+            isStale: true
+        });
+        assert.equal(mod.showRadar, false, "Stale radar must hide when alwaysVisible=false even if showErrorStatus=false");
+        assert.equal(mod.lastDom.style.display, "none");
+    });
 });

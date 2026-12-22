@@ -440,4 +440,65 @@ describe("node_helper.js", () => {
         assert.equal(msg.payload.forecastHorizonMin, 120, "Must expand sparkline to 120m so header countdown and footer chart agree");
         assert.ok(msg.payload.rainTimeline.some(pt => pt.rateMmH > 0), "Sparkline must include the upcoming rain bar at +90m");
     });
+
+    it("preserves upcoming beyond-horizon Open-Meteo rain for Auto-Hide and does not mutate cached radarPayload.radarAnalysis", async () => {
+        const nowMs = Date.parse("2026-12-22T06:00:00Z");
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("open-meteo")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        minutely_15: {
+                            time: [0, 15, 30, 45, 60, 75, 90, 105, 120].map(m => new Date(nowMs + m * 60000).toISOString().slice(0, 16)),
+                            precipitation: [0, 0, 0, 0, 0, 0, 1.5, 1.5, 0],
+                            rain: [0, 0, 0, 0, 0, 0, 1.5, 1.5, 0],
+                            snowfall: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+                            weather_code: [1, 1, 1, 1, 1, 1, 63, 63, 1]
+                        }
+                    })
+                };
+            }
+            throw new Error(`Unexpected URL: ${s}`);
+        };
+
+        const cachedPayload = {
+            renderMode: "tiles",
+            radarAnalysis: {
+                hasPrecipitation: false,
+                rainSummary: null,
+                maxHorizonMin: 60,
+                rainTimeline: [
+                    { mins: 0, rateMmH: 0, timestampMs: nowMs },
+                    { mins: 30, rateMmH: 0, timestampMs: nowMs + 30 * 60000 },
+                    { mins: 60, rateMmH: 0, timestampMs: nowMs + 60 * 60000 }
+                ],
+                stats: { centerPeakMmH: 0, areaPeakMmH: 0 }
+            },
+            frames: [{ timestamp: new Date(nowMs).toISOString(), mins: 0, tiles: [] }]
+        };
+        const fakeProvider = {
+            id: "librewxr",
+            name: "LibreWXR",
+            nativePrecipitationData: false,
+            fetchData: async () => cachedPayload
+        };
+
+        const res = await helper.executeHybridProvider({
+            provider: fakeProvider,
+            fallbackProvider: null,
+            lat: 51.5074,
+            lon: -0.1278,
+            config: { alwaysVisible: false, showIfRainWithin: 120, minPrecipitation: 0.1 },
+            nowMs,
+            isChartOnly: false,
+            logFn: () => {}
+        });
+
+        assert.equal(res.shouldShow, true, "Must stay visible for upcoming rain at +90m beyond +60m radar horizon");
+        assert.equal(res.analysis.rainSummary.startsInMin, 90);
+        assert.ok(res.analysis.rainTimeline.some(pt => pt.mins === 90 && pt.rateMmH > 0), "Merged timeline must include +90m rain");
+        assert.ok(cachedPayload.radarAnalysis, "Cached provider payload must NOT be mutated by executeHybridProvider");
+        assert.equal(res.radarPayload.radarAnalysis, undefined, "Client-bound payload must strip internal radarAnalysis");
+    });
 });
