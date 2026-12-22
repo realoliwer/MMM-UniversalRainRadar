@@ -57,18 +57,28 @@ async function fetchLayerCaps(layer, metadataCache, log) {
 
 async function fetchData({ config, nowMs, viewport, precipType, frameCache, metadataCache, log = () => {} }) {
     const useSnow = precipType === "snow";
-    const obsLayer = useSnow ? "RADAR_1KM_RSNO" : "RADAR_1KM_RRAI";
-    const extrapLayer = useSnow
+    let obsLayer = useSnow ? "RADAR_1KM_RSNO" : "RADAR_1KM_RRAI";
+    let extrapLayer = useSnow
         ? "Radar_1km_SnowPrecipRate-Extrapolation"
         : "Radar_1km_RainPrecipRate-Extrapolation";
     if (useSnow) {
         log("INFO", `[eccc] Snow detected — switching to snow radar (${obsLayer}) & snow extrapolation layers.`);
     }
 
-    const [obsCaps, extrapCaps] = await Promise.all([
+    let [obsCaps, extrapCaps] = await Promise.all([
         fetchLayerCaps(obsLayer, metadataCache, log).catch(() => null),
         fetchLayerCaps(extrapLayer, metadataCache, log).catch(() => null)
     ]);
+
+    if (useSnow && (!obsCaps || obsCaps.timestampsMs.length === 0) && (!extrapCaps || extrapCaps.timestampsMs.length === 0)) {
+        log("INFO", "[eccc] Snow radar layers unavailable; falling back to rain radar layers (RADAR_1KM_RRAI).");
+        obsLayer = "RADAR_1KM_RRAI";
+        extrapLayer = "Radar_1km_RainPrecipRate-Extrapolation";
+        [obsCaps, extrapCaps] = await Promise.all([
+            fetchLayerCaps(obsLayer, metadataCache, log).catch(() => null),
+            fetchLayerCaps(extrapLayer, metadataCache, log).catch(() => null)
+        ]);
+    }
 
     const obsTs = obsCaps?.timestampsMs || [];
     const extrapTs = extrapCaps?.timestampsMs || [];

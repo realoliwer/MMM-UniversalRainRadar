@@ -71,10 +71,10 @@ function computeViewportSpec(config) {
     const halfW = (cssW / 2) * resCss * pad;
     const halfH = (cssH / 2) * resCss * pad;
 
-    const minX = cx - halfW;
-    const maxX = cx + halfW;
-    const minY = cy - halfH;
-    const maxY = cy + halfH;
+    const minX = Math.max(-MERCATOR_HALF_WORLD, cx - halfW);
+    const maxX = Math.min(MERCATOR_HALF_WORLD, cx + halfW);
+    const minY = Math.max(-MERCATOR_HALF_WORLD, cy - halfH);
+    const maxY = Math.min(MERCATOR_HALF_WORLD, cy + halfH);
 
     const scale = Math.min(1, MAX_WMS_DIM / Math.max(cssW, cssH));
     const wmsW = Math.max(64, Math.round(cssW * scale));
@@ -142,6 +142,7 @@ function getUsCanadaBorderLat(lon) {
     if (lon <= -89.5) return 48.0;
     if (lon <= -84.8) return 46.5;
     if (lon <= -83.5) return 45.8;
+    if (lon <= -82.95) return 42.36;
     if (lon <= -82.4) return 42.3;
     if (lon <= -79.0) return 42.8;
     if (lon <= -76.2) return 43.9;
@@ -150,6 +151,23 @@ function getUsCanadaBorderLat(lon) {
     if (lon <= -69.2) return 47.4;
     if (lon <= -67.8) return 47.2;
     return 45.1;
+}
+
+/**
+ * Piecewise US southern border approximation separating US CONUS (San Diego, Phoenix, El Paso,
+ * Brownsville, Miami, Key West) from northern Mexico (Tijuana, Hermosillo, Chihuahua, Monterrey)
+ * and the Bahamas (Nassau), where NEXRAD has no radar coverage.
+ */
+function getUsSouthernBorderLat(lon) {
+    if (lon <= -114.7) return 32.53; // California / Baja California
+    if (lon <= -111.0) return 31.33; // Arizona / Sonora
+    if (lon <= -106.5) return 31.74; // New Mexico / Chihuahua (El Paso)
+    if (lon <= -103.0) return 29.0;  // West Texas / Big Bend
+    if (lon <= -99.5) return 27.5;   // South-West Texas / Coahuila / Nuevo Leon
+    if (lon <= -97.0) return 25.85;  // Rio Grande Valley (Brownsville)
+    if (lon <= -83.0) return 24.5;   // Gulf Coast
+    if (lon <= -79.5) return 24.4;   // Florida & Florida Keys (Key West 24.55N, Miami 25.76N)
+    return 27.0;                     // Exclude Bahamas east of Florida Straits
 }
 
 function isInsideCanada(lat, lon) {
@@ -161,6 +179,9 @@ function isInsideCanada(lat, lon) {
 
 function isInsideUsConus(lat, lon) {
     if (lat < 24.0 || lat > 49.5 || lon < -125.5 || lon > -66.5) {
+        return false;
+    }
+    if (lat < getUsSouthernBorderLat(lon)) {
         return false;
     }
     return !isInsideCanada(lat, lon);
@@ -315,21 +336,35 @@ function selectFrameTimestamps({
     }
 
     if (candidate.length > maxFrames) {
-        // Uniformly thin while keeping first, anchor, and last
-        const stride = candidate.length / maxFrames;
-        for (let i = 0; i < maxFrames; i++) {
-            picked.push(candidate[Math.min(candidate.length - 1, Math.floor(i * stride))]);
+        // Uniformly thin while strictly honoring maxFrames and preserving first, anchor, and last
+        const mustKeep = new Set([candidate[0], candidate[candidate.length - 1]]);
+        if (inWindow.includes(anchorMs)) mustKeep.add(anchorMs);
+        const kept = [...mustKeep].sort((a, b) => a - b);
+        if (kept.length >= maxFrames) {
+            return kept.slice(0, maxFrames);
         }
-        if (!picked.includes(anchorMs) && inWindow.includes(anchorMs)) picked.push(anchorMs);
-        if (!picked.includes(candidate[candidate.length - 1])) picked.push(candidate[candidate.length - 1]);
-        return [...new Set(picked)].sort((a, b) => a - b);
+        const remainingSlots = maxFrames - kept.length;
+        const pool = candidate.filter(ts => !mustKeep.has(ts));
+        const stride = pool.length / remainingSlots;
+        for (let i = 0; i < remainingSlots && i < pool.length; i++) {
+            picked.push(pool[Math.min(pool.length - 1, Math.floor(i * stride))]);
+        }
+        return [...new Set([...kept, ...picked])].sort((a, b) => a - b);
     }
 
     return candidate;
 }
 
+function getMonotonicNowMs() {
+    if (typeof performance !== "undefined" && typeof performance.now === "function") {
+        return performance.now();
+    }
+    return Number(process.hrtime.bigint() / 1000000n);
+}
+
 /**
  * Per-provider async rate limiter ensuring minimum start-to-start spacing between uncached upstream requests.
+ * Uses a strictly monotonic clock so NTP clock jumps on Raspberry Pi never stall requests.
  */
 function createRateLimiter(minIntervalMs = 0) {
     let nextAvailableMs = 0;
@@ -338,7 +373,7 @@ function createRateLimiter(minIntervalMs = 0) {
         if (minIntervalMs <= 0) {
             return Promise.resolve().then(fn);
         }
-        const now = Date.now();
+        const now = getMonotonicNowMs();
         const scheduledMs = Math.max(now, nextAvailableMs);
         nextAvailableMs = scheduledMs + minIntervalMs;
         const waitMs = scheduledMs - now;
@@ -580,11 +615,16 @@ class FrameCache {
         this.routePrefix = routePrefix;
         this.byToken = new Map();
         this.keyToToken = new Map();
+        this.inFlight = new Map();
         this.totalBytes = 0;
     }
 
     computeToken(cacheKey) {
         return crypto.createHash("sha256").update(String(cacheKey)).digest("hex").slice(0, 24);
+    }
+
+    isExpired(entry, nowMs) {
+        return nowMs > entry.expiresAt || (Number.isFinite(entry.createdAt) && nowMs < entry.createdAt - 60000);
     }
 
     getCachedUrl(cacheKey, nowMs = Date.now()) {
@@ -595,7 +635,7 @@ class FrameCache {
             this.keyToToken.delete(cacheKey);
             return null;
         }
-        if (nowMs > entry.expiresAt) {
+        if (this.isExpired(entry, nowMs)) {
             this.deleteToken(token);
             return null;
         }
@@ -620,6 +660,7 @@ class FrameCache {
             buffer,
             contentType,
             bytes: buffer.length,
+            createdAt: nowMs,
             expiresAt: nowMs + Math.max(10000, ttlMs)
         };
         this.byToken.set(token, entry);
@@ -635,7 +676,7 @@ class FrameCache {
         }
         const entry = this.byToken.get(token);
         if (!entry) return null;
-        if (nowMs > entry.expiresAt) {
+        if (this.isExpired(entry, nowMs)) {
             this.deleteToken(token);
             return null;
         }
@@ -656,7 +697,7 @@ class FrameCache {
 
     evictIfNeeded(nowMs = Date.now()) {
         for (const [token, entry] of this.byToken.entries()) {
-            if (nowMs > entry.expiresAt) {
+            if (this.isExpired(entry, nowMs)) {
                 this.deleteToken(token);
             }
         }
@@ -670,12 +711,13 @@ class FrameCache {
     clear() {
         this.byToken.clear();
         this.keyToToken.clear();
+        this.inFlight.clear();
         this.totalBytes = 0;
     }
 }
 
 /**
- * Fetches an image via cache + optional provider rate limiter, returning the local route URL.
+ * Fetches an image via cache + in-flight deduplication + optional provider rate limiter, returning the local route URL.
  */
 async function fetchCachedImageUrl({
     cacheKey,
@@ -688,9 +730,26 @@ async function fetchCachedImageUrl({
     const existing = frameCache.getCachedUrl(cacheKey);
     if (existing) return existing;
 
+    if (frameCache.inFlight && frameCache.inFlight.has(cacheKey)) {
+        return frameCache.inFlight.get(cacheKey);
+    }
+
     const runner = () => fetchSafeImage(url, label);
-    const { buffer, contentType } = rateLimiter ? await rateLimiter(runner) : await runner();
-    return frameCache.put(cacheKey, buffer, contentType, ttlMs);
+    const task = (async () => {
+        const { buffer, contentType } = rateLimiter ? await rateLimiter(runner) : await runner();
+        return frameCache.put(cacheKey, buffer, contentType, ttlMs);
+    })();
+
+    if (frameCache.inFlight) {
+        frameCache.inFlight.set(cacheKey, task);
+    }
+    try {
+        return await task;
+    } finally {
+        if (frameCache.inFlight && frameCache.inFlight.get(cacheKey) === task) {
+            frameCache.inFlight.delete(cacheKey);
+        }
+    }
 }
 
 /**
@@ -705,7 +764,7 @@ class MetadataCache {
     get(key, nowMs = Date.now()) {
         const entry = this.entries.get(key);
         if (!entry) return null;
-        if (nowMs > entry.expiresAt) {
+        if (nowMs > entry.expiresAt || (Number.isFinite(entry.createdAt) && nowMs < entry.createdAt - 60000)) {
             this.entries.delete(key);
             return null;
         }
@@ -719,7 +778,7 @@ class MetadataCache {
             const oldest = this.entries.keys().next().value;
             if (oldest) this.entries.delete(oldest);
         }
-        this.entries.set(key, { value, expiresAt: nowMs + ttlMs });
+        this.entries.set(key, { value, createdAt: nowMs, expiresAt: nowMs + ttlMs });
     }
 
     clear() {

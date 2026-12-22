@@ -541,5 +541,25 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
             }]
         }, canvas, { clientWidth: 100, clientHeight: 100 });
         assert.equal(tileRenderer.radarFrames[0].ready, true, "Frame must complete even when a single tile fails");
+
+        // 3) Unready frames during 5-min refresh must NOT clear the canvas (prevents flicker & dirty-rect desync)
+        let clearCalls = 0;
+        const refreshCanvas = {
+            width: 4,
+            height: 4,
+            getContext: () => ({
+                clearRect: () => { clearCalls++; },
+                drawImage: () => {}
+            })
+        };
+        const refreshRenderer = new lib.RadarImageRenderer({
+            lat: 51.5, lon: -0.1, zoomLevel: 8, width: "100px", height: "100px",
+            radarOpacity: 0.75, darkMode: true, smoothAnimation: true
+        });
+        refreshRenderer.canvasWidth = 4;
+        refreshRenderer.canvasHeight = 4;
+        refreshRenderer.radarFrames = [{ time: new Date(), mins: 0, img: null, composite: null, premul: null, numericGrid: null, ready: false }];
+        refreshRenderer.renderAtProgress(0, refreshCanvas);
+        assert.equal(clearCalls, 0, "Must not clearRect while replacement frames are still loading");
     });
 });

@@ -24,6 +24,10 @@ function isAutoRouteNordics(lat, lon) {
     if (lat < 54.85 || lat > 72.5 || lon < 4.5 || lon > 32.0) {
         return false;
     }
+    // Keep German North Sea islands (Sylt, Amrum) on DWD (with official DWD alerts)
+    if (lat < 55.06 && lon < 8.65) {
+        return false;
+    }
     // Exclude Baltic states (Estonia, Latvia, Lithuania) south of the Gulf of Finland
     if (lat < 59.75 && lon > 20.5) {
         return false;

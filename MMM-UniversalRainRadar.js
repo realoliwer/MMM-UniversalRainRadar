@@ -258,7 +258,11 @@
                 return;
             }
 
-            const relPath = hasOwn(SUPPORTED_TRANSLATIONS, lang) ? SUPPORTED_TRANSLATIONS[lang] : null;
+            const baseLang = lang.includes("-") ? lang.split("-")[0] : lang;
+            const resolvedLang = hasOwn(SUPPORTED_TRANSLATIONS, lang)
+                ? lang
+                : (hasOwn(SUPPORTED_TRANSLATIONS, baseLang) ? baseLang : null);
+            const relPath = resolvedLang ? SUPPORTED_TRANSLATIONS[resolvedLang] : null;
             if (!relPath) {
                 this.log("ERROR", `Unsupported module language '${this.config.language}'. Falling back to MagicMirror language.`);
                 this.customTranslations = null;
@@ -1549,8 +1553,9 @@
             }
 
             const minDisplay = item.mins > 0 ? `+${item.mins}` : String(item.mins);
-            const hours = String(item.time.getHours()).padStart(2, "0");
-            const minutes = String(item.time.getMinutes()).padStart(2, "0");
+            const hasValidTime = item.time instanceof Date && Number.isFinite(item.time.getTime());
+            const hours = hasValidTime ? String(item.time.getHours()).padStart(2, "0") : "--";
+            const minutes = hasValidTime ? String(item.time.getMinutes()).padStart(2, "0") : "--";
 
             const frameRow = el("div", "rainradar-time-row");
             const loc = this.getLocationLabel();

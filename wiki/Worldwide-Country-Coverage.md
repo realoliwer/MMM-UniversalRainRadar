@@ -67,7 +67,7 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | Country | Automatic Radar Provider (`auto`) | Companion / Resilience Fallback | Regional Notes |
 |---|---|---|---|
 | **Antigua and Barbuda** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **Bahamas** | `librewxr` | Open-Meteo / `metno-global` | Northern islands near Florida (`≥ 24°N, ≤ -66.5°W`) may route via `iem` |
+| **Bahamas** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Barbados** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Belize** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Canada** | `eccc` | Open-Meteo / `librewxr` | Toronto, Ottawa, Montreal, Vancouver, Calgary, Halifax → `eccc` (auto rain/snow layers) |
@@ -81,7 +81,7 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | **Haiti** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Honduras** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Jamaica** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **Mexico** | `librewxr` (central/south) / `iem` (northern border) | Open-Meteo / `metno-global` | Northern border states (`≥ 24°N`) overlap NEXRAD/HRRR (`iem`); Mexico City & south → `librewxr` |
+| **Mexico** | `librewxr` | Open-Meteo / `metno-global` | Separated from US CONUS via US–Mexico border curve |
 | **Nicaragua** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Panama** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Saint Kitts and Nevis** | `librewxr` | Open-Meteo / `metno-global` | — |
@@ -152,7 +152,7 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | **Qatar** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Saudi Arabia** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Singapore** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **South Korea** | `librewxr` (west) / `jma` (east) | Open-Meteo / `librewxr` | Busan/eastern coast overlaps `jma` (`≥ 122°E`); `librewxr` covers all of Korea |
+| **South Korea** | `librewxr` | Open-Meteo / `metno-global` | Excluded from `jma` auto-route (Korea Strait boundary) |
 | **Sri Lanka** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Syria** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Tajikistan** | `librewxr` | Open-Meteo / `metno-global` | — |

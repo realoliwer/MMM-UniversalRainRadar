@@ -1969,13 +1969,18 @@
                 // Fallback direct draw when getImageData is unavailable (e.g. minimal mock environments)
                 const srcA = frameA.composite || frameA.img;
                 const srcB = frameB.composite || frameB.img;
-                if (typeof ctx.clearRect === "function") ctx.clearRect(0, 0, this.canvasWidth, this.canvasHeight);
-                if (typeof ctx.drawImage === "function" && (srcA || srcB)) {
-                    const opacity = clampOpacity(this.config.radarOpacity, 0.75);
-                    ctx.globalAlpha = opacity;
-                    ctx.drawImage(srcA || srcB, 0, 0, this.canvasWidth, this.canvasHeight);
-                    ctx.globalAlpha = 1;
-                    this.lastRenderStats = { uploaded: true, cleared: false, dirtyRatio: 1 };
+                if (srcA || srcB) {
+                    if (typeof ctx.clearRect === "function") ctx.clearRect(0, 0, this.canvasWidth, this.canvasHeight);
+                    if (this.imageData32) this.imageData32.fill(0);
+                    else if (this.imageData && this.imageData.data) this.imageData.data.fill(0);
+                    this.hasRenderedPixels = false;
+                    if (typeof ctx.drawImage === "function") {
+                        const opacity = clampOpacity(this.config.radarOpacity, 0.75);
+                        ctx.globalAlpha = opacity;
+                        ctx.drawImage(srcA || srcB, 0, 0, this.canvasWidth, this.canvasHeight);
+                        ctx.globalAlpha = 1;
+                        this.lastRenderStats = { uploaded: true, cleared: false, dirtyRatio: 1 };
+                    }
                 }
             }
             return Math.min(Math.round(clamped), total - 1);

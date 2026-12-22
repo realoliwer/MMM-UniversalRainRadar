@@ -22,7 +22,17 @@ function isAvailable(lat, lon) {
 }
 
 function isAutoRouteJapan(lat, lon) {
-    return lat >= 24.0 && lat <= 46.0 && lon >= 122.0 && lon <= 149.0;
+    // Ryukyu / Okinawa archipelago (south of 30N, east of Taiwan)
+    if (lat >= 24.0 && lat < 30.0 && lon >= 122.5 && lon <= 132.0) {
+        return true;
+    }
+    // Japanese main islands (Kyushu, Shikoku, Honshu, Hokkaido) — exclude Korea, China & Primorsky Krai
+    if (lat < 30.0 || lat > 46.0 || lon < 128.5 || lon > 149.0) {
+        return false;
+    }
+    if (lat >= 34.5 && lon < 129.4) return false; // Excludes Busan (35.18N, 129.08E) & South/North Korea
+    if (lat >= 38.5 && lon < 136.0) return false; // Excludes North Korea & Vladivostok
+    return true;
 }
 
 function parseJmaTimestampMs(str) {

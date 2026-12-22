@@ -50,14 +50,12 @@ function extractSlotsFromOpenMeteo(data, nowMs) {
     const slots = [];
 
     if (m15 && Array.isArray(m15.time) && Array.isArray(m15.precipitation)) {
-        let validCount = 0;
         for (let i = 0; i < m15.time.length; i++) {
             const ts = parseUtcTimestampMs(m15.time[i]);
             const rawPrecip = m15.precipitation[i];
             if (!Number.isFinite(ts) || rawPrecip === null || rawPrecip === undefined) continue;
             const precipMm15 = Number(rawPrecip);
             if (!Number.isFinite(precipMm15)) continue;
-            validCount++;
             if (ts < activeStartMs || ts > endMs) continue;
             // Open-Meteo minutely_15 precipitation is mm per 15 min -> * 4 gives mm/h
             const rateMmH = Number((Math.max(0, precipMm15) * 4).toFixed(2));
@@ -69,7 +67,7 @@ function extractSlotsFromOpenMeteo(data, nowMs) {
                 weatherCode: Number(m15.weather_code?.[i]) || 0
             });
         }
-        if (validCount >= 4 && slots.length > 0) {
+        if (slots.length >= 4) {
             return { slots: slots.sort((a, b) => a.timestampMs - b.timestampMs), baseNowMs, slotMinutes: SLOT_MINUTES };
         }
     }

@@ -413,4 +413,47 @@ describe("Provider-specific logic (IEM HRRR, JMA, ECCC Snow, KNMI, MET Norway, L
         );
         assert.equal(getMapCalls, 1, "KNMI must abort immediately after first HTTP 429 instead of retrying all frames");
     });
+
+    it("guards geo-routing borders (Korea/Japan, Mexico/US, Detroit, Sylt), clamps Mercator BBOX, deduplicates in-flight fetches, and handles clock-jump cache expiry", async () => {
+        // 1) Geo-routing border precision
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 37.57, 126.98).provider.id, "librewxr", "Seoul must NOT route to JMA");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 35.18, 129.08).provider.id, "librewxr", "Busan must NOT route to JMA");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 26.21, 127.68).provider.id, "jma", "Okinawa must stay on JMA");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 35.69, 139.69).provider.id, "jma", "Tokyo must stay on JMA");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 25.69, -100.32).provider.id, "librewxr", "Monterrey MX must NOT route to IEM");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 32.51, -117.04).provider.id, "librewxr", "Tijuana MX must NOT route to IEM");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 25.05, -77.35).provider.id, "librewxr", "Nassau BS must NOT route to IEM");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 24.55, -81.78).provider.id, "iem", "Key West FL must stay on IEM");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 42.33, -83.05).provider.id, "iem", "Detroit MI must route to IEM");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 54.91, 8.33).provider.id, "dwd", "Sylt DE must route to DWD");
+
+        // 2) Web Mercator BBOX clamping & strict selectFrameTimestamps maxFrames cap
+        const vp = base.computeViewportSpec({ lat: 80, lon: 179.9, zoomLevel: 1, width: "350px", height: "350px" });
+        assert.ok(vp.bbox3857.every(v => Math.abs(v) <= base.MERCATOR_HALF_WORLD + 0.01), `BBOX exceeded Mercator bounds: ${vp.bbox3857}`);
+        const now = Date.parse("2026-12-22T06:00:00Z");
+        const avail = Array.from({ length: 49 }, (_, i) => now + (i - 24) * 5 * 60000);
+        const picked = base.selectFrameTimestamps({ availableMs: avail, nowMs: now, timePast: 120, timeFuture: 120, stepMin: 5, maxFrames: 4 });
+        assert.ok(picked.length <= 4, `Expected <= 4 frames, got ${picked.length}`);
+
+        // 3) In-flight fetch deduplication (no duplicate upstream requests for same cacheKey)
+        let upstreamCalls = 0;
+        global.fetch = async () => {
+            upstreamCalls++;
+            await new Promise(r => setTimeout(r, 25));
+            return { ok: true, status: 200, headers: new Headers({ "content-type": "image/png" }), arrayBuffer: async () => TINY_PNG };
+        };
+        const fc = new base.FrameCache();
+        const [u1, u2] = await Promise.all([
+            base.fetchCachedImageUrl({ cacheKey: "shared-tile", url: "https://example.com/t.png", label: "Test", frameCache: fc }),
+            base.fetchCachedImageUrl({ cacheKey: "shared-tile", url: "https://example.com/t.png", label: "Test", frameCache: fc })
+        ]);
+        assert.equal(u1, u2);
+        assert.equal(upstreamCalls, 1, "Concurrent identical cache keys must share one upstream fetch");
+
+        // 4) Backward NTP clock jump invalidates stale caches
+        const mc = new base.MetadataCache();
+        mc.set("k", { ok: true }, 60000, 1_000_000);
+        assert.deepEqual(mc.get("k", 1_010_000), { ok: true });
+        assert.equal(mc.get("k", 900_000), null, "Backward NTP clock jump (>60s) must invalidate cached metadata");
+    });
 });
