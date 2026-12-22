@@ -1189,25 +1189,32 @@
             const canvasW = Math.max(1, Math.round(cssW * scale));
             const canvasH = Math.max(1, Math.round(cssH * scale));
 
+            const sameCanvasDims = this.canvasWidth === canvasW
+                && this.canvasHeight === canvasH
+                && Boolean(this.imageData)
+                && (!canvasEl || (canvasEl.width === canvasW && canvasEl.height === canvasH));
+
             this.cssWidth = cssW;
             this.cssHeight = cssH;
             this.canvasWidth = canvasW;
             this.canvasHeight = canvasH;
             this.viewportBbox3857 = computeViewportMercatorBbox(this.config, cssW, cssH);
 
-            if (canvasEl && (canvasEl.width !== canvasW || canvasEl.height !== canvasH)) {
-                canvasEl.width = canvasW;
-                canvasEl.height = canvasH;
+            if (!sameCanvasDims) {
+                if (canvasEl && (canvasEl.width !== canvasW || canvasEl.height !== canvasH)) {
+                    canvasEl.width = canvasW;
+                    canvasEl.height = canvasH;
+                }
+                const ctx = canvasEl && typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
+                this.imageData = ctx && typeof ctx.createImageData === "function"
+                    ? ctx.createImageData(canvasW, canvasH)
+                    : { width: canvasW, height: canvasH, data: new Uint8ClampedArray(canvasW * canvasH * 4) };
+                this.imageData32 = this.imageData && this.imageData.data && this.imageData.data.buffer
+                    && (this.imageData.data.byteOffset % 4 === 0)
+                    ? new Uint32Array(this.imageData.data.buffer, this.imageData.data.byteOffset, canvasW * canvasH)
+                    : null;
+                this.hasRenderedPixels = false;
             }
-            const ctx = canvasEl && typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
-            this.imageData = ctx && typeof ctx.createImageData === "function"
-                ? ctx.createImageData(canvasW, canvasH)
-                : { width: canvasW, height: canvasH, data: new Uint8ClampedArray(canvasW * canvasH * 4) };
-            this.imageData32 = this.imageData && this.imageData.data && this.imageData.data.buffer
-                && (this.imageData.data.byteOffset % 4 === 0)
-                ? new Uint32Array(this.imageData.data.buffer, this.imageData.data.byteOffset, canvasW * canvasH)
-                : null;
-            this.hasRenderedPixels = false;
             this.lastDrawnKey = null;
             return true;
         }

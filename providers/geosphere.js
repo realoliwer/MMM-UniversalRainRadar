@@ -271,10 +271,13 @@ async function fetchData({ lat, lon, config, nowMs, viewport, metadataCache, log
     const targetLon = Number.isFinite(Number(lon)) ? Number(lon) : viewport.lon;
 
     const payloadCacheKey = `geosphere:grid:${bboxStr}:${baseNowMs}:${clampedPast}:${clampedFuture}:${targetLat.toFixed(3)}:${targetLon.toFixed(3)}:${searchRadiusKm}`;
-    const cachedPayload = metadataCache.get(payloadCacheKey);
-    if (cachedPayload) {
+    const cachedEntry = metadataCache.get(payloadCacheKey);
+    if (cachedEntry) {
         log("DEBUG", `[GeoSphere] Serving cached INCA nowcast grid (${bboxStr})`);
-        return cachedPayload;
+        const radarAnalysis = cachedEntry.futurePoints.length >= 2
+            ? buildRadarAnalysisFromTimeline(cachedEntry.futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120)
+            : null;
+        return Object.assign({}, cachedEntry.basePayload, { radarAnalysis });
     }
 
     const meta = await fetchMetadata(metadataCache, log);
@@ -352,18 +355,17 @@ async function fetchData({ lat, lon, config, nowMs, viewport, metadataCache, log
         ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120)
         : null;
 
-    const payload = {
+    const basePayload = {
         renderMode: "grid",
         projection: "latlon",
         bbox,
         rows,
         cols,
         scale: 1,
-        radarAnalysis,
         frames
     };
-    metadataCache.set(payloadCacheKey, payload, 4 * 60 * 1000);
-    return payload;
+    metadataCache.set(payloadCacheKey, { basePayload, futurePoints }, 4 * 60 * 1000);
+    return Object.assign({}, basePayload, { radarAnalysis });
 }
 
 module.exports = {

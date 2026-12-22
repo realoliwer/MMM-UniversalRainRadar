@@ -585,4 +585,38 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         assert.equal(mod.showRadar, false, "Stale radar must hide when alwaysVisible=false even if showErrorStatus=false");
         assert.equal(mod.lastDom.style.display, "none");
     });
+
+    it("clears previous radar pixels when a 5-min refresh switches from wet to dry at identical canvas dimensions (no ghost pixels)", () => {
+        const { context } = createModuleHarness("en");
+        const lib = context.MMMUniversalRainRadar;
+        let clearCalls = 0;
+        const canvas = {
+            width: 4,
+            height: 4,
+            getContext: () => ({
+                createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+                putImageData: () => {},
+                clearRect: () => { clearCalls++; }
+            })
+        };
+        const r = new lib.RadarImageRenderer({
+            lat: 51.5, lon: -0.1, zoomLevel: 8, width: "4px", height: "4px",
+            radarOpacity: 0.75, darkMode: true, smoothAnimation: true
+        });
+        r.syncCanvasDimensions(canvas, { clientWidth: 4, clientHeight: 4 });
+        const wetPremul = new Uint8ClampedArray(4 * 4 * 4).fill(200);
+        r.radarFrames = [{ time: new Date(0), mins: 0, premul: wetPremul, pixelBounds: { minX: 0, maxX: 3, minY: 0, maxY: 3 }, ready: true }];
+        r.renderAtProgress(0, canvas);
+        assert.equal(r.hasRenderedPixels, true);
+
+        // Simulate 5-minute refresh with identical canvas size -> imageData & hasRenderedPixels must stay synced
+        r.syncCanvasDimensions(canvas, { clientWidth: 4, clientHeight: 4 });
+        assert.equal(r.hasRenderedPixels, true, "syncCanvasDimensions at identical size must preserve hasRenderedPixels");
+
+        // Now render a dry frame -> must clearRect to remove old wet pixels!
+        r.radarFrames = [{ time: new Date(300000), mins: 0, premul: new Uint8ClampedArray(4 * 4 * 4), pixelBounds: null, ready: true }];
+        r.renderAtProgress(0, canvas);
+        assert.equal(clearCalls, 1, "Dry frame after same-size refresh must clearRect so no ghost pixels remain");
+        assert.equal(r.hasRenderedPixels, false);
+    });
 });

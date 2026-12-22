@@ -1065,6 +1065,7 @@ module.exports = {
     formatWmsTimeIso,
     parseWmsLayerDimensions,
     selectFrameTimestamps,
+    getMonotonicNowMs,
     createRateLimiter,
     isPngBuffer,
     isWebpBuffer,

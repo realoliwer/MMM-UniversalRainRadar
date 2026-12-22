@@ -72,7 +72,7 @@
     "rainSearchRadius": {
       "type": "number",
       "title": "Rain Search Radius (km)",
-      "description": "Area scan radius in km around your location (used by raw-grid providers like DWD; 0 checks exact location cell, max 50 km).",
+      "description": "Area scan radius in km around your location (used by raw-grid providers 'dwd' and 'geosphere'; 0 checks exact location cell, max 50 km).",
       "minimum": 0,
       "maximum": 50,
       "default": 0

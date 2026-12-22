@@ -359,6 +359,15 @@ describe("Provider-specific logic (IEM HRRR, JMA, ECCC Snow, KNMI, MET Norway, L
         assert.ok(result.frames.every(f => typeof f.b64 === "string" && f.b64.length > 0));
         assert.ok(result.radarAnalysis, "GeoSphere must attach 1:1 radarAnalysis sampled from the INCA grid");
         assert.equal(result.radarAnalysis.rainTimeline.length, 3);
+
+        // Cached GeoSphere grid must recompute radarAnalysis per caller's minPrecipitation without cache collision
+        const highThresh = await geosphere.fetchData({
+            config: { timePast: 30, timeFuture: 60, minPrecipitation: 50 },
+            nowMs: Date.parse("2026-12-21T16:00:00Z"),
+            viewport,
+            metadataCache
+        });
+        assert.equal(highThresh.radarAnalysis.hasPrecipitation, false, "High minPrecipitation must not reuse low-threshold cached decision");
     });
 
     it("enforces security & edge-case guards across base, Open-Meteo, LibreWXR, and KNMI", async () => {

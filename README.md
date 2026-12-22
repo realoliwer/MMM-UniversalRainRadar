@@ -116,7 +116,7 @@ All options are validated against [config.schema.json](config.schema.json).
 | `zoomLevel` | `number` | `9` | Initial Web Mercator zoom (`1`–`18`; tiles with lower `maxZoom` upscale cleanly) |
 | `updateInterval` | `integer` | `600000` | Poll interval in ms (`60000`–`86400000`; capped at 5 min while visible) |
 | `showIfRainWithin` | `integer` | `120` | Minutes ahead to check for precipitation when `alwaysVisible: false` (`5`–`120`) |
-| `rainSearchRadius` | `number` | `0` | Area scan radius in km for raw-grid providers like DWD (`0`–`50`) |
+| `rainSearchRadius` | `number` | `0` | Area scan radius in km for raw-grid providers (`dwd`, `geosphere`; `0`–`50`) |
 | `minPrecipitation` | `number` | `0.1` | Minimum rate in mm/h required to show the module when `alwaysVisible: false` |
 | `alwaysVisible` | `boolean` | `false` | Always display the module, even when dry |
 | `displayMode` | `string` | `"map"` | `"map"` or `"chartOnly"` |

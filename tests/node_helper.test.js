@@ -497,8 +497,17 @@ describe("node_helper.js", () => {
 
         assert.equal(res.shouldShow, true, "Must stay visible for upcoming rain at +90m beyond +60m radar horizon");
         assert.equal(res.analysis.rainSummary.startsInMin, 90);
+        assert.deepEqual(
+            res.analysis.rainTimeline.map(pt => pt.mins),
+            [0, 15, 30, 45, 60, 75, 90, 105, 120],
+            "Merged beyond-horizon timeline must keep uniform 15-min bar spacing"
+        );
+        assert.equal(res.analysis.rainTimeline.find(pt => pt.mins === 60).rateMmH, 0);
         assert.ok(res.analysis.rainTimeline.some(pt => pt.mins === 90 && pt.rateMmH > 0), "Merged timeline must include +90m rain");
         assert.ok(cachedPayload.radarAnalysis, "Cached provider payload must NOT be mutated by executeHybridProvider");
         assert.equal(res.radarPayload.radarAnalysis, undefined, "Client-bound payload must strip internal radarAnalysis");
+
+        // Monotonic / backward clock jump safety in getDataAgeMs
+        assert.equal(helper.getDataAgeMs({ lastSuccessMs: Date.now() + 600000, lastSuccessMonotonicMs: 0 }), Infinity);
     });
 });

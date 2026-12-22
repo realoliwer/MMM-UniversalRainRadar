@@ -11,6 +11,7 @@ const { version: MODULE_VERSION } = require("./package.json");
 const {
     FrameCache,
     MetadataCache,
+    getMonotonicNowMs,
     parseValidCoordinate,
     parseFiniteNumber,
     computeViewportSpec,
@@ -66,6 +67,7 @@ function resetInstanceCounters(state) {
     state.consecutiveFailures = 0;
     state.lastErrorLogMs = 0;
     state.lastSuccessMs = 0;
+    state.lastSuccessMonotonicMs = 0;
     state.lastShown = false;
     state.hasCheckedOnce = false;
     state.isOutOfCoverage = false;
@@ -152,6 +154,7 @@ module.exports = NodeHelper.create({
                 consecutiveFailures: 0,
                 lastErrorLogMs: 0,
                 lastSuccessMs: 0,
+                lastSuccessMonotonicMs: 0,
                 isCheckingWeather: false,
                 configVersion: 0,
                 lastShown: false,
@@ -195,6 +198,15 @@ module.exports = NodeHelper.create({
 
     isClientInactive: function(state) {
         return Boolean(state && (state.isSuspended || state.isScreenOff));
+    },
+
+    getDataAgeMs: function(state) {
+        if (!state || !state.lastSuccessMs) return Infinity;
+        if (state.lastSuccessMonotonicMs) {
+            return Math.max(0, getMonotonicNowMs() - state.lastSuccessMonotonicMs);
+        }
+        const wallAge = Date.now() - state.lastSuccessMs;
+        return wallAge < 0 ? Infinity : wallAge;
     },
 
     getRefreshThresholdMs: function(state) {
@@ -335,7 +347,7 @@ module.exports = NodeHelper.create({
                 );
             } else {
                 const thresholdMs = this.getRefreshThresholdMs(state);
-                const ageMs = state.lastSuccessMs ? (Date.now() - state.lastSuccessMs) : Infinity;
+                const ageMs = this.getDataAgeMs(state);
                 const needsRefresh = !state.hasCheckedOnce || state.pollDeferred || ageMs >= thresholdMs;
                 if (needsRefresh && !state.isOutOfCoverage) {
                     const reason = !state.hasCheckedOnce ? "initial" : (state.pollDeferred ? "deferred-poll" : "stale");
@@ -443,10 +455,11 @@ module.exports = NodeHelper.create({
                 return;
             }
             const minGapMs = Math.max(30000, Math.round(interval * 0.75));
-            if (state.lastSuccessMs && (Date.now() - state.lastSuccessMs) < minGapMs) {
+            const dataAgeMs = this.getDataAgeMs(state);
+            if (Number.isFinite(dataAgeMs) && dataAgeMs < minGapMs) {
                 this.log(
                     "DEBUG",
-                    `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Skipping regular poll (data already refreshed ${Math.round((Date.now() - state.lastSuccessMs) / 1000)}s ago).`,
+                    `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Skipping regular poll (data already refreshed ${Math.round(dataAgeMs / 1000)}s ago).`,
                     state.config
                 );
                 return;
@@ -682,14 +695,17 @@ module.exports = NodeHelper.create({
 
             if (omStartsBeyondRadar) {
                 // Live radar is dry up to its horizon (e.g. +60m), but Open-Meteo expects rain later within showIfRainWithin:
-                // keep upcoming Open-Meteo rain for Auto-Hide & countdown and merge 0..horizon radar + beyond-horizon Open-Meteo.
-                const beyondSlots = Array.isArray(analysis.rainTimeline)
-                    ? analysis.rainTimeline.filter(pt => Number(pt?.mins) > radarMaxMin)
-                    : [];
+                // keep uniform 15-min Open-Meteo bar spacing (so the +1h axis stays aligned) while zeroing out the dry 0..horizon slots.
+                const uniformTimeline = Array.isArray(analysis.rainTimeline)
+                    ? analysis.rainTimeline.map(pt => ({
+                        mins: pt.mins,
+                        rateMmH: Number(pt?.mins) <= radarMaxMin ? 0 : pt.rateMmH
+                    }))
+                    : ra.rainTimeline;
                 effectiveAnalysis = {
                     hasPrecipitation: true,
                     rainSummary: analysis.rainSummary,
-                    rainTimeline: [...ra.rainTimeline, ...beyondSlots],
+                    rainTimeline: uniformTimeline,
                     precipType: analysis.precipType || "rain",
                     stats: analysis.stats
                 };
@@ -869,6 +885,7 @@ module.exports = NodeHelper.create({
             }
 
             state.lastSuccessMs = Date.now();
+            state.lastSuccessMonotonicMs = getMonotonicNowMs();
             if (state.consecutiveFailures > 0) {
                 const failedCount = state.consecutiveFailures;
                 state.consecutiveFailures = 0;
@@ -909,10 +926,16 @@ module.exports = NodeHelper.create({
                 ? analysis.rainTimeline.filter(pt => Number(pt?.mins) <= forecastHorizonMin)
                 : [];
             // Avoid contradiction where header countdown announces upcoming rain beyond a shorter radar horizon
-            // (e.g. JMA +60m) while the trimmed sparkline claims "No precipitation expected"
+            // (e.g. JMA +60m) while the trimmed sparkline cuts off before startsInMin or claims "No precipitation expected"
             if (analysis.hasPrecipitation && Array.isArray(analysis.rainTimeline) && alignedTimeline.length < analysis.rainTimeline.length) {
+                const startsBeyondHorizon = Boolean(
+                    analysis.rainSummary
+                    && !analysis.rainSummary.isNearbyOnly
+                    && !analysis.rainSummary.isOngoing
+                    && Number(analysis.rainSummary.startsInMin) > forecastHorizonMin
+                );
                 const hasWetInAligned = alignedTimeline.some(pt => Number(pt?.rateMmH) > 0);
-                if (!hasWetInAligned && analysis.rainTimeline.some(pt => Number(pt?.rateMmH) > 0)) {
+                if (startsBeyondHorizon || (!hasWetInAligned && analysis.rainTimeline.some(pt => Number(pt?.rateMmH) > 0))) {
                     forecastHorizonMin = 120;
                     alignedTimeline = analysis.rainTimeline;
                 }
