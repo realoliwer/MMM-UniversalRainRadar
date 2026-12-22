@@ -16,6 +16,14 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 - **36 languages included:** Follows your MagicMirror² language setting automatically or can be configured per instance.
 - **Light on resources:** Designed to run smoothly on a Raspberry Pi and pauses animations automatically when the screen or PIR sensor turns off.
 
+## Previews
+
+| Full Mirror Mode (Portland, USA) | Rotating Weather Alerts (Tarbes, France) |
+| :---: | :---: |
+| ![Full Dark Mirror Mode — Portland, USA](assets/demo-full-dark.gif) | ![Rotating Weather Alerts — Tarbes, France](assets/demo-alerts.gif) |
+| **Bright Dashboard + Sparkline (Bergen, Norway)** | **Minimalist / Headerless Mode (Warsaw, Poland)** |
+| ![Bright Dashboard Mode — Bergen, Norway](assets/demo-bright-dashboard.gif) | ![Minimalist Headerless Mode — Warsaw, Poland](assets/demo-minimal-headerless.gif) |
+
 ---
 
 ## Supported Providers (v0.1.0)
@@ -80,6 +88,25 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
         darkMode: true,
         legendPosition: "bottom",
         language: "auto"
+    }
+}
+```
+
+### Minimalist / Headerless Radar-Only Mode
+
+```js
+{
+    module: "MMM-UniversalRainRadar",
+    position: "top_right",
+    config: {
+        lat: 52.2297,
+        lon: 21.0122,
+        alwaysVisible: true,
+        showHeader: false,
+        showTimeline: true,   // optional top progress bar
+        showRainChart: false,
+        showLegend: false,
+        showAlerts: false
     }
 }
 ```
