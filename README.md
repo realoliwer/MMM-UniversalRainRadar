@@ -21,8 +21,8 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 | Full Mirror Mode (Portland, USA) | Rotating Weather Alerts (Tarbes, France) |
 | :---: | :---: |
 | ![Full Dark Mirror Mode — Portland, USA](assets/demo-full-dark.gif) | ![Rotating Weather Alerts — Tarbes, France](assets/demo-alerts.gif) |
-| **Bright Dashboard + Sparkline (Bergen, Norway)** | **Minimalist / Headerless Mode (Warsaw, Poland)** |
-| ![Bright Dashboard Mode — Bergen, Norway](assets/demo-bright-dashboard.gif) | ![Minimalist Headerless Mode — Warsaw, Poland](assets/demo-minimal-headerless.gif) |
+| **Bright Dashboard + Sparkline (Bergen, Norway)** | **Minimalist / Headerless Mode (Bilbao, Spain)** |
+| ![Bright Dashboard Mode — Bergen, Norway](assets/demo-bright-dashboard.gif) | ![Minimalist Headerless Mode — Bilbao, Spain](assets/demo-minimal-headerless.gif) |
 
 ---
 
