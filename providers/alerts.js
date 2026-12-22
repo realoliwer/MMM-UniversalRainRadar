@@ -587,7 +587,8 @@ function parseGeoSphereAlerts(data, nowMs) {
         if (!eventDe && !eventEn) continue;
 
         const wlevel = Number(raw.wlevel ?? props.warnstufeid);
-        const severity = wlevel >= 3 ? "extreme" : (wlevel === 2 ? "severe" : (wlevel === 1 ? "moderate" : "minor"));
+        if (!Number.isFinite(wlevel) || wlevel <= 0) continue;
+        const severity = wlevel >= 3 ? "extreme" : (wlevel === 2 ? "severe" : "moderate");
         active.push({
             severity,
             rank: ALERT_SEVERITY_RANK[severity] || 1,
@@ -716,8 +717,10 @@ function parseMeteoAlarmAtomEntries(xml) {
         if (polygons.length === 0 && geocodes.length === 0 && !areaDesc) continue;
 
         const event = cleanAlertText(tagVal(block, "cap:event") || tagVal(block, "title"), 64);
-        if (!event) continue;
-        const severity = normalizeSeverity(tagVal(block, "cap:severity") || event);
+        if (!event || /\b(green|no particular awareness|no warnings?)\b/i.test(event)) continue;
+        const rawSev = tagVal(block, "cap:severity");
+        if (/^(?:none|unknown)$/i.test(rawSev)) continue;
+        const severity = normalizeSeverity(rawSev || event);
         const onset = tagVal(block, "cap:onset") || tagVal(block, "cap:sent") || null;
         const expires = tagVal(block, "cap:expires") || null;
         entries.push({
@@ -856,64 +859,47 @@ async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, alert
         }
         return fetcher();
     };
-    const checkExpiry = (alert) => {
-        if (!alert) return null;
-        if (alert.expires) {
-            const expMs = Date.parse(alert.expires);
-            if (Number.isFinite(expMs) && expMs <= nowMs) return null;
-        }
-        if (alert.onset) {
-            const onMs = Date.parse(alert.onset);
-            if (Number.isFinite(onMs) && onMs > nowMs + MAX_ALERT_LEAD_MS) return null;
-        }
-        return alert;
-    };
-
     try {
         if (source.id === "nws") {
             const cacheKey = `alerts:nws:${rLat},${rLon}`;
-            const res = await getOrFetch(cacheKey, async () => {
+            const data = await getOrFetch(cacheKey, async () => {
                 const url = `https://api.weather.gov/alerts/active?point=${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`;
                 log("DEBUG", `[Alerts/NWS] URL: ${url}`);
-                const data = await fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "NOAA/NWS Alerts API");
-                return { alert: parseNwsAlerts(data, nowMs) };
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "NOAA/NWS Alerts API");
             });
-            return checkExpiry(res?.alert || null);
+            return parseNwsAlerts(data, nowMs);
         }
 
         if (source.id === "eccc") {
             const cacheKey = `alerts:eccc:${rLat},${rLon}`;
-            const res = await getOrFetch(cacheKey, async () => {
+            const data = await getOrFetch(cacheKey, async () => {
                 const d = 0.02;
                 const bbox = `${(lon - d).toFixed(4)},${(lat - d).toFixed(4)},${(lon + d).toFixed(4)},${(lat + d).toFixed(4)}`;
                 const url = `https://api.weather.gc.ca/collections/weather-alerts/items?bbox=${encodeURIComponent(bbox)}&f=json&limit=20`;
                 log("DEBUG", `[Alerts/ECCC] URL: ${url}`);
-                const data = await fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "ECCC Alerts API");
-                return { alert: parseEcccAlerts(data, lat, lon, nowMs) };
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "ECCC Alerts API");
             });
-            return checkExpiry(res?.alert || null);
+            return parseEcccAlerts(data, lat, lon, nowMs);
         }
 
         if (source.id === "geosphere") {
             const cacheKey = `alerts:geosphere:${rLat},${rLon}`;
-            const res = await getOrFetch(cacheKey, async () => {
+            const data = await getOrFetch(cacheKey, async () => {
                 const url = `https://warnungen.zamg.at/wsapp/api/getWarningsForCoords?lon=${Number(lon).toFixed(4)}&lat=${Number(lat).toFixed(4)}&lang=en`;
                 log("DEBUG", `[Alerts/GeoSphere] URL: ${url}`);
-                const data = await fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "GeoSphere Warnings API");
-                return { alert: parseGeoSphereAlerts(data, nowMs) };
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "GeoSphere Warnings API");
             });
-            return checkExpiry(res?.alert || null);
+            return parseGeoSphereAlerts(data, nowMs);
         }
 
         if (source.id === "metno") {
             const cacheKey = `alerts:metno:${rLat},${rLon}`;
-            const res = await getOrFetch(cacheKey, async () => {
+            const data = await getOrFetch(cacheKey, async () => {
                 const url = `https://api.met.no/weatherapi/metalerts/2.0/current.json?lat=${Number(lat).toFixed(4)}&lon=${Number(lon).toFixed(4)}&lang=en`;
                 log("DEBUG", `[Alerts/METNo] URL: ${url}`);
-                const data = await fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "MET Norway MetAlerts API");
-                return { alert: parseMetNoAlerts(data, nowMs) };
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "MET Norway MetAlerts API");
             });
-            return checkExpiry(res?.alert || null);
+            return parseMetNoAlerts(data, nowMs);
         }
 
         if (source.id === "smhi") {

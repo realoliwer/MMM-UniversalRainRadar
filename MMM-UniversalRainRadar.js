@@ -326,7 +326,7 @@
             const rawList = Array.isArray(this.activeAlert.items) && this.activeAlert.items.length > 0
                 ? this.activeAlert.items
                 : [this.activeAlert];
-            return rawList.filter(item => item && typeof item === "object");
+            return rawList.filter(item => item && typeof item === "object" && Boolean(this.formatSingleAlertLabel(item)));
         },
 
         formatSingleAlertLabel: function(item) {
@@ -686,6 +686,7 @@
         getDom: function() {
             const needsReinit = this.showRadar && this.basemapInitialized;
             if (needsReinit) {
+                this.clearDomCheckTimer();
                 this.stopAnimation();
                 if (this.resizeObserver) {
                     this.resizeObserver.disconnect();

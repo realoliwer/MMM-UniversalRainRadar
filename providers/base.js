@@ -833,8 +833,10 @@ class MetadataCache {
         this.entries.set(key, { value, createdAt: nowMs, expiresAt: nowMs + ttlMs });
     }
 
-    async getOrFetch(key, ttlMs, fetcher, nowMs = Date.now()) {
-        const cached = this.get(key, nowMs);
+    async getOrFetch(key, ttlMs, fetcher, nowMs = null) {
+        const hasExplicitNow = Number.isFinite(nowMs);
+        const checkNow = hasExplicitNow ? nowMs : Date.now();
+        const cached = this.get(key, checkNow);
         if (cached !== null) return cached;
         if (this.inFlight.has(key)) {
             return this.inFlight.get(key);
@@ -844,7 +846,7 @@ class MetadataCache {
             if (value !== null && value !== undefined) {
                 const resolvedTtl = typeof ttlMs === "function" ? ttlMs(value) : ttlMs;
                 if (Number.isFinite(resolvedTtl) && resolvedTtl > 0) {
-                    this.set(key, value, resolvedTtl, Date.now());
+                    this.set(key, value, resolvedTtl, hasExplicitNow ? nowMs : Date.now());
                 }
             }
             return value;

@@ -458,6 +458,58 @@ async function fetchPrecipitationType(lat, lon, targetTimestampMs, log, metadata
     }
 }
 
+function parseDwdAlertRecords(records, nowMs) {
+    const active = [];
+    for (const rec of records) {
+        if (!rec || typeof rec !== "object") continue;
+        if (typeof rec.status === "string" && rec.status.toLowerCase() !== "actual") continue;
+        const expiresMs = rec.expires ? new Date(rec.expires).getTime() : NaN;
+        if (Number.isFinite(expiresMs) && expiresMs <= nowMs) continue;
+        const sevKey = typeof rec.severity === "string" ? rec.severity.toLowerCase() : "minor";
+        const rank = Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, sevKey) ? ALERT_SEVERITY_RANK[sevKey] : 1;
+        const eventDe = typeof rec.event_de === "string" ? rec.event_de.trim().slice(0, 64) : "";
+        const eventEn = typeof rec.event_en === "string" ? rec.event_en.trim().slice(0, 64) : "";
+        if (!eventDe && !eventEn) continue;
+        const onsetMs = rec.onset ? new Date(rec.onset).getTime() : nowMs;
+        if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
+        active.push({
+            severity: Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, sevKey) ? sevKey : "minor",
+            rank,
+            onsetMs: Number.isFinite(onsetMs) ? onsetMs : nowMs,
+            eventDe: eventDe || eventEn,
+            eventEn: eventEn || eventDe,
+            onset: typeof rec.onset === "string" ? rec.onset : null,
+            expires: typeof rec.expires === "string" ? rec.expires : null
+        });
+    }
+    if (active.length === 0) return null;
+    const deduped = new Map();
+    for (const item of active) {
+        const key = `${item.severity}|${(item.eventDe || item.eventEn).toLowerCase()}`;
+        const prev = deduped.get(key);
+        if (!prev || item.onsetMs < prev.onsetMs) {
+            deduped.set(key, item);
+        }
+    }
+    const unique = [...deduped.values()];
+    unique.sort((a, b) => (b.rank - a.rank) || (a.onsetMs - b.onsetMs));
+    const top = unique[0];
+    const items = unique.slice(0, 8).map(u => ({
+        severity: u.severity,
+        eventDe: u.eventDe,
+        eventEn: u.eventEn
+    }));
+    return {
+        severity: top.severity,
+        eventDe: top.eventDe,
+        eventEn: top.eventEn,
+        onset: top.onset,
+        expires: top.expires,
+        count: items.length,
+        items
+    };
+}
+
 async function fetchActiveAlert(lat, lon, nowMs, log, metadataCache = null) {
     const rLat = (Math.round(Number(lat) * 50) / 50).toFixed(2);
     const rLon = (Math.round(Number(lon) * 50) / 50).toFixed(2);
@@ -468,74 +520,14 @@ async function fetchActiveAlert(lat, lon, nowMs, log, metadataCache = null) {
         const url = `${BRIGHTSKY_ALERTS_URL}?${params.toString()}`;
         log("DEBUG", `[DWD] Alerts URL: ${url}`);
         const data = await fetchSafeJson(url, MAX_ALERTS_RESPONSE_BYTES, "DWD Alerts API");
-        const records = Array.isArray(data.alerts) ? data.alerts : [];
-        const active = [];
-        for (const rec of records) {
-            if (!rec || typeof rec !== "object") continue;
-            if (typeof rec.status === "string" && rec.status.toLowerCase() !== "actual") continue;
-            const expiresMs = rec.expires ? new Date(rec.expires).getTime() : NaN;
-            if (Number.isFinite(expiresMs) && expiresMs <= nowMs) continue;
-            const sevKey = typeof rec.severity === "string" ? rec.severity.toLowerCase() : "minor";
-            const rank = Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, sevKey) ? ALERT_SEVERITY_RANK[sevKey] : 1;
-            const eventDe = typeof rec.event_de === "string" ? rec.event_de.trim().slice(0, 64) : "";
-            const eventEn = typeof rec.event_en === "string" ? rec.event_en.trim().slice(0, 64) : "";
-            if (!eventDe && !eventEn) continue;
-            const onsetMs = rec.onset ? new Date(rec.onset).getTime() : nowMs;
-            if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
-            active.push({
-                severity: Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, sevKey) ? sevKey : "minor",
-                rank,
-                onsetMs: Number.isFinite(onsetMs) ? onsetMs : nowMs,
-                eventDe: eventDe || eventEn,
-                eventEn: eventEn || eventDe,
-                onset: typeof rec.onset === "string" ? rec.onset : null,
-                expires: typeof rec.expires === "string" ? rec.expires : null
-            });
-        }
-        if (active.length === 0) return { alert: null };
-        const deduped = new Map();
-        for (const item of active) {
-            const key = `${item.severity}|${(item.eventDe || item.eventEn).toLowerCase()}`;
-            const prev = deduped.get(key);
-            if (!prev || item.onsetMs < prev.onsetMs) {
-                deduped.set(key, item);
-            }
-        }
-        const unique = [...deduped.values()];
-        unique.sort((a, b) => (b.rank - a.rank) || (a.onsetMs - b.onsetMs));
-        const top = unique[0];
-        const items = unique.slice(0, 8).map(u => ({
-            severity: u.severity,
-            eventDe: u.eventDe,
-            eventEn: u.eventEn
-        }));
-        return {
-            alert: {
-                severity: top.severity,
-                eventDe: top.eventDe,
-                eventEn: top.eventEn,
-                onset: top.onset,
-                expires: top.expires,
-                count: items.length,
-                items
-            }
-        };
+        return Array.isArray(data.alerts) ? data.alerts : [];
     };
 
     try {
-        const res = metadataCache && typeof metadataCache.getOrFetch === "function"
+        const records = metadataCache && typeof metadataCache.getOrFetch === "function"
             ? await metadataCache.getOrFetch(cacheKey, DWD_ALERTS_CACHE_TTL_MS, fetcher, nowMs)
             : await fetcher();
-        const alert = res?.alert || null;
-        if (alert?.expires) {
-            const expiresMs = new Date(alert.expires).getTime();
-            if (Number.isFinite(expiresMs) && expiresMs <= nowMs) return null;
-        }
-        if (alert?.onset) {
-            const onsetMs = new Date(alert.onset).getTime();
-            if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) return null;
-        }
-        return alert;
+        return parseDwdAlertRecords(Array.isArray(records) ? records : [], nowMs);
     } catch (error) {
         const level = typeof error?.message === "string" && error.message.includes("status 404") ? "DEBUG" : "INFO";
         log(level, `[DWD] Alert lookup failed (${error.message}).`);
@@ -543,7 +535,7 @@ async function fetchActiveAlert(lat, lon, nowMs, log, metadataCache = null) {
     }
 }
 
-async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchFull, metadataCache = null, log = () => {} }) {
+async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchFull, skipNativeAlerts = false, metadataCache = null, log = () => {} }) {
     const baseNowMs = Math.floor(nowMs / (RADAR_SLOT_MINUTES * 60000)) * (RADAR_SLOT_MINUTES * 60000);
     const clampedShowWithin = parseFiniteNumber(config.showIfRainWithin, 120, 5, 120);
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
@@ -585,7 +577,7 @@ async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchF
     }
 
     const shouldShow = Boolean(config.alwaysVisible) || analysis.hasPrecipitation;
-    const wantsAlerts = shouldShow && config.showAlerts !== false;
+    const wantsAlerts = shouldShow && config.showAlerts !== false && !skipNativeAlerts;
     const [precipType, activeAlert] = await Promise.all([
         analysis.hasPrecipitation
             ? fetchPrecipitationType(lat, lon, analysis.rainSummary.firstTimestampMs, log, metadataCache)

@@ -784,4 +784,48 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         );
         assert.equal(capsCalls, 1, "Second Benelux instance must fail over immediately via 2-min KNMI rate-limit negative cache");
     });
+
+    it("skips green level-0 GeoSphere/MeteoAlarm entries and promotes surviving cached alerts when top alert expires", async () => {
+        const nowMs = Date.parse("2026-12-22T10:00:00Z");
+
+        // 1) GeoSphere wlevel === 0 ("keine Warnung") must be ignored
+        assert.equal(alerts.parseGeoSphereAlerts({
+            properties: {
+                warnings: [
+                    { properties: { rawinfo: { wtype: 2, wlevel: 0, start: Math.floor(nowMs / 1000), end: Math.floor(nowMs / 1000) + 3600 } } }
+                ]
+            }
+        }, nowMs), null);
+
+        // 2) MeteoAlarm "Green" / "No particular awareness" entry must be skipped
+        const greenXml = `<feed><entry><cap:status>Actual</cap:status><cap:event>Green No particular awareness</cap:event><cap:severity>Minor</cap:severity><cap:areaDesc>Test</cap:areaDesc></entry></feed>`;
+        assert.equal(alerts.parseMeteoAlarmAtomEntries(greenXml).length, 0);
+
+        // 3) Raw-response caching: when top alert expires within the 10-min cache window, surviving second alert is promoted
+        let nwsCalls = 0;
+        global.fetch = async () => {
+            nwsCalls++;
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ "content-type": "application/geo+json" }),
+                json: async () => ({
+                    features: [
+                        { properties: { status: "Actual", event: "Severe Thunderstorm Warning", severity: "Severe", onset: "2026-12-22T09:30:00Z", expires: "2026-12-22T10:05:00Z" } },
+                        { properties: { status: "Actual", event: "Wind Advisory", severity: "Minor", onset: "2026-12-22T09:00:00Z", expires: "2026-12-22T16:00:00Z" } }
+                    ]
+                })
+            };
+        };
+        const mc = new base.MetadataCache();
+        const first = await alerts.fetchExternalAlert(40.71, -74.01, nowMs, { metadataCache: mc });
+        assert.equal(first.eventEn, "Severe Thunderstorm Warning");
+        assert.equal(first.count, 2);
+
+        // 6 minutes later (still within 10-min cache TTL!): Thunderstorm expired, Wind Advisory must still show without new fetch!
+        const later = await alerts.fetchExternalAlert(40.71, -74.01, nowMs + 6 * 60 * 1000, { metadataCache: mc });
+        assert.equal(nwsCalls, 1, "Second alert check within 10-min TTL must reuse cached raw NWS payload");
+        assert.equal(later.eventEn, "Wind Advisory");
+        assert.equal(later.count, 1);
+    });
 });

@@ -692,6 +692,7 @@ module.exports = NodeHelper.create({
                 );
                 activeProvider = fallbackProvider;
                 if (fallbackProvider.nativePrecipitationData) {
+                    const hasExternalAlerts = Boolean(resolveAlertSource(lat, lon));
                     const fbRes = await fallbackProvider.fetchData({
                         lat,
                         lon,
@@ -699,6 +700,7 @@ module.exports = NodeHelper.create({
                         nowMs,
                         isChartOnly: false,
                         shouldPrefetchFull: true,
+                        skipNativeAlerts: hasExternalAlerts,
                         metadataCache: this.metadataCache,
                         log: logFn
                     });
@@ -862,6 +864,7 @@ module.exports = NodeHelper.create({
             const nowMs = Date.now();
             let result;
 
+            const alertSource = resolveAlertSource(parsedLat, parsedLon);
             if (provider.nativePrecipitationData) {
                 try {
                     const nativeRes = await provider.fetchData({
@@ -871,6 +874,7 @@ module.exports = NodeHelper.create({
                         nowMs,
                         isChartOnly,
                         shouldPrefetchFull: alwaysVisible || state.lastShown,
+                        skipNativeAlerts: Boolean(alertSource),
                         metadataCache: this.metadataCache,
                         log: logFn
                     });
@@ -939,7 +943,6 @@ module.exports = NodeHelper.create({
 
             const { activeProvider, shouldShow, analysis, precipType, radarPayload, openMeteoFailed } = result;
             let activeAlert = result.activeAlert || null;
-            const alertSource = resolveAlertSource(parsedLat, parsedLon);
             if (!activeAlert && shouldShow && config.showAlerts !== false && alertSource) {
                 activeAlert = await fetchExternalAlert(parsedLat, parsedLon, nowMs, {
                     metadataCache: this.metadataCache,

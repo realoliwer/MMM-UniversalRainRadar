@@ -708,5 +708,16 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         h2.mod.updateTimeOverlay({ mins: 15, time: new Date("2026-12-22T12:15:00Z") });
         assert.equal(h2.mod.domRefs.time.style.display, "none");
         assert.equal(collectText(h2.mod.domRefs.time), "");
+
+        // 3) Empty-label alert entries must be filtered out of getAlertItems() so cycling never flashes blank
+        h2.mod.activeAlert = {
+            severity: "moderate",
+            eventEn: "Wind Warning",
+            items: [
+                { severity: "moderate", eventEn: "Wind Warning" },
+                { severity: "minor", eventEn: "   ", eventDe: "" }
+            ]
+        };
+        assert.equal(h2.mod.getAlertItems().length, 1);
     });
 });

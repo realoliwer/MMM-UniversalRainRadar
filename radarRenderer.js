@@ -1975,14 +1975,16 @@
                 if (isNumeric && (frameA.numericGrid || frameB.numericGrid) && this.imageData) {
                     const useA = frameA.numericGrid ? frameA : frameB;
                     const useB = frameB.numericGrid ? frameB : useA;
-                    this.renderNumericAdvected(ctx, useA, useB, idxA, idxB, frac);
+                    const sameFrame = useA === useB;
+                    this.renderNumericAdvected(ctx, useA, useB, idxA, sameFrame ? idxA : idxB, sameFrame ? 0 : frac);
                     return Math.min(Math.round(clamped), total - 1);
                 }
 
                 if ((frameA.premul || frameB.premul) && this.imageData) {
                     const useA = frameA.premul ? frameA : frameB;
                     const useB = frameB.premul ? frameB : useA;
-                    this.renderRgbaAdvected(ctx, useA, useB, idxA, idxB, frac);
+                    const sameFrame = useA === useB;
+                    this.renderRgbaAdvected(ctx, useA, useB, idxA, sameFrame ? idxA : idxB, sameFrame ? 0 : frac);
                     return Math.min(Math.round(clamped), total - 1);
                 }
 

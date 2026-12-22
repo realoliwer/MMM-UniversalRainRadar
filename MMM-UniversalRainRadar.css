@@ -301,12 +301,10 @@
 }
 
 .rainradar-wrapper.has-countdown .legend-vertical,
-.rainradar-wrapper.has-alert .legend-vertical,
 .rainradar-wrapper.has-error .legend-vertical {
     height: min(56%, calc(100% - 98px));
 }
 
-.rainradar-wrapper.has-countdown.has-alert .legend-vertical,
 .rainradar-wrapper.has-countdown.has-error .legend-vertical {
     height: min(52%, calc(100% - 112px));
 }
@@ -789,7 +787,6 @@
     }
 
     .rainradar-wrapper.has-countdown .legend-vertical,
-    .rainradar-wrapper.has-alert .legend-vertical,
     .rainradar-wrapper.has-error .legend-vertical {
         height: min(55%, calc(100% - 86px));
     }
