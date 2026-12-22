@@ -337,6 +337,16 @@
       "description": "Console/PM2 log verbosity.",
       "enum": ["NONE", "ERROR", "INFO", "DEBUG"],
       "default": "ERROR"
+    },
+    "carouselId": {
+      "anyOf": [
+        { "type": "string" },
+        { "type": "number" },
+        { "type": "null" }
+      ],
+      "title": "MMM-Carousel Instance ID",
+      "description": "Optional identifier used by MMM-Carousel in slides mode to assign multiple MMM-UniversalRainRadar instances to specific slides.",
+      "default": null
     }
   }
 }

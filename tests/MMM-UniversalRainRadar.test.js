@@ -189,6 +189,8 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
             assert.equal(validate({ ...mod.defaults, provider: providerId }), true);
         }
         assert.equal(validate({ ...mod.defaults, provider: "invalid_provider" }), false);
+        assert.equal(validate({ ...mod.defaults, carouselId: "slide_0" }), true);
+        assert.equal(validate({ ...mod.defaults, carouselId: 1 }), true);
         assert.equal(validate({ ...mod.defaults, unknownKey: 123 }), false);
 
         // Translation parity & placeholder integrity across all registered languages (36)
