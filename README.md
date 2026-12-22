@@ -11,7 +11,7 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 - **Radar + short-term forecast everywhere:** All built-in weather services provide both recent precipitation and an animated forecast on the map (typically 1–2 hours ahead).
 - **No API keys, no extra install:** Just clone the repository and enter your coordinates. No account sign-ups and no `npm install` needed.
 - **Automatic region selection:** Uses a local weather service where available (such as DWD, GeoSphere Austria, KNMI, MET Norway, ECCC, IEM, or JMA) and falls back to global coverage elsewhere. You can also select a specific provider manually.
-- **Auto-hide, forecast chart, countdown & weather alerts:** Can stay hidden while it is dry and appear automatically when rain or snow approaches, with a compact precipitation bar chart, countdown, and official severe weather warning badges in supported countries (Germany, USA, Canada, Austria, Switzerland, UK, Netherlands, Norway, Sweden, and more). Also supports a chart-only mode without a map.
+- **Auto-hide, forecast chart, countdown & weather alerts:** Can stay hidden while it is dry and appear automatically when rain or snow approaches, with a compact precipitation bar chart, countdown, and official severe weather warning badges across Europe, USA, Canada, and Hong Kong. Also supports a chart-only mode without a map.
 - **Dark & bright mode:** Suitable for dark two-way mirrors as well as bright dashboards, with configurable legend placement and automatic layout scaling for narrow columns.
 - **36 languages included:** Follows your MagicMirror² language setting automatically or can be configured per instance.
 - **Light on resources:** Designed to run smoothly on a Raspberry Pi and pauses animations automatically when the screen or PIR sensor turns off.
@@ -143,7 +143,8 @@ All options are validated against [config.schema.json](config.schema.json).
 | `showCountdown` | `boolean` | `true` | Show precipitation start/duration countdown |
 | `showRainChart` | `boolean` | `true` | Show the 2-hour sparkline intensity chart below the map |
 | `showTimeline` | `boolean` | `true` | Show top progress bar with NOW marker |
-| `showAlerts` | `boolean` | `true` | Show active official weather warning badge (DE, US, CA, AT, CH, UK, NL, NO, SE, SI, EE, LV, IS, UA, HK) |
+| `showAlerts` | `boolean` | `true` | Show active official weather warning badge (40 countries across Europe, USA, Canada & Hong Kong) |
+| `alertRegion` | `string \| null` | `null` | Optional region name or EMMA/NUTS code (e.g. `"Paris"`, `"FR522"`, `"ES096"`) for exact MeteoAlarm matching |
 | `showSearchRadius` | `boolean` | `false` | Draw dashed search radius circle on map |
 | `showErrorStatus` | `boolean` | `true` | Show localized outage / stale-data warning after repeated failures |
 | `language` | `string` | `"auto"` | `"auto"` or any of the 36 built-in ISO language codes (see `translations/` & `config.schema.json`) |
@@ -174,7 +175,7 @@ All upstream data providers are credited dynamically on-screen and adhere to the
 - **IEM NEXRAD & HRRR:** Public Domain NOAA/NWS NEXRAD & NCEP HRRR via [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/ogc/)
 - **JMA Bosai Nowcast:** Source: [Japan Meteorological Agency](https://www.jma.go.jp/jma/en/copyright.html) ([Public Data License 1.0](https://www.digital.go.jp/en/resources/open_data/public_data_license_v1.0) / CC BY 4.0 compatible)
 - **LibreWXR:** Data source: [LibreWXR](https://librewxr.net/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
-- **Official Weather Warnings (`showAlerts`):** [DWD / Bright Sky](https://brightsky.dev/) (DE), [NOAA / NWS](https://www.weather.gov/documentation/services-web-api) (US, Public Domain), [ECCC MSC GeoMet](https://api.weather.gc.ca/) (CA), [GeoSphere Austria](https://warnungen.zamg.at/) (AT, CC BY 4.0), [MET Norway MetAlerts](https://api.met.no/weatherapi/metalerts/2.0/documentation) (NO, CC BY 4.0), [SMHI](https://opendata.smhi.se/) (SE, CC BY 4.0), [MeteoAlarm](https://meteoalarm.org/) (UK, CH, NL, SI, EE, LV, IS, UA — CC BY 4.0), and [Hong Kong Observatory](https://data.weather.gov.hk/) (HK)
+- **Official Weather Warnings (`showAlerts`):** [DWD / Bright Sky](https://brightsky.dev/) (DE), [NOAA / NWS](https://www.weather.gov/documentation/services-web-api) (US, Public Domain), [ECCC MSC GeoMet](https://api.weather.gc.ca/) (CA), [GeoSphere Austria](https://warnungen.zamg.at/) (AT, CC BY 4.0), [MET Norway MetAlerts](https://api.met.no/weatherapi/metalerts/2.0/documentation) (NO, CC BY 4.0), [SMHI](https://opendata.smhi.se/) (SE, CC BY 4.0), [MeteoAlarm](https://meteoalarm.org/) (33 European & Mediterranean countries — CC BY 4.0, with 1×/day [OpenStreetMap Nominatim](https://nominatim.openstreetmap.org/) region lookup for geocode-only feeds), and [Hong Kong Observatory](https://data.weather.gov.hk/) (HK)
 
 ---
 

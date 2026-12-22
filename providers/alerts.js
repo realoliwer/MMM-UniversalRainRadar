@@ -1,6 +1,7 @@
 "use strict";
 
 const {
+    createRateLimiter,
     fetchSafeJson,
     fetchSafeText,
     isInsideCanada,
@@ -8,9 +9,13 @@ const {
 } = require("./base.js");
 
 const ALERTS_CACHE_TTL_MS = 10 * 60 * 1000;
+const NOMINATIM_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_ALERT_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_ALERT_XML_BYTES = 1024 * 1024;
 const ALERT_SEVERITY_RANK = { minor: 1, moderate: 2, severe: 3, extreme: 4 };
+
+// Strict 1 req/s rate limiter per OpenStreetMap Nominatim Usage Policy (cached 24h per coordinate)
+const nominatimLimiter = createRateLimiter(1100);
 
 const GEOSPHERE_WTYPE_LABELS = {
     1: { de: "Sturm", en: "Wind / Gale" },
@@ -21,6 +26,54 @@ const GEOSPHERE_WTYPE_LABELS = {
     6: { de: "Hitze", en: "Heat" },
     7: { de: "Kälte", en: "Extreme Cold" }
 };
+
+// Allowlist mapping ISO-3166-1 alpha-2 country codes -> official MeteoAlarm Atom feed slugs
+const COUNTRY_CODE_TO_METEOALARM = {
+    ba: { slug: "bosnia-herzegovina", name: "MeteoAlarm / Bosnia-Herzegovina" },
+    be: { slug: "belgium", name: "MeteoAlarm / RMI" },
+    bg: { slug: "bulgaria", name: "MeteoAlarm / NIMH" },
+    ch: { slug: "switzerland", name: "MeteoAlarm / MeteoSwiss" },
+    cy: { slug: "cyprus", name: "MeteoAlarm / Cyprus" },
+    cz: { slug: "czechia", name: "MeteoAlarm / CHMI" },
+    dk: { slug: "denmark", name: "MeteoAlarm / DMI" },
+    ee: { slug: "estonia", name: "MeteoAlarm / Estonia" },
+    es: { slug: "spain", name: "MeteoAlarm / AEMET" },
+    fi: { slug: "finland", name: "MeteoAlarm / FMI" },
+    fr: { slug: "france", name: "MeteoAlarm / Météo-France" },
+    gb: { slug: "united-kingdom", name: "MeteoAlarm / Met Office" },
+    gr: { slug: "greece", name: "MeteoAlarm / HNMS" },
+    hr: { slug: "croatia", name: "MeteoAlarm / DHMZ" },
+    hu: { slug: "hungary", name: "MeteoAlarm / HungaroMet" },
+    ie: { slug: "ireland", name: "MeteoAlarm / Met Éireann" },
+    il: { slug: "israel", name: "MeteoAlarm / IMS" },
+    is: { slug: "iceland", name: "MeteoAlarm / IMO" },
+    it: { slug: "italy", name: "MeteoAlarm / Italy" },
+    lt: { slug: "lithuania", name: "MeteoAlarm / LHMT" },
+    lu: { slug: "luxembourg", name: "MeteoAlarm / MeteoLux" },
+    lv: { slug: "latvia", name: "MeteoAlarm / LVĢMC" },
+    md: { slug: "moldova", name: "MeteoAlarm / Moldova" },
+    me: { slug: "montenegro", name: "MeteoAlarm / Montenegro" },
+    mt: { slug: "malta", name: "MeteoAlarm / Malta" },
+    nl: { slug: "netherlands", name: "MeteoAlarm / KNMI" },
+    pl: { slug: "poland", name: "MeteoAlarm / IMGW" },
+    pt: { slug: "portugal", name: "MeteoAlarm / IPMA" },
+    ro: { slug: "romania", name: "MeteoAlarm / ANM" },
+    rs: { slug: "serbia", name: "MeteoAlarm / RHMZ" },
+    si: { slug: "slovenia", name: "MeteoAlarm / ARSO" },
+    sk: { slug: "slovakia", name: "MeteoAlarm / SHMÚ" },
+    ua: { slug: "ukraine", name: "MeteoAlarm / Ukraine" }
+};
+
+// Generic administrative / geographic stop-words that must never trigger a loose areaDesc match on their own
+const REGION_STOP_WORDS = new Set([
+    "france", "spain", "espana", "italy", "italia", "poland", "polska", "belgium", "belgie", "belgique",
+    "finland", "suomi", "denmark", "danmark", "ireland", "eire", "portugal", "greece", "ellada",
+    "czechia", "slovakia", "croatia", "hrvatska", "hungary", "romania", "bulgaria", "lithuania",
+    "serbia", "srbija", "switzerland", "netherlands", "nederland", "slovenia", "estonia", "latvia",
+    "iceland", "ukraine", "israel", "metropolitan", "mainland", "region", "province", "county",
+    "municipality", "district", "department", "voivodeship", "community", "comunidad", "capital",
+    "north", "south", "east", "west", "central", "coastal", "zone", "area", "island", "islands"
+]);
 
 function cleanAlertText(text, maxLen = 64) {
     if (typeof text !== "string") return "";
@@ -52,10 +105,109 @@ function normalizeSeverity(raw) {
     return "minor";
 }
 
+/**
+ * Normalizes a geographic region name for accent- and punctuation-insensitive matching.
+ */
+function normalizeRegionName(text) {
+    if (typeof text !== "string") return "";
+    return text
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[łŁ]/g, "l")
+        .replace(/[đĐ]/g, "d")
+        .replace(/[øØ]/g, "o")
+        .replace(/[æÆ]/g, "ae")
+        .replace(/[ß]/g, "ss")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+/**
+ * Strips common administrative prefixes/suffixes so e.g. "Community of Madrid" -> "madrid",
+ * "Masovian Voivodeship" -> "masovian", "Copenhagen Municipality" -> "copenhagen".
+ */
+function stripAdminDecorations(normalized) {
+    if (!normalized) return "";
+    return normalized
+        .replace(/\b(community of|comunidad de|comunidade de|comunitat de|province of|provincia de|provincia di|region of|region de|regione|municipality of|municipality|voivodeship|wojewodztwo|departement de|departement|sub region|metropolitan|capital region of|capital region|city of|county|kraj|okres|zupanija)\b/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+/**
+ * Extracts normalized candidate region tokens from an OSM Nominatim reverse-geocode address object.
+ */
+function extractNominatimRegionTokens(address) {
+    if (!address || typeof address !== "object") return [];
+    const fields = [
+        address.city,
+        address.town,
+        address.municipality,
+        address.county,
+        address.province,
+        address.state_district,
+        address.state,
+        address.region
+    ];
+    const tokens = new Set();
+    for (const raw of fields) {
+        if (typeof raw !== "string" || !raw.trim()) continue;
+        const norm = normalizeRegionName(raw);
+        if (norm.length >= 4 && !REGION_STOP_WORDS.has(norm)) {
+            tokens.add(norm);
+        }
+        const stripped = stripAdminDecorations(norm);
+        if (stripped.length >= 4 && !REGION_STOP_WORDS.has(stripped)) {
+            tokens.add(stripped);
+        }
+    }
+    return [...tokens];
+}
+
+/**
+ * Checks whether a MeteoAlarm <cap:areaDesc> matches a region query (from Option A Nominatim or Option C alertRegion).
+ * Uses whole-segment or word-boundary matching to avoid false substring hits.
+ */
+function matchesAreaDesc(areaDesc, rawQuery, { strict = false } = {}) {
+    if (typeof areaDesc !== "string" || !areaDesc.trim()) return false;
+    const normQuery = normalizeRegionName(rawQuery);
+    const strippedQuery = stripAdminDecorations(normQuery);
+    const queries = new Set();
+    if (normQuery.length >= (strict ? 2 : 4)) queries.add(normQuery);
+    if (strippedQuery.length >= (strict ? 3 : 4)) queries.add(strippedQuery);
+    if (queries.size === 0) return false;
+
+    const segments = areaDesc.split(/[,;|/]+/).map(s => normalizeRegionName(s)).filter(Boolean);
+    for (const q of queries) {
+        if (!strict && REGION_STOP_WORDS.has(q)) continue;
+        for (const seg of segments) {
+            if (seg === q) return true;
+            // Word-boundary match inside multi-word area descriptions (e.g. "madrid" in "sierra de madrid")
+            if (q.length >= (strict ? 3 : 5)) {
+                const paddedSeg = ` ${seg} `;
+                if (paddedSeg.includes(` ${q} `)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 function rankAlertCandidates(candidates) {
     if (!Array.isArray(candidates) || candidates.length === 0) return null;
-    candidates.sort((a, b) => (b.rank - a.rank) || (a.onsetMs - b.onsetMs));
-    const top = candidates[0];
+    // Deduplicate identical (event, severity) alerts emitted across adjacent sub-polygons
+    const deduped = new Map();
+    for (const c of candidates) {
+        const key = `${c.severity}|${cleanAlertText(c.eventEn || c.eventDe || "").toLowerCase()}`;
+        const prev = deduped.get(key);
+        if (!prev || c.onsetMs < prev.onsetMs) {
+            deduped.set(key, c);
+        }
+    }
+    const unique = [...deduped.values()];
+    unique.sort((a, b) => (b.rank - a.rank) || (a.onsetMs - b.onsetMs));
+    const top = unique[0];
     const eventEn = cleanAlertText(top.eventEn || top.eventDe || "");
     const eventDe = cleanAlertText(top.eventDe || top.eventEn || "");
     if (!eventEn && !eventDe) return null;
@@ -67,7 +219,7 @@ function rankAlertCandidates(candidates) {
         source: top.source || null,
         onset: typeof top.onset === "string" ? top.onset : null,
         expires: typeof top.expires === "string" ? top.expires : null,
-        count: candidates.length
+        count: unique.length
     };
     if (top.eventByLang && typeof top.eventByLang === "object") {
         const cleaned = {};
@@ -207,6 +359,21 @@ function isInsideNetherlands(lat, lon) {
     return true;
 }
 
+function isInsideGermanyCore(lat, lon) {
+    // Fast interior German polygon so German cities handled natively by DWD never call Nominatim
+    if (lat < 47.60 || lat > 54.95 || lon < 6.20 || lon > 14.95) return false;
+    if (isInsideAustria(lat, lon) || isInsideSwitzerland(lat, lon) || isInsideNetherlands(lat, lon)) return false;
+    // Exclude Czechia (east of Bavarian Forest / south of Ore Mountains)
+    if (lon > 12.2 && lat < 50.25) return false;
+    if (lon > 13.9 && lat < 50.85) return false;
+    // Exclude western Poland (east of Oder-Neisse)
+    if (lon > 14.45 && lat > 51.3) return false;
+    // Exclude Alsace / Lorraine (France) & Luxembourg
+    if (lon < 7.55 && lat < 49.15) return false;
+    if (lon < 6.50 && lat < 50.15) return false;
+    return true;
+}
+
 function isInsideUnitedKingdom(lat, lon) {
     if (lat < 49.85 || lat > 60.9 || lon < -8.2 || lon > 1.8) return false;
     // Exclude Republic of Ireland (keep Northern Ireland: ~54.0..55.3N, -8.15..-5.4E)
@@ -264,6 +431,14 @@ function isInsideHongKong(lat, lon) {
     return lat >= 22.15 && lat <= 22.56 && lon >= 113.83 && lon <= 114.42;
 }
 
+function isInsideMeteoAlarmEuropeEnvelope(lat, lon) {
+    // Covers Continental Europe + Canary Islands / Azores / Madeira + Cyprus / Israel
+    if (lat >= 27.5 && lat <= 33.5 && lon >= -18.5 && lon <= -13.0) return true; // Canary Islands / Madeira
+    if (lat >= 36.8 && lat <= 39.8 && lon >= -31.5 && lon <= -24.8) return true; // Azores
+    if (lat >= 29.4 && lat <= 33.4 && lon >= 34.2 && lon <= 35.9) return true; // Israel
+    return lat >= 34.5 && lat <= 70.5 && lon >= -10.8 && lon <= 35.0;
+}
+
 /**
  * Resolves the official keyless weather alert source covering (lat, lon), or null if none.
  * Note: Germany is handled natively by DWD / Bright Sky inside providers/dwd.js.
@@ -283,6 +458,10 @@ function resolveAlertSource(lat, lon) {
     if (isInsideIceland(lat, lon)) return { id: "meteoalarm", slug: "iceland", name: "MeteoAlarm / IMO" };
     if (isInsideUkraine(lat, lon)) return { id: "meteoalarm", slug: "ukraine", name: "MeteoAlarm / Ukraine" };
     if (isInsideHongKong(lat, lon)) return { id: "hko", name: "HKO" };
+    if (isInsideGermanyCore(lat, lon)) return null;
+    if (isInsideMeteoAlarmEuropeEnvelope(lat, lon)) {
+        return { id: "meteoalarm-geo", name: "MeteoAlarm" };
+    }
     return null;
 }
 
@@ -478,9 +657,9 @@ function parseMeteoAlarmAtomEntries(xml) {
     if (typeof xml !== "string" || xml.length === 0) return [];
     const entries = [];
     const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
-    const tagVal = (block, tag) => {
+    const tagVal = (block, tag, maxLen = 128) => {
         const m = block.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"));
-        return m ? cleanAlertText(m[1], 128) : "";
+        return m ? cleanAlertText(m[1], maxLen) : "";
     };
 
     let match;
@@ -498,7 +677,18 @@ function parseMeteoAlarmAtomEntries(xml) {
             const ring = parseCapPolygon(pMatch[1]);
             if (ring.length >= 3) polygons.push(ring);
         }
-        if (polygons.length === 0) continue;
+
+        const geocodes = [];
+        const geoRe = /<cap:geocode\b[^>]*>([\s\S]*?)<\/cap:geocode>/gi;
+        let gMatch;
+        while ((gMatch = geoRe.exec(block)) !== null) {
+            const valMatch = gMatch[1].match(/<value\b[^>]*>([\s\S]*?)<\/value>/i);
+            const val = valMatch ? cleanAlertText(valMatch[1], 32).toUpperCase() : "";
+            if (val) geocodes.push(val);
+        }
+
+        const areaDesc = tagVal(block, "cap:areaDesc", 512);
+        if (polygons.length === 0 && geocodes.length === 0 && !areaDesc) continue;
 
         const event = cleanAlertText(tagVal(block, "cap:event") || tagVal(block, "title"), 64);
         if (!event) continue;
@@ -511,19 +701,42 @@ function parseMeteoAlarmAtomEntries(xml) {
             rank: ALERT_SEVERITY_RANK[severity] || 1,
             onset,
             expires,
-            polygons
+            polygons,
+            geocodes,
+            areaDesc
         });
     }
     return entries;
 }
 
-function matchMeteoAlarmEntries(entries, lat, lon, nowMs, sourceName = "MeteoAlarm") {
+/**
+ * Matches MeteoAlarm Atom entries against (lat, lon) via:
+ * 1) Explicit user `alertRegion` override (Option C: exact EMMA/NUTS geocode or region name),
+ * 2) Exact OASIS <cap:polygon> ray-casting whenever polygons are present,
+ * 3) Automatic OSM Nominatim reverse-geocoded region tokens (Option A) for geocode-only entries.
+ */
+function matchMeteoAlarmEntries(entries, lat, lon, nowMs, sourceName = "MeteoAlarm", { alertRegion = null, regionTokens = [] } = {}) {
     if (!Array.isArray(entries) || entries.length === 0) return null;
+    const explicitRegion = typeof alertRegion === "string" ? cleanAlertText(alertRegion, 64) : "";
+    const explicitUpper = explicitRegion.toUpperCase();
     const active = [];
+
     for (const item of entries) {
         const endMs = item.expires ? Date.parse(item.expires) : NaN;
         if (Number.isFinite(endMs) && endMs <= nowMs) continue;
-        if (!item.polygons.some(ring => pointInRing(lon, lat, ring))) continue;
+
+        let matched = false;
+        if (explicitRegion) {
+            const codeMatch = Array.isArray(item.geocodes) && item.geocodes.includes(explicitUpper);
+            const nameMatch = matchesAreaDesc(item.areaDesc || "", explicitRegion, { strict: true });
+            matched = codeMatch || nameMatch;
+        } else if (Array.isArray(item.polygons) && item.polygons.length > 0) {
+            matched = item.polygons.some(ring => pointInRing(lon, lat, ring));
+        } else if (Array.isArray(regionTokens) && regionTokens.length > 0) {
+            matched = regionTokens.some(tok => matchesAreaDesc(item.areaDesc || "", tok, { strict: false }));
+        }
+
+        if (!matched) continue;
         const onsetMs = item.onset ? Date.parse(item.onset) : nowMs;
         active.push({
             severity: item.severity,
@@ -572,19 +785,51 @@ function parseHkoAlerts(data, nowMs) {
     return rankAlertCandidates(active);
 }
 
-async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, log = () => {} } = {}) {
+/**
+ * 1x/day OSM Nominatim reverse-geocode lookup (strictly 1.1s rate-limited, cached 24h)
+ * resolving exact country code + local administrative region names for EMMA-geocode MeteoAlarm feeds.
+ */
+async function resolveNominatimRegion(lat, lon, nowMs, metadataCache, log) {
+    const rLat = (Math.round(Number(lat) * 50) / 50).toFixed(2);
+    const rLon = (Math.round(Number(lon) * 50) / 50).toFixed(2);
+    const cacheKey = `alerts:nominatim:${rLat},${rLon}`;
+
+    const fetcher = async () => {
+        const url = `https://nominatim.openstreetmap.org/reverse?lat=${Number(lat).toFixed(4)}&lon=${Number(lon).toFixed(4)}&format=jsonv2&zoom=10&addressdetails=1`;
+        log("DEBUG", `[Alerts/Nominatim] Resolving region once (24h cache): ${url}`);
+        const data = await nominatimLimiter(() => fetchSafeJson(url, 64 * 1024, "OSM Nominatim Reverse"));
+        const addr = data?.address || {};
+        const cc = typeof addr.country_code === "string" ? addr.country_code.trim().toLowerCase() : "";
+        const maInfo = Object.prototype.hasOwnProperty.call(COUNTRY_CODE_TO_METEOALARM, cc)
+            ? COUNTRY_CODE_TO_METEOALARM[cc]
+            : null;
+        const tokens = extractNominatimRegionTokens(addr);
+        return {
+            countryCode: cc,
+            slug: maInfo ? maInfo.slug : null,
+            sourceName: maInfo ? maInfo.name : null,
+            tokens
+        };
+    };
+
+    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+        return metadataCache.getOrFetch(cacheKey, NOMINATIM_CACHE_TTL_MS, fetcher, nowMs);
+    }
+    return fetcher();
+}
+
+async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, alertRegion = null, log = () => {} } = {}) {
     const source = resolveAlertSource(lat, lon);
     if (!source) return null;
 
     const rLat = (Math.round(Number(lat) * 50) / 50).toFixed(2);
     const rLon = (Math.round(Number(lon) * 50) / 50).toFixed(2);
-    const getOrFetch = async (key, fetcher) => {
+    const getOrFetch = async (key, fetcher, ttlMs = ALERTS_CACHE_TTL_MS) => {
         if (metadataCache && typeof metadataCache.getOrFetch === "function") {
-            return metadataCache.getOrFetch(key, ALERTS_CACHE_TTL_MS, fetcher, nowMs);
+            return metadataCache.getOrFetch(key, ttlMs, fetcher, nowMs);
         }
         return fetcher();
     };
-
     const checkExpiry = (alert) => {
         if (!alert) return null;
         if (alert.expires) {
@@ -657,7 +902,29 @@ async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, log =
                 const xml = await fetchSafeText(url, MAX_ALERT_XML_BYTES, `MeteoAlarm (${source.slug})`);
                 return parseMeteoAlarmAtomEntries(xml);
             });
-            return matchMeteoAlarmEntries(entries, lat, lon, nowMs, source.name);
+            // If some entries in a mixed polygon/geocode feed lack polygons and no explicit alertRegion is set,
+            // fall back lazily to 24h-cached Nominatim tokens so geocode-only alerts aren't missed.
+            let regionTokens = [];
+            if (!alertRegion && entries.some(e => e.polygons.length === 0)) {
+                const nom = await resolveNominatimRegion(lat, lon, nowMs, metadataCache, log).catch(() => null);
+                regionTokens = nom?.tokens || [];
+            }
+            return matchMeteoAlarmEntries(entries, lat, lon, nowMs, source.name, { alertRegion, regionTokens });
+        }
+
+        if (source.id === "meteoalarm-geo") {
+            const nom = await resolveNominatimRegion(lat, lon, nowMs, metadataCache, log);
+            if (!nom?.slug) return null;
+            const entries = await getOrFetch(`alerts:ma:${nom.slug}`, async () => {
+                const url = `https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-${nom.slug}`;
+                log("DEBUG", `[Alerts/MeteoAlarm] URL: ${url}`);
+                const xml = await fetchSafeText(url, MAX_ALERT_XML_BYTES, `MeteoAlarm (${nom.slug})`);
+                return parseMeteoAlarmAtomEntries(xml);
+            });
+            return matchMeteoAlarmEntries(entries, lat, lon, nowMs, nom.sourceName || "MeteoAlarm", {
+                alertRegion,
+                regionTokens: nom.tokens || []
+            });
         }
 
         if (source.id === "hko") {
@@ -679,7 +946,12 @@ async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, log =
 
 module.exports = {
     ALERTS_CACHE_TTL_MS,
+    NOMINATIM_CACHE_TTL_MS,
+    COUNTRY_CODE_TO_METEOALARM,
     resolveAlertSource,
+    normalizeRegionName,
+    extractNominatimRegionTokens,
+    matchesAreaDesc,
     pointInRing,
     pointInGeoJsonGeometry,
     parseCapPolygon,
@@ -691,5 +963,6 @@ module.exports = {
     parseMeteoAlarmAtomEntries,
     matchMeteoAlarmEntries,
     parseHkoAlerts,
+    resolveNominatimRegion,
     fetchExternalAlert
 };

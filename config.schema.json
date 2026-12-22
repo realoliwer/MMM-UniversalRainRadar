@@ -264,8 +264,15 @@
     "showAlerts": {
       "type": "boolean",
       "title": "Show Weather Alerts",
-      "description": "Display a compact color-coded badge when an official weather warning is active for your coordinates (Germany/DWD, USA/NOAA-NWS, Canada/ECCC, Austria/GeoSphere, Norway/MET Norway, Sweden/SMHI, UK/CH/NL/SI/EE/LV/IS/UA via MeteoAlarm polygons, Hong Kong/HKO).",
+      "description": "Display a compact color-coded badge when an official weather warning is active for your coordinates (Germany/DWD, USA/NOAA-NWS, Canada/ECCC, Austria/GeoSphere, Norway/MET Norway, Sweden/SMHI, Hong Kong/HKO, and 33 European/Mediterranean countries via MeteoAlarm).",
       "default": true
+    },
+    "alertRegion": {
+      "type": ["string", "null"],
+      "title": "Alert Region Override",
+      "description": "Optional region name or EMMA/NUTS geocode (e.g. 'Paris', 'FR522', 'ES096', 'Lombardia', 'Uusimaa') for exact matching on geocode-based MeteoAlarm warning feeds. Leave null for automatic polygon / OSM Nominatim matching.",
+      "maxLength": 64,
+      "default": null
     },
     "showSearchRadius": {
       "type": "boolean",

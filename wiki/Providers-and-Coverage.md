@@ -121,11 +121,19 @@ All warning feeds are **100% free, keyless**, cached for **10 minutes**, and str
 | **Austria** | **GeoSphere Austria (ZAMG)** | `warnungen.zamg.at/wsapp/api/getWarningsForCoords` (JSON, CC BY 4.0) | Server-side municipal lookup | DE, EN |
 | **Norway** *(+ Svalbard)* | **MET Norway MetAlerts 2.0** | `api.met.no/weatherapi/metalerts/2.0/current.json` (GeoJSON, CC BY 4.0) | Server-side exact point query | EN |
 | **Sweden** | **SMHI (IBWW)** | `opendata-download-warnings.smhi.se/ibww/api/version/1/warning.json` (JSON, CC BY 4.0) | Local GeoJSON polygon check | SV, EN |
-| **UK, Switzerland, Netherlands, Slovenia, Estonia, Latvia, Iceland, Ukraine** | **MeteoAlarm (EUMETNET)** | `feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{country}` (CAP Atom, CC BY 4.0) | Local OASIS `<cap:polygon>` ray-casting | EN |
+| **UK, Switzerland, Netherlands, Slovenia, Estonia, Latvia, Iceland, Ukraine** | **MeteoAlarm (EUMETNET)** | `feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{country}` (CAP Atom, CC BY 4.0) | Local OASIS `<cap:polygon>` ray-casting (+ `alertRegion` / Nominatim fallback) | EN |
+| **25 European & Mediterranean EMMA/NUTS countries** *(FR, ES, IT, BE, LU, IE, PT, DK, FI, PL, CZ, SK, HR, HU, GR, RO, BG, LT, RS, BA, ME, MD, CY, MT, IL)* | **MeteoAlarm (EUMETNET)** | `feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{country}` (CAP Atom, CC BY 4.0) | Automatic 1×/day OSM Nominatim reverse-geocoding (`areaDesc` match) **or** exact `alertRegion` override (name or EMMA/NUTS code) | EN / local |
 | **Hong Kong** | **Hong Kong Observatory (HKO)** | `data.weather.gov.hk/.../weather.php?dataType=warnsum` (JSON) | City-state exact bbox | EN |
 
-> **Why are some other European countries (e.g., France, Spain, Italy, Poland, Belgium, Finland, Denmark) not listed for badges yet?**
-> Their public MeteoAlarm Atom feeds currently reference regional EMMA geocode IDs (`<cap:geocode>`) without embedded `<cap:polygon>` coordinates, so exact coordinate matching without an external polygon database is not possible yet. To prevent false warnings for the wrong city, `MMM-UniversalRainRadar` only enables warning badges where exact point or polygon matching is verified.
+> **Tip — Exact Matching in EMMA/NUTS Countries (`alertRegion`):**
+> In countries whose MeteoAlarm feeds use EMMA/NUTS geocodes instead of polygons (such as France, Spain, Italy, Poland, Belgium, Finland, or Denmark), `MMM-UniversalRainRadar` resolves your local administrative region automatically once per 24 hours via OpenStreetMap Nominatim. For meteorological sub-zones whose name differs from your city or province (e.g., `"Sierra norte de Sevilla"` / `"ES096"` in Spain, or `"FR522"` in France), you can set `alertRegion` in `config.js` to either the exact region name or EMMA/NUTS geocode for 100% precision:
+> ```js
+> config: {
+>     lat: 48.8566,
+>     lon: 2.3522,
+>     alertRegion: "Paris" // or an EMMA/NUTS geocode such as "FR522" or "ES096"
+> }
+> ```
 
 ---
 

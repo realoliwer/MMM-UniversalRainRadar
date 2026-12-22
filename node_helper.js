@@ -943,6 +943,7 @@ module.exports = NodeHelper.create({
             if (!activeAlert && shouldShow && config.showAlerts !== false && alertSource) {
                 activeAlert = await fetchExternalAlert(parsedLat, parsedLon, nowMs, {
                     metadataCache: this.metadataCache,
+                    alertRegion: config.alertRegion || null,
                     log: logFn
                 });
                 if (!isCurrentRun()) {

@@ -555,11 +555,15 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         // Germany stays null in external alerts (handled natively by DWD Bright Sky)
         assert.equal(alerts.resolveAlertSource(53.5511, 9.9937), null); // Hamburg
         assert.equal(alerts.resolveAlertSource(48.1351, 11.5820), null); // Munich
-        assert.equal(alerts.resolveAlertSource(48.1486, 17.1077), null); // Bratislava (outside Austria)
-        assert.equal(alerts.resolveAlertSource(55.6761, 12.5683), null); // Copenhagen (outside Sweden)
-        assert.equal(alerts.resolveAlertSource(60.1699, 24.9384), null); // Helsinki (outside Sweden)
-        assert.equal(alerts.resolveAlertSource(50.8503, 4.3517), null); // Brussels (outside NL)
-        assert.equal(alerts.resolveAlertSource(53.3498, -6.2603), null); // Dublin (outside UK)
+        assert.equal(alerts.resolveAlertSource(-33.8688, 151.2093), null); // Sydney (outside alert coverage)
+        // European EMMA/NUTS geocode countries route to meteoalarm-geo (Option A + C)
+        assert.equal(alerts.resolveAlertSource(48.8566, 2.3522)?.id, "meteoalarm-geo"); // Paris
+        assert.equal(alerts.resolveAlertSource(40.4168, -3.7038)?.id, "meteoalarm-geo"); // Madrid
+        assert.equal(alerts.resolveAlertSource(48.1486, 17.1077)?.id, "meteoalarm-geo"); // Bratislava
+        assert.equal(alerts.resolveAlertSource(55.6761, 12.5683)?.id, "meteoalarm-geo"); // Copenhagen
+        assert.equal(alerts.resolveAlertSource(60.1699, 24.9384)?.id, "meteoalarm-geo"); // Helsinki
+        assert.equal(alerts.resolveAlertSource(50.8503, 4.3517)?.id, "meteoalarm-geo"); // Brussels
+        assert.equal(alerts.resolveAlertSource(53.3498, -6.2603)?.id, "meteoalarm-geo"); // Dublin
 
         // Supported keyless exact-location alert countries
         assert.equal(alerts.resolveAlertSource(40.7128, -74.0060)?.id, "nws"); // New York
@@ -688,5 +692,60 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         }, nowMs);
         assert.equal(hkoAlert.severity, "severe");
         assert.ok(hkoAlert.eventEn.includes("Red"));
+
+        // 8) MeteoAlarm EMMA/NUTS geocode matching: Option A (Nominatim tokens) + Option C (explicit alertRegion code/name)
+        const geoXml = `
+            <feed>
+                <entry>
+                    <cap:status>Actual</cap:status>
+                    <cap:event>Orange Rain-Flood Warning</cap:event>
+                    <cap:severity>Severe</cap:severity>
+                    <cap:onset>2026-12-22T06:00:00Z</cap:onset>
+                    <cap:expires>2026-12-22T18:00:00Z</cap:expires>
+                    <cap:areaDesc>Hautes-Pyrénées</cap:areaDesc>
+                    <cap:geocode><valueName>NUTS3</valueName><value>FR626</value></cap:geocode>
+                </entry>
+                <entry>
+                    <cap:status>Actual</cap:status>
+                    <cap:event>Yellow Wind Warning</cap:event>
+                    <cap:severity>Moderate</cap:severity>
+                    <cap:onset>2026-12-22T06:00:00Z</cap:onset>
+                    <cap:expires>2026-12-22T18:00:00Z</cap:expires>
+                    <cap:areaDesc>Uusimaa, Päijät-Häme, Kymenlaakso</cap:areaDesc>
+                    <cap:geocode><valueName>EMMA_ID</valueName><value>FI001</value></cap:geocode>
+                </entry>
+                <entry>
+                    <cap:status>Actual</cap:status>
+                    <cap:event>Yellow Wind Warning</cap:event>
+                    <cap:severity>Moderate</cap:severity>
+                    <cap:onset>2026-12-22T07:00:00Z</cap:onset>
+                    <cap:expires>2026-12-22T18:00:00Z</cap:expires>
+                    <cap:areaDesc>Uusimaa</cap:areaDesc>
+                    <cap:geocode><valueName>EMMA_ID</valueName><value>FI001</value></cap:geocode>
+                </entry>
+            </feed>`;
+        const geoEntries = alerts.parseMeteoAlarmAtomEntries(geoXml);
+        assert.equal(geoEntries.length, 3);
+        assert.deepEqual(geoEntries[0].geocodes, ["FR626"]);
+
+        // Option A: Nominatim token matching (accent-insensitive + deduplicated!)
+        const nomTokens = alerts.extractNominatimRegionTokens({ city: "Helsinki", state: "Uusimaa", country: "Finland" });
+        const fiMatch = alerts.matchMeteoAlarmEntries(geoEntries, 60.17, 24.94, nowMs, "MeteoAlarm / FMI", { regionTokens: nomTokens });
+        assert.equal(fiMatch.severity, "moderate");
+        assert.equal(fiMatch.eventEn, "Yellow Wind Warning");
+        assert.equal(fiMatch.count, 1, "Duplicate identical events across overlapping areas must be deduplicated");
+
+        // Option A: Stop-word protection ("France" must NOT falsely match "Hautes-Pyrénées")
+        assert.equal(
+            alerts.matchMeteoAlarmEntries(geoEntries, 48.85, 2.35, nowMs, "MeteoAlarm / FR", { regionTokens: ["paris", "france"] }),
+            null
+        );
+
+        // Option C: Explicit alertRegion matches exact EMMA/NUTS geocode OR accent-insensitive region name
+        const byCode = alerts.matchMeteoAlarmEntries(geoEntries, 43.23, 0.07, nowMs, "MeteoAlarm / FR", { alertRegion: "fr626" });
+        assert.equal(byCode.severity, "severe");
+        assert.equal(byCode.eventEn, "Orange Rain-Flood Warning");
+        const byName = alerts.matchMeteoAlarmEntries(geoEntries, 43.23, 0.07, nowMs, "MeteoAlarm / FR", { alertRegion: "Hautes-Pyrenees" });
+        assert.equal(byName.eventEn, "Orange Rain-Flood Warning");
     });
 });

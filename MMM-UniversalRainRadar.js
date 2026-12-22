@@ -199,6 +199,7 @@
             showRainChart: true,
             showTimeline: true,
             showAlerts: true,
+            alertRegion: null,
             showSearchRadius: false,
             showErrorStatus: true,
 
