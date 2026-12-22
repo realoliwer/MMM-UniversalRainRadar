@@ -89,7 +89,7 @@ function createModuleHarness(mirrorLanguage = "en", identifier = "module_1_MMM-U
     }
 
     const sandbox = {
-        console, Date, Math, Object, String, Array, Number, Boolean, Float32Array, Float64Array, Uint8Array, Uint8ClampedArray, Uint32Array, Buffer,
+        console, Date, Math, Object, String, Array, Number, Boolean, URL, Float32Array, Float64Array, Uint8Array, Uint8ClampedArray, Uint32Array, Buffer,
         Image: FakeImage,
         atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
         setInterval: (fn, delay) => {
@@ -618,5 +618,11 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         r.renderAtProgress(0, canvas);
         assert.equal(clearCalls, 1, "Dry frame after same-size refresh must clearRect so no ghost pixels remain");
         assert.equal(r.hasRenderedPixels, false);
+
+        // Security: tile URL template sanitizer rejects credentials, javascript:, and missing placeholders
+        assert.equal(lib.sanitizeTileUrlTemplate("javascript:alert(1)"), lib.DEFAULT_MAP_TILE_URL);
+        assert.equal(lib.sanitizeTileUrlTemplate("https://user:pass@tiles.example/{z}/{x}/{y}.png"), lib.DEFAULT_MAP_TILE_URL);
+        assert.equal(lib.sanitizeTileUrlTemplate("https://tiles.example/no-placeholders.png"), lib.DEFAULT_MAP_TILE_URL);
+        assert.equal(lib.sanitizeTileUrlTemplate("https://tiles.example/{z}/{x}/{y}.png"), "https://tiles.example/{z}/{x}/{y}.png");
     });
 });

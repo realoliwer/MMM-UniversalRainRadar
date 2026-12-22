@@ -126,8 +126,21 @@
     function sanitizeTileUrlTemplate(url) {
         if (typeof url === "string") {
             const trimmed = url.trim();
-            if (/^https?:\/\//i.test(trimmed)) {
-                return trimmed;
+            if (/^https?:\/\//i.test(trimmed) && trimmed.includes("{z}") && trimmed.includes("{x}") && trimmed.includes("{y}")) {
+                try {
+                    const probe = new URL(
+                        trimmed
+                            .replaceAll("{s}", "a")
+                            .replaceAll("{z}", "1")
+                            .replaceAll("{x}", "0")
+                            .replaceAll("{y}", "0")
+                    );
+                    if ((probe.protocol === "https:" || probe.protocol === "http:") && !probe.username && !probe.password) {
+                        return trimmed;
+                    }
+                } catch {
+                    return DEFAULT_MAP_TILE_URL;
+                }
             }
         }
         return DEFAULT_MAP_TILE_URL;

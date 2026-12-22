@@ -405,7 +405,48 @@ function isWebpBuffer(buf) {
         && buf.toString("ascii", 8, 12) === "WEBP";
 }
 
-function sanitizeHttpsUrl(url) {
+function isPrivateOrInternalHost(hostname, { allowPrivateLan = false } = {}) {
+    if (typeof hostname !== "string" || hostname.length === 0) return true;
+    const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (!h) return true;
+
+    // Always block link-local / cloud metadata / unspecified addresses
+    if (
+        h === "0.0.0.0"
+        || h === "::"
+        || h === "::0"
+        || h.startsWith("169.254.")
+        || /^fe[89ab][0-9a-f]:/i.test(h)
+        || /^::ffff:169\.254\./i.test(h)
+        || /^::ffff:0\.0\.0\.0$/i.test(h)
+    ) {
+        return true;
+    }
+
+    if (allowPrivateLan) {
+        return false;
+    }
+
+    // Block loopback, RFC1918 private LAN, ULA IPv6, and mDNS .local hostnames
+    if (
+        h === "localhost"
+        || h.endsWith(".localhost")
+        || h.endsWith(".local")
+        || h === "::1"
+        || h.startsWith("127.")
+        || h.startsWith("10.")
+        || h.startsWith("192.168.")
+        || /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)
+        || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)
+        || /^f[cd][0-9a-f]{2}:/i.test(h)
+        || /^::ffff:(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(h)
+    ) {
+        return true;
+    }
+    return false;
+}
+
+function sanitizeHttpsUrl(url, { allowPrivateLan = true } = {}) {
     if (typeof url !== "string") return null;
     const trimmed = url.trim();
     if (!/^https:\/\//i.test(trimmed)) return null;
@@ -413,6 +454,7 @@ function sanitizeHttpsUrl(url) {
         const parsed = new URL(trimmed);
         if (parsed.protocol !== "https:") return null;
         if (parsed.username || parsed.password) return null;
+        if (isPrivateOrInternalHost(parsed.hostname, { allowPrivateLan })) return null;
         return parsed.toString();
     } catch {
         return null;
@@ -1069,6 +1111,7 @@ module.exports = {
     createRateLimiter,
     isPngBuffer,
     isWebpBuffer,
+    isPrivateOrInternalHost,
     sanitizeHttpsUrl,
     fetchSafeBuffer,
     fetchSafeJson,

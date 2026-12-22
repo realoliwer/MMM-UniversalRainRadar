@@ -109,6 +109,8 @@ describe("node_helper.js", () => {
         );
         assert.equal(resHeaders["Content-Type"], "image/png");
         assert.equal(resHeaders["X-Content-Type-Options"], "nosniff");
+        assert.equal(resHeaders["Content-Security-Policy"], "default-src 'none'; sandbox");
+        assert.equal(resHeaders["Cross-Origin-Resource-Policy"], "same-origin");
         assert.deepEqual(sentBody, TINY_PNG);
         assert.equal(endedStatus, null);
 
@@ -266,8 +268,8 @@ describe("node_helper.js", () => {
         assert.equal(err.payload.code, "OUT_OF_COVERAGE");
 
         logs.length = 0;
-        helper.socketNotificationReceived("CLIENT_DEBUG", { instanceId: "bad_cov", message: "line1\nline2" });
-        assert.ok(logs.some(([lvl, m]) => lvl === "INFO" && m.includes("[Client] line1 line2")));
+        helper.socketNotificationReceived("CLIENT_DEBUG", { instanceId: "bad_cov", message: "line1\n\x1b[31mline2" });
+        assert.ok(logs.some(([lvl, m]) => lvl === "INFO" && m.includes("[Client] line1") && !m.includes("\x1b") && !m.includes("\n")));
     });
 
     it("logs clear one-time diagnostic notices when config options are clamped or unsupported by the active provider", () => {

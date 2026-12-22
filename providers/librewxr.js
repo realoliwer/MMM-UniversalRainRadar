@@ -52,9 +52,23 @@ async function fetchMetadata(apiUrl, metadataCache, log) {
 
     log("DEBUG", `[LibreWXR] Fetching index: ${apiUrl}`);
     const data = await fetchSafeJson(apiUrl, 256 * 1024, "LibreWXR API");
-    const host = sanitizeHttpsUrl(data?.host)?.replace(/\/$/, "");
+    const isDefaultApi = apiUrl === DEFAULT_LIBREWXR_URL;
+    let host = sanitizeHttpsUrl(data?.host, { allowPrivateLan: false })?.replace(/\/$/, "") || null;
+    if (!host && !isDefaultApi) {
+        // For self-hosted customApiUrl, allow a private-LAN tile host ONLY if it shares the exact configured origin
+        const candidate = sanitizeHttpsUrl(data?.host, { allowPrivateLan: true });
+        if (candidate) {
+            try {
+                if (new URL(candidate).origin === new URL(apiUrl).origin) {
+                    host = candidate.replace(/\/$/, "");
+                }
+            } catch {
+                host = null;
+            }
+        }
+    }
     if (!host) {
-        const err = new Error("LibreWXR response missing valid HTTPS host");
+        const err = new Error("LibreWXR response missing valid public HTTPS host");
         err.errorCode = "INVALID_RESPONSE";
         throw err;
     }

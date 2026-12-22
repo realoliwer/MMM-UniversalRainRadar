@@ -31,6 +31,22 @@ const MAX_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MAX_INSTANCES = 32;
 const FRAME_ROUTE_PREFIX = "/MMM-UniversalRainRadar/frame";
 
+function sanitizeLogValue(value, maxLen = 80) {
+    return String(value ?? "")
+        .replace(/[\x00-\x1f\x7f]+/g, " ") // eslint-disable-line no-control-regex
+        .trim()
+        .slice(0, maxLen);
+}
+
+function cloneSafeConfig(payload) {
+    const safe = Object.create(null);
+    for (const [k, v] of Object.entries(payload)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        safe[k] = v;
+    }
+    return safe;
+}
+
 function classifyError(error) {
     if (error && typeof error.errorCode === "string") {
         return { code: error.errorCode, status: Number.isInteger(error.httpStatus) ? error.httpStatus : null };
@@ -117,8 +133,10 @@ module.exports = NodeHelper.create({
             }
             if (typeof res.set === "function") {
                 res.set("Content-Type", entry.contentType);
-                res.set("Cache-Control", "public, max-age=1800, immutable");
+                res.set("Cache-Control", "private, max-age=1800, immutable");
                 res.set("X-Content-Type-Options", "nosniff");
+                res.set("Content-Security-Policy", "default-src 'none'; sandbox");
+                res.set("Cross-Origin-Resource-Policy", "same-origin");
             }
             res.send(entry.buffer);
         });
@@ -220,9 +238,9 @@ module.exports = NodeHelper.create({
         const key = String(instanceId || "default");
         const rawLabel = this.instances.get(key)?.config?.locationLabel;
         const safeLabel = typeof rawLabel === "string"
-            ? rawLabel.replace(/[\r\n[\]]+/g, " ").trim().slice(0, 40)
+            ? sanitizeLogValue(rawLabel.replace(/[[\]]+/g, " "), 40)
             : "";
-        return safeLabel ? `[${safeLabel}] ` : `[${key}] `;
+        return safeLabel ? `[${safeLabel}] ` : `[${sanitizeLogValue(key, 40)}] `;
     },
 
     logOutageFailure: function(state, message, errorInfo = { code: "UNKNOWN", status: null }) {
@@ -309,7 +327,7 @@ module.exports = NodeHelper.create({
             if (typeof payload.message !== "string" || payload.message.length === 0) {
                 return;
             }
-            const safeMsg = payload.message.replace(/[\r\n]+/g, " ").slice(0, 300);
+            const safeMsg = sanitizeLogValue(payload.message, 300);
             this.log("DEBUG", `${this.formatInstanceTag(state.instanceId)}[Client] ${safeMsg}`, state.config);
             return;
         }
@@ -382,7 +400,7 @@ module.exports = NodeHelper.create({
             const instanceId = payload.instanceId || "default";
             const state = this.getOrCreateInstance(instanceId);
             if (!state) return;
-            state.config = payload;
+            state.config = cloneSafeConfig(payload);
             state.configVersion = (state.configVersion || 0) + 1;
             resetInstanceCounters(state);
             const {
@@ -392,10 +410,10 @@ module.exports = NodeHelper.create({
                 zoomLevel = 9,
                 minPrecipitation = 0.1,
                 alwaysVisible = false
-            } = payload;
+            } = state.config;
             this.log(
                 "INFO",
-                `${this.formatInstanceTag(state.instanceId)}Universal radar monitor v${MODULE_VERSION} started (lat=${lat}, lon=${lon}, provider=${provider}, zoom=${zoomLevel}, minPrecip=${minPrecipitation}mm/h, alwaysVisible=${alwaysVisible}).`,
+                `${this.formatInstanceTag(state.instanceId)}Universal radar monitor v${MODULE_VERSION} started (lat=${sanitizeLogValue(lat, 20)}, lon=${sanitizeLogValue(lon, 20)}, provider=${sanitizeLogValue(provider, 32)}, zoom=${sanitizeLogValue(zoomLevel, 10)}, minPrecip=${sanitizeLogValue(minPrecipitation, 12)}mm/h, alwaysVisible=${Boolean(alwaysVisible)}).`,
                 state.config
             );
 
@@ -774,7 +792,7 @@ module.exports = NodeHelper.create({
         if (resolved.errorCode === "INVALID_PROVIDER") {
             state.isOutOfCoverage = true;
             this.clearInstanceTimers(state);
-            this.log("ERROR", `${tag}Unknown radar provider '${resolved.requestedId}'. Check config.provider.`, config);
+            this.log("ERROR", `${tag}Unknown radar provider '${sanitizeLogValue(resolved.requestedId, 40)}'. Check config.provider.`, config);
             this.sendSocketNotification("RADAR_ERROR", {
                 instanceId: state.instanceId,
                 code: "INVALID_RESPONSE",

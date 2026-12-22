@@ -343,9 +343,17 @@
             const nodes = [];
             const meta = this.providerMeta;
             const radarName = meta?.attribution || "Radar";
-            const radarUrl = typeof meta?.attributionUrl === "string" && /^https:\/\//i.test(meta.attributionUrl.trim())
-                ? meta.attributionUrl.trim()
-                : null;
+            let radarUrl = null;
+            if (typeof meta?.attributionUrl === "string" && /^https:\/\//i.test(meta.attributionUrl.trim())) {
+                try {
+                    const parsed = new URL(meta.attributionUrl.trim());
+                    if (parsed.protocol === "https:" && !parsed.username && !parsed.password) {
+                        radarUrl = parsed.toString();
+                    }
+                } catch {
+                    radarUrl = null;
+                }
+            }
             const usesOpenMeteo = Boolean(meta?.usesOpenMeteo);
 
             const makeLink = (label, href, title = "") => {

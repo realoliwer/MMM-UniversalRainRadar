@@ -466,5 +466,29 @@ describe("Provider-specific logic (IEM HRRR, JMA, ECCC Snow, KNMI, MET Norway, L
         mc.set("k", { ok: true }, 60000, 1_000_000);
         assert.deepEqual(mc.get("k", 1_010_000), { ok: true });
         assert.equal(mc.get("k", 900_000), null, "Backward NTP clock jump (>60s) must invalidate cached metadata");
+
+        // 5) SSRF protection on sanitizeHttpsUrl & LibreWXR external data.host
+        assert.equal(base.sanitizeHttpsUrl("https://169.254.169.254/latest/meta-data"), null);
+        assert.equal(base.sanitizeHttpsUrl("https://[fe80::1]/secret"), null);
+        assert.equal(base.sanitizeHttpsUrl("https://127.0.0.1:8443/x", { allowPrivateLan: false }), null);
+        assert.equal(base.sanitizeHttpsUrl("https://192.168.1.10/maps.json", { allowPrivateLan: false }), null);
+        assert.equal(base.sanitizeHttpsUrl("https://192.168.1.10/maps.json", { allowPrivateLan: true }), "https://192.168.1.10/maps.json");
+
+        global.fetch = async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => ({ host: "https://127.0.0.1:8443", radar: { past: [], nowcast: [] } })
+        });
+        await assert.rejects(
+            () => librewxr.fetchData({
+                config: { timePast: 30, timeFuture: 60 },
+                nowMs: now,
+                viewport: base.computeViewportSpec({ lat: 51.5, lon: -0.1, zoomLevel: 8, width: "260px", height: "200px" }),
+                frameCache: new base.FrameCache(),
+                metadataCache: new base.MetadataCache()
+            }),
+            (err) => err && err.errorCode === "INVALID_RESPONSE"
+        );
     });
 });
