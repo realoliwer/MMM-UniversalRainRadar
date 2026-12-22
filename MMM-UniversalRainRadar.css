@@ -127,6 +127,10 @@
     font-weight: bold;
 }
 
+.rainradar-countdown:first-child {
+    margin-top: 0;
+}
+
 /* Compact docked severe weather alert strip outside the map (zero map occlusion) */
 .rainradar-alert-bar {
     flex-shrink: 0;

@@ -44,7 +44,7 @@ function createFakeEl(tag, drawCalls) {
         textContent: "",
         addEventListener() {},
         appendChild(c) { this.children.push(c); return c; },
-        replaceChildren(...cs) { this.children = cs; }
+        replaceChildren(...cs) { this.textContent = ""; this.children = cs; }
     };
 
     if (tag.toLowerCase() === "canvas") {
@@ -670,5 +670,43 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
 
         mod.resume();
         assert.ok(mod.alertCycleTimer !== null, "Alert cycle interval must resume when module becomes visible again");
+    });
+
+    it("supports minimalist map mode via showHeader: false and countdown-only overlay via showTimestamp: false", () => {
+        // 1) showHeader: false omits .rainradar-time completely
+        const h1 = createModuleHarness("en");
+        h1.mod.config = { alwaysVisible: true, showHeader: false, showTimeline: true, showRainChart: false, showLegend: false };
+        h1.mod.start();
+        h1.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: h1.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainSummary: { isOngoing: true, startsInMin: 0, durationMin: 30, continuesBeyondForecast: false },
+            rainTimeline: [{ mins: 0, rateMmH: 2.0 }]
+        });
+        assert.equal(h1.mod.domRefs.time, null, "showHeader: false must not create .rainradar-time overlay");
+        assert.equal(h1.mod.domRefs.wrapper.classList.contains("has-countdown"), false);
+        assert.equal(h1.mod.domRefs.timelineProgress !== undefined, true, "Timeline bar still renders when showTimeline: true");
+
+        // 2) showTimestamp: false + showCountdown: true shows only countdown when wet, hides box completely when dry
+        const h2 = createModuleHarness("en");
+        h2.mod.config = { alwaysVisible: true, showHeader: true, showTimestamp: false, showCountdown: true };
+        h2.mod.start();
+        h2.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: h2.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainSummary: { isOngoing: false, startsInMin: 15, durationMin: 25, continuesBeyondForecast: false },
+            rainTimeline: [{ mins: 15, rateMmH: 1.5 }]
+        });
+        h2.mod.updateTimeOverlay({ mins: 15, time: new Date("2026-12-22T12:15:00Z") });
+        assert.equal(h2.mod.domRefs.time.style.display, "");
+        assert.equal(collectText(h2.mod.domRefs.time), "Rain in ~15 Min (~25 Min)");
+
+        // Switch to dry -> empty box must hide itself cleanly
+        h2.mod.rainSummary = null;
+        h2.mod.updateTimeOverlay({ mins: 15, time: new Date("2026-12-22T12:15:00Z") });
+        assert.equal(h2.mod.domRefs.time.style.display, "none");
+        assert.equal(collectText(h2.mod.domRefs.time), "");
     });
 });

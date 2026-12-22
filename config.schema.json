@@ -230,6 +230,18 @@
       "description": "Custom XYZ tile server URL template containing {z}, {x}, and {y} (plus optional {s} subdomain) placeholders.",
       "default": "https://tile.openstreetmap.de/{z}/{x}/{y}.png"
     },
+    "showHeader": {
+      "type": "boolean",
+      "title": "Show Map Header Overlay",
+      "description": "Display the top text overlay box on the map (timestamp, location label, and countdown). Set false for a minimalist radar-only view.",
+      "default": true
+    },
+    "showTimestamp": {
+      "type": "boolean",
+      "title": "Show Frame Timestamp",
+      "description": "Display the location label and frame timestamp row inside the map header overlay (set false with showCountdown: true to show only the rain countdown pill when precipitation is expected).",
+      "default": true
+    },
     "showLegend": {
       "type": "boolean",
       "title": "Show Legend",

@@ -194,6 +194,8 @@
             radarOpacity: 0.75,
             mapTileUrl: DEFAULT_MAP_TILE_URL,
 
+            showHeader: true,
+            showTimestamp: true,
             showLegend: true,
             legendPosition: "bottom",
             showCountdown: true,
@@ -534,7 +536,12 @@
                 const idx = Math.min(Math.round(this.animProgress), frames.length - 1);
                 this.updateTimeOverlay(frames[idx]);
             } else if (this.domRefs.time) {
-                this.domRefs.time.textContent = this.getLoadingOrErrorText();
+                if (this.config.showTimestamp === false && !(this.radarError && this.config.showErrorStatus)) {
+                    this.domRefs.time.style.display = "none";
+                } else {
+                    this.domRefs.time.style.display = "";
+                    this.domRefs.time.textContent = this.getLoadingOrErrorText();
+                }
             }
         },
 
@@ -746,8 +753,9 @@
                 return wrapper;
             }
 
+            const showHeader = this.config.showHeader !== false;
             const hasChart = Boolean(this.config.showRainChart && this.rainTimeline.length > 0);
-            const hasCountdown = Boolean(this.config.showCountdown && this.rainSummary);
+            const hasCountdown = Boolean(showHeader && this.config.showCountdown && this.rainSummary);
             const hasAlert = Boolean(this.formatAlertBadgeText());
             const legendPos = this.getValidLegendPosition();
             const hasTopLegend = Boolean(this.config.showLegend && legendPos === "top");
@@ -775,7 +783,10 @@
             const mapStage = el("div", "rainradar-map-stage");
             const mapEl = el("div", "rainradar-map");
             const canvasEl = el("canvas", "rainradar-canvas");
-            const timeEl = el("div", "rainradar-time", this.getLoadingOrErrorText());
+            const timeEl = showHeader ? el("div", "rainradar-time", this.getLoadingOrErrorText()) : null;
+            if (timeEl && this.config.showTimestamp === false && !(this.radarError && this.config.showErrorStatus)) {
+                timeEl.style.display = "none";
+            }
             Object.assign(this.domRefs, { mapStage, map: mapEl, canvas: canvasEl, time: timeEl });
 
             mapStage.appendChild(mapEl);
@@ -786,7 +797,7 @@
                 this.domRefs.searchRadius = radiusRingEl;
             }
             if (this.config.showTimeline) mapStage.appendChild(this.buildTimelineElement());
-            mapStage.appendChild(timeEl);
+            if (timeEl) mapStage.appendChild(timeEl);
             if (this.config.showLegend && !hasDockedLegend && !hasTopLegend) {
                 mapStage.appendChild(this.buildLegendElement(false));
             }
@@ -1244,6 +1255,7 @@
                                 const idx = Math.min(Math.round(this.animProgress), frames.length - 1);
                                 this.updateTimeOverlay(frames[idx]);
                             } else if (this.domRefs.time) {
+                                this.domRefs.time.style.display = "";
                                 this.domRefs.time.textContent = `⚠ ${this.t("ERROR_NO_DATA")} · ${this.formatErrorReason(nextError)}`;
                             }
                         }
@@ -1321,7 +1333,7 @@
                     if (!this.isAnimationPaused()) this.waitForMapContainer();
                 } else {
                     if (this.domRefs.wrapper) {
-                        this.domRefs.wrapper.classList.toggle("has-countdown", Boolean(this.config.showCountdown && this.rainSummary));
+                        this.domRefs.wrapper.classList.toggle("has-countdown", Boolean(this.config.showHeader !== false && this.config.showCountdown && this.rainSummary));
                         this.domRefs.wrapper.classList.toggle("has-alert", Boolean(this.formatAlertBadgeText()));
                         this.domRefs.wrapper.classList.remove("has-error");
                         if (this.providerMeta?.id) this.domRefs.wrapper.dataset.provider = this.providerMeta.id;
@@ -1476,7 +1488,12 @@
                     this.updateTimeOverlay(frames[idx]);
                 }
             } else if (this.domRefs.time) {
-                this.domRefs.time.textContent = this.getLoadingOrErrorText();
+                if (this.config.showTimestamp === false && !(this.radarError && this.config.showErrorStatus)) {
+                    this.domRefs.time.style.display = "none";
+                } else {
+                    this.domRefs.time.style.display = "";
+                    this.domRefs.time.textContent = this.getLoadingOrErrorText();
+                }
             }
         },
 
@@ -1680,44 +1697,55 @@
 
         updateTimeOverlay: function(item) {
             const timeEl = this.domRefs.time;
-            if (!timeEl || !item) return;
+            if (!timeEl || !item || this.config.showHeader === false) return;
 
             const countdownText = this.formatCountdownText();
-            const expectedText = countdownText ? "" : this.getExpectedPrecipText();
-            let tag;
-            let tagColor;
+            const rows = [];
 
-            if (item.mins < 0) {
-                tag = this.t("PAST");
-                tagColor = "#aaaaaa";
-            } else if (item.mins === 0) {
-                tag = this.t("NOW") + expectedText;
-                tagColor = "#ffff00";
-            } else {
-                tag = this.t("FORECAST") + expectedText;
-                tagColor = "#00ff00";
+            if (this.config.showTimestamp !== false) {
+                const expectedText = countdownText ? "" : this.getExpectedPrecipText();
+                let tag;
+                let tagColor;
+
+                if (item.mins < 0) {
+                    tag = this.t("PAST");
+                    tagColor = "#aaaaaa";
+                } else if (item.mins === 0) {
+                    tag = this.t("NOW") + expectedText;
+                    tagColor = "#ffff00";
+                } else {
+                    tag = this.t("FORECAST") + expectedText;
+                    tagColor = "#00ff00";
+                }
+
+                const minDisplay = item.mins > 0 ? `+${item.mins}` : String(item.mins);
+                const hasValidTime = item.time instanceof Date && Number.isFinite(item.time.getTime());
+                const hours = hasValidTime ? String(item.time.getHours()).padStart(2, "0") : "--";
+                const minutes = hasValidTime ? String(item.time.getMinutes()).padStart(2, "0") : "--";
+
+                const frameRow = el("div", "rainradar-time-row");
+                const loc = this.getLocationLabel();
+                if (loc) {
+                    frameRow.appendChild(el("span", "rainradar-location-label", `${loc} · `));
+                }
+                const tagSpan = el("span", "rainradar-tag", tag);
+                tagSpan.style.color = tagColor;
+                frameRow.appendChild(tagSpan);
+                frameRow.appendChild(document.createTextNode(` ${minDisplay} ${this.t("MIN")} (${hours}:${minutes})`));
+                rows.push(frameRow);
             }
 
-            const minDisplay = item.mins > 0 ? `+${item.mins}` : String(item.mins);
-            const hasValidTime = item.time instanceof Date && Number.isFinite(item.time.getTime());
-            const hours = hasValidTime ? String(item.time.getHours()).padStart(2, "0") : "--";
-            const minutes = hasValidTime ? String(item.time.getMinutes()).padStart(2, "0") : "--";
-
-            const frameRow = el("div", "rainradar-time-row");
-            const loc = this.getLocationLabel();
-            if (loc) {
-                frameRow.appendChild(el("span", "rainradar-location-label", `${loc} · `));
-            }
-            const tagSpan = el("span", "rainradar-tag", tag);
-            tagSpan.style.color = tagColor;
-            frameRow.appendChild(tagSpan);
-            frameRow.appendChild(document.createTextNode(` ${minDisplay} ${this.t("MIN")} (${hours}:${minutes})`));
-
-            const rows = [frameRow];
             if (countdownText) rows.push(el("div", "rainradar-countdown", countdownText));
             if (this.radarError && this.config.showErrorStatus) {
                 rows.push(el("div", "rainradar-error-inline", `⚠ ${this.t("ERROR_STALE")} · ${this.formatErrorReason(this.radarError)}`));
             }
+
+            if (rows.length === 0) {
+                timeEl.replaceChildren();
+                timeEl.style.display = "none";
+                return;
+            }
+            timeEl.style.display = "";
             timeEl.replaceChildren(...rows);
         },
 
