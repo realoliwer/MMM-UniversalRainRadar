@@ -632,17 +632,26 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.equal(ecccAlert.count, 1);
         assert.equal(alerts.parseEcccAlerts({ features: [{ geometry: { type: "Polygon", coordinates: [[[-79.6, 43.5], [-79.2, 43.5], [-79.2, 43.8], [-79.6, 43.8], [-79.6, 43.5]]] }, properties: { status_en: "active", alert_name_en: "snowfall warning", expiration_datetime: "2026-12-22T15:00:00Z" } }] }, 45.5, -73.5, nowMs), null);
 
-        // 3) GeoSphere Austria (wtype DE/EN & wlevel)
+        // 3) GeoSphere Austria (wtype DE/EN & wlevel + ignores far-future advance warnings >2h ahead)
         const geoAlert = alerts.parseGeoSphereAlerts({
             properties: {
                 warnings: [
-                    { properties: { rawinfo: { wtype: 3, wlevel: 2, start: Math.floor(nowMs / 1000), end: Math.floor(nowMs / 1000) + 7200 } } }
+                    { properties: { rawinfo: { wtype: 3, wlevel: 2, start: Math.floor(nowMs / 1000) + 5400, end: Math.floor(nowMs / 1000) + 14400 } } },
+                    { properties: { rawinfo: { wtype: 2, wlevel: 3, start: Math.floor(nowMs / 1000) + 48 * 3600, end: Math.floor(nowMs / 1000) + 72 * 3600 } } }
                 ]
             }
         }, nowMs);
         assert.equal(geoAlert.severity, "severe");
         assert.equal(geoAlert.eventDe, "Schnee");
         assert.equal(geoAlert.eventEn, "Snowfall");
+        assert.equal(geoAlert.count, 1, "48h advance warning must be ignored until within the 2h radar window");
+        assert.equal(alerts.parseGeoSphereAlerts({
+            properties: {
+                warnings: [
+                    { properties: { rawinfo: { wtype: 2, wlevel: 1, start: Math.floor(nowMs / 1000) + 48 * 3600, end: Math.floor(nowMs / 1000) + 72 * 3600 } } }
+                ]
+            }
+        }, nowMs), null);
 
         // 4) MET Norway MetAlerts (skips green level 1)
         const mnAlert = alerts.parseMetNoAlerts({

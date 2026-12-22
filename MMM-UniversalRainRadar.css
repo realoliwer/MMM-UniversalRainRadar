@@ -130,7 +130,7 @@
 /* Compact docked severe weather alert strip outside the map (zero map occlusion) */
 .rainradar-alert-bar {
     flex-shrink: 0;
-    padding: 2px 8px;
+    padding: 3px 9px;
     font-size: 11px;
     font-weight: bold;
     line-height: 1.3;
@@ -140,31 +140,32 @@
     overflow: hidden;
     text-overflow: ellipsis;
     box-sizing: border-box;
+    border: none;
     border-bottom: 1px solid rgba(255, 255, 255, 0.14);
     contain: layout style paint;
 }
 
 .rainradar-alert-bar.alert-severity-minor {
-    background: rgba(255, 235, 59, 0.18);
-    border-bottom-color: rgba(255, 235, 59, 0.45);
+    background: rgba(255, 235, 59, 0.2);
+    border-bottom-color: rgba(255, 235, 59, 0.55);
     color: #ffee58;
 }
 
 .rainradar-alert-bar.alert-severity-moderate {
-    background: rgba(255, 152, 0, 0.22);
-    border-bottom-color: rgba(255, 152, 0, 0.55);
+    background: rgba(255, 152, 0, 0.24);
+    border-bottom-color: rgba(255, 152, 0, 0.65);
     color: #ffb74d;
 }
 
 .rainradar-alert-bar.alert-severity-severe {
-    background: rgba(244, 67, 54, 0.25);
-    border-bottom-color: rgba(244, 67, 54, 0.6);
+    background: rgba(244, 67, 54, 0.28);
+    border-bottom-color: rgba(244, 67, 54, 0.7);
     color: #ff6b6b;
 }
 
 .rainradar-alert-bar.alert-severity-extreme {
-    background: rgba(213, 0, 249, 0.25);
-    border-bottom-color: rgba(213, 0, 249, 0.65);
+    background: rgba(213, 0, 249, 0.28);
+    border-bottom-color: rgba(213, 0, 249, 0.72);
     color: #ea80fc;
 }
 
@@ -185,25 +186,25 @@
     box-sizing: border-box;
 }
 
-.alert-severity-minor {
+.rainradar-alert-badge.alert-severity-minor {
     background: rgba(255, 235, 59, 0.22);
     border: 1px solid rgba(255, 235, 59, 0.7);
     color: #ffee58;
 }
 
-.alert-severity-moderate {
+.rainradar-alert-badge.alert-severity-moderate {
     background: rgba(255, 152, 0, 0.25);
     border: 1px solid rgba(255, 152, 0, 0.75);
     color: #ffb74d;
 }
 
-.alert-severity-severe {
+.rainradar-alert-badge.alert-severity-severe {
     background: rgba(244, 67, 54, 0.28);
     border: 1px solid rgba(244, 67, 54, 0.85);
     color: #ff6b6b;
 }
 
-.alert-severity-extreme {
+.rainradar-alert-badge.alert-severity-extreme {
     background: rgba(213, 0, 249, 0.28);
     border: 1px solid rgba(213, 0, 249, 0.85);
     color: #ea80fc;

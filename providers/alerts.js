@@ -10,6 +10,8 @@ const {
 
 const ALERTS_CACHE_TTL_MS = 10 * 60 * 1000;
 const NOMINATIM_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+// Only show currently active warnings or imminent warnings starting within the 2-hour radar window
+const MAX_ALERT_LEAD_MS = 2 * 60 * 60 * 1000;
 const MAX_ALERT_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_ALERT_XML_BYTES = 1024 * 1024;
 const ALERT_SEVERITY_RANK = { minor: 1, moderate: 2, severe: 3, extreme: 4 };
@@ -486,6 +488,7 @@ function parseNwsAlerts(data, nowMs) {
         if (!event || IGNORED_NWS_EVENTS_RE.test(event)) continue;
         const severity = normalizeSeverity(props.severity);
         const onsetMs = props.onset ? Date.parse(props.onset) : nowMs;
+        if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
         active.push({
             severity,
             rank: ALERT_SEVERITY_RANK[severity] || 1,
@@ -528,6 +531,7 @@ function parseEcccAlerts(data, lat, lon, nowMs) {
         }
         const onsetIso = props.validity_datetime || props.publication_datetime || null;
         const onsetMs = onsetIso ? Date.parse(onsetIso) : nowMs;
+        if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
         active.push({
             severity,
             rank: ALERT_SEVERITY_RANK[severity] || 1,
@@ -558,6 +562,7 @@ function parseGeoSphereAlerts(data, nowMs) {
         if (Number.isFinite(endMs) && endMs <= nowMs) continue;
         const startEpochSec = Number(raw.start);
         const onsetMs = Number.isFinite(startEpochSec) && startEpochSec > 0 ? startEpochSec * 1000 : nowMs;
+        if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
 
         const wtype = Number(raw.wtype ?? props.warntypid);
         const labels = GEOSPHERE_WTYPE_LABELS[wtype] || null;
@@ -601,6 +606,7 @@ function parseMetNoAlerts(data, nowMs) {
         const eventLabel = titleCaseIfLower(cleanAlertText(props.eventAwarenessName || props.event || ""));
         if (!eventLabel) continue;
         const onsetMs = onsetIso ? Date.parse(onsetIso) : nowMs;
+        if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
         active.push({
             severity,
             rank: ALERT_SEVERITY_RANK[severity] || 1,
@@ -637,6 +643,7 @@ function parseSmhiAlerts(data, lat, lon, nowMs) {
             const severity = normalizeSeverity(levelCode);
             const onsetIso = area.approximateStart || area.published || null;
             const onsetMs = onsetIso ? Date.parse(onsetIso) : nowMs;
+            if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
             active.push({
                 severity,
                 rank: ALERT_SEVERITY_RANK[severity] || 1,
@@ -741,6 +748,7 @@ function matchMeteoAlarmEntries(entries, lat, lon, nowMs, sourceName = "MeteoAla
 
         if (!matched) continue;
         const onsetMs = item.onset ? Date.parse(item.onset) : nowMs;
+        if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
         active.push({
             severity: item.severity,
             rank: item.rank,
@@ -838,6 +846,10 @@ async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, alert
         if (alert.expires) {
             const expMs = Date.parse(alert.expires);
             if (Number.isFinite(expMs) && expMs <= nowMs) return null;
+        }
+        if (alert.onset) {
+            const onMs = Date.parse(alert.onset);
+            if (Number.isFinite(onMs) && onMs > nowMs + MAX_ALERT_LEAD_MS) return null;
         }
         return alert;
     };

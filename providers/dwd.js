@@ -28,6 +28,7 @@ const MAX_ALERTS_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DWD_RADAR_CACHE_TTL_MS = 4 * 60 * 1000;
 const DWD_WEATHER_CACHE_TTL_MS = 20 * 60 * 1000;
 const DWD_ALERTS_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_ALERT_LEAD_MS = 2 * 60 * 60 * 1000;
 const VALID_PRECIP_CONDITIONS = new Set(["rain", "snow", "sleet", "hail"]);
 const ALERT_SEVERITY_RANK = { minor: 1, moderate: 2, severe: 3, extreme: 4 };
 
@@ -480,6 +481,7 @@ async function fetchActiveAlert(lat, lon, nowMs, log, metadataCache = null) {
             const eventEn = typeof rec.event_en === "string" ? rec.event_en.trim().slice(0, 64) : "";
             if (!eventDe && !eventEn) continue;
             const onsetMs = rec.onset ? new Date(rec.onset).getTime() : nowMs;
+            if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
             active.push({
                 severity: Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, sevKey) ? sevKey : "minor",
                 rank,
@@ -513,6 +515,10 @@ async function fetchActiveAlert(lat, lon, nowMs, log, metadataCache = null) {
         if (alert?.expires) {
             const expiresMs = new Date(alert.expires).getTime();
             if (Number.isFinite(expiresMs) && expiresMs <= nowMs) return null;
+        }
+        if (alert?.onset) {
+            const onsetMs = new Date(alert.onset).getTime();
+            if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) return null;
         }
         return alert;
     } catch (error) {
