@@ -29,7 +29,7 @@ const ERROR_DISPLAY_AFTER_FAILURES = 3;
 const STALE_HIDE_AFTER_MS = 30 * 60 * 1000;
 const VISIBLE_POLL_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const MAX_INSTANCES = 32;
+const MAX_INSTANCES = 64;
 const FRAME_ROUTE_PREFIX = "/MMM-UniversalRainRadar/frame";
 
 function sanitizeLogValue(value, maxLen = 80) {
@@ -964,7 +964,10 @@ module.exports = NodeHelper.create({
             const frameCount = radarPayload?.frames?.length ?? 0;
 
             // Align the footer sparkline horizon to the active radar's actual forecast horizon (e.g. 60m for LibreWXR/JMA, 75m for ECCC, 120m for DWD/KNMI/MET Norway)
-            let forecastHorizonMin = 120;
+            const providerDefaultHorizon = !isChartOnly && Number.isFinite(activeProvider.maxFutureMin) && activeProvider.maxFutureMin > 0
+                ? Math.max(30, Math.min(120, Math.ceil(activeProvider.maxFutureMin / 15) * 15))
+                : 120;
+            let forecastHorizonMin = providerDefaultHorizon;
             if (!isChartOnly && radarPayload && Array.isArray(radarPayload.frames) && radarPayload.frames.length > 0) {
                 const maxFutureMin = radarPayload.frames.reduce((max, f) => {
                     const m = Number(f?.mins);

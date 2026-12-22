@@ -16,8 +16,8 @@ const MAX_TILES_PER_FRAME = 16;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_XML_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 1024 * 1024;
-const MAX_CACHE_ENTRIES = 1200;
-const MAX_CACHE_BYTES = 48 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 1800;
+const MAX_CACHE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_CACHE_TTL_MS = 45 * 60 * 1000;
 
 function parseValidCoordinate(value, min, max) {
@@ -826,7 +826,7 @@ class MetadataCache {
     set(key, value, ttlMs = this.defaultTtlMs, nowMs = Date.now()) {
         if (this.entries.has(key)) {
             this.entries.delete(key);
-        } else if (this.entries.size >= 128) {
+        } else if (this.entries.size >= 256) {
             const oldest = this.entries.keys().next().value;
             if (oldest) this.entries.delete(oldest);
         }

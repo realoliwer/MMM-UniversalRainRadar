@@ -77,16 +77,21 @@ async function fetchMetadata(metadataCache, log) {
         }
 
         const entries = [...byTs.values()].sort((a, b) => a.ts - b.ts);
-        return { entries, latestObsMs: latestObsMs || (entries[0]?.ts ?? 0) };
+        const hasForecast = entries.some(e => e.isForecast);
+        if (!hasForecast) {
+            log("INFO", "[jma] N2 forecast metadata temporarily empty; retrying in 30s.");
+        }
+        return { entries, latestObsMs: latestObsMs || (entries[0]?.ts ?? 0), hasForecast };
     };
 
+    const ttlFn = (val) => (val?.hasForecast ? 4.5 * 60 * 1000 : 30 * 1000);
     if (metadataCache && typeof metadataCache.getOrFetch === "function") {
-        return metadataCache.getOrFetch(cacheKey, 4.5 * 60 * 1000, fetcher);
+        return metadataCache.getOrFetch(cacheKey, ttlFn, fetcher);
     }
     const cached = metadataCache ? metadataCache.get(cacheKey) : null;
     if (cached) return cached;
     const result = await fetcher();
-    if (metadataCache) metadataCache.set(cacheKey, result, 4.5 * 60 * 1000);
+    if (metadataCache) metadataCache.set(cacheKey, result, ttlFn(result));
     return result;
 }
 

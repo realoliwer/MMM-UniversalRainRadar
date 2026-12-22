@@ -748,4 +748,25 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         const byName = alerts.matchMeteoAlarmEntries(geoEntries, 43.23, 0.07, nowMs, "MeteoAlarm / FR", { alertRegion: "Hautes-Pyrenees" });
         assert.equal(byName.eventEn, "Orange Rain-Flood Warning");
     });
+
+    it("caches KNMI HTTP 403/429 rate-limit negatively across sibling instances to avoid duplicate blocked requests", async () => {
+        let capsCalls = 0;
+        global.fetch = async () => {
+            capsCalls++;
+            return { ok: false, status: 403, headers: new Headers() };
+        };
+        const metadataCache = new base.MetadataCache();
+        const frameCache = new base.FrameCache();
+        const viewport = base.computeViewportSpec({ lat: 52.37, lon: 4.9, zoomLevel: 8, width: "240px", height: "195px" });
+
+        await assert.rejects(
+            () => knmi.fetchData({ config: { timePast: 30, timeFuture: 60 }, viewport, frameCache, metadataCache }),
+            (err) => err && err.errorCode === "RATE_LIMIT"
+        );
+        await assert.rejects(
+            () => knmi.fetchData({ config: { timePast: 30, timeFuture: 60 }, viewport, frameCache, metadataCache }),
+            (err) => err && err.errorCode === "RATE_LIMIT"
+        );
+        assert.equal(capsCalls, 1, "Second Benelux instance must fail over immediately via 2-min KNMI rate-limit negative cache");
+    });
 });

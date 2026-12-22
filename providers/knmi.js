@@ -46,6 +46,14 @@ function buildKnmiGetMapUrl({ dataset, layer, timeIso, referenceTimeIso, viewpor
 
 async function fetchCapabilities(metadataCache, log) {
     const cacheKey = "knmi:radar_forecast:caps";
+    const existing = metadataCache ? metadataCache.get(cacheKey) : null;
+    if (existing?.rateLimited) {
+        const err = new Error(existing.message || "KNMI anonymous quota temporarily exhausted");
+        err.errorCode = "RATE_LIMIT";
+        err.httpStatus = existing.httpStatus || 403;
+        throw err;
+    }
+
     const fetcher = async () => {
         const url = `${KNMI_WMS_BASE}?DATASET=radar_forecast&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities`;
         log("DEBUG", `[KNMI] Fetching capabilities: ${url}`);
@@ -55,6 +63,13 @@ async function fetchCapabilities(metadataCache, log) {
         } catch (error) {
             if (error?.httpStatus === 403 || error?.httpStatus === 429) {
                 error.errorCode = "RATE_LIMIT";
+                if (metadataCache) {
+                    metadataCache.set(cacheKey, {
+                        rateLimited: true,
+                        httpStatus: error.httpStatus,
+                        message: error.message
+                    }, 2 * 60 * 1000);
+                }
             }
             throw error;
         }
@@ -75,8 +90,7 @@ async function fetchCapabilities(metadataCache, log) {
     if (metadataCache && typeof metadataCache.getOrFetch === "function") {
         return metadataCache.getOrFetch(cacheKey, 9 * 60 * 1000, fetcher);
     }
-    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
-    if (cached) return cached;
+    if (existing) return existing;
     const result = await fetcher();
     if (metadataCache) metadataCache.set(cacheKey, result, 9 * 60 * 1000);
     return result;
@@ -163,6 +177,13 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
         } catch (error) {
             if (error?.httpStatus === 403 || error?.httpStatus === 429) {
                 error.errorCode = "RATE_LIMIT";
+                if (metadataCache) {
+                    metadataCache.set("knmi:radar_forecast:caps", {
+                        rateLimited: true,
+                        httpStatus: error.httpStatus,
+                        message: error.message
+                    }, 2 * 60 * 1000);
+                }
                 throw error;
             }
             log("DEBUG", `[KNMI] Skipping frame ${timeIso} (${dataset}): ${error.message}`);
