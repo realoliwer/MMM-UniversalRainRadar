@@ -45,9 +45,10 @@ describe("providers/index.js — Geo-Routing & Manual Provider Selection", () =>
         assert.equal(registry.resolveProvider({ provider: "auto" }, 43.6532, -79.3832).provider.id, "eccc"); // Toronto
         assert.equal(registry.resolveProvider({ provider: "auto" }, 45.5017, -73.5673).provider.id, "eccc"); // Montreal
         assert.equal(registry.resolveProvider({ provider: "auto" }, 49.2827, -123.1207).provider.id, "eccc"); // Vancouver
-        assert.equal(registry.resolveProvider({ provider: "auto" }, 41.8781, -87.6298).provider.id, "iem"); // Chicago
-        assert.equal(registry.resolveProvider({ provider: "auto" }, 47.6062, -122.3321).provider.id, "iem"); // Seattle
-        assert.equal(registry.resolveProvider({ provider: "auto" }, 40.7128, -74.006).provider.id, "iem"); // New York
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 41.8781, -87.6298).provider.id, "librewxr"); // Chicago (seamless NOAA NEXRAD via LibreWXR, IEM fallback)
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 41.8781, -87.6298).fallbackProvider.id, "iem");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 47.6062, -122.3321).provider.id, "librewxr"); // Seattle
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 40.7128, -74.006).provider.id, "librewxr"); // New York
         assert.equal(registry.resolveProvider({ provider: "auto" }, 35.6895, 139.6917).provider.id, "jma"); // Tokyo
         assert.equal(registry.resolveProvider({ provider: "auto" }, 51.5074, -0.1278).provider.id, "librewxr"); // London
         assert.equal(registry.resolveProvider({ provider: "auto" }, -33.8688, 151.2093).provider.id, "librewxr"); // Sydney
@@ -435,8 +436,9 @@ describe("Provider-specific logic (IEM HRRR, JMA, ECCC Snow, KNMI, MET Norway, L
         assert.equal(registry.resolveProvider({ provider: "auto" }, 25.69, -100.32).provider.id, "librewxr", "Monterrey MX must NOT route to IEM");
         assert.equal(registry.resolveProvider({ provider: "auto" }, 32.51, -117.04).provider.id, "librewxr", "Tijuana MX must NOT route to IEM");
         assert.equal(registry.resolveProvider({ provider: "auto" }, 25.05, -77.35).provider.id, "librewxr", "Nassau BS must NOT route to IEM");
-        assert.equal(registry.resolveProvider({ provider: "auto" }, 24.55, -81.78).provider.id, "iem", "Key West FL must stay on IEM");
-        assert.equal(registry.resolveProvider({ provider: "auto" }, 42.33, -83.05).provider.id, "iem", "Detroit MI must route to IEM");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 24.55, -81.78).fallbackProvider.id, "iem", "Key West FL must have IEM US fallback");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 42.33, -83.05).fallbackProvider.id, "iem", "Detroit MI must have IEM US fallback");
+        assert.equal(registry.resolveProvider({ provider: "auto" }, 25.69, -100.32).fallbackProvider.id, "metno-global", "Monterrey MX must NOT use IEM fallback");
         assert.equal(registry.resolveProvider({ provider: "auto" }, 54.91, 8.33).provider.id, "dwd", "Sylt DE must route to DWD");
 
         // 2) Web Mercator BBOX clamping & strict selectFrameTimestamps maxFrames cap
@@ -590,11 +592,12 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
     it("parses and ranks NWS, ECCC (EN/FR), GeoSphere (DE/EN), MET Norway, SMHI (polygon), MeteoAlarm (CAP polygon), and HKO alerts", () => {
         const nowMs = Date.parse("2026-12-22T08:00:00Z");
 
-        // 1) NOAA/NWS (ranks Severe above Minor, ignores expired & Cancel)
+        // 1) NOAA/NWS (ranks Severe above Minor, ignores expired, Cancel, and non-weather beach/marine statements)
         const nwsAlert = alerts.parseNwsAlerts({
             features: [
                 { properties: { status: "Actual", event: "Wind Advisory", severity: "Minor", expires: "2026-12-22T12:00:00Z" } },
                 { properties: { status: "Actual", event: "Flood Watch", severity: "Severe", expires: "2026-12-22T18:00:00Z" } },
+                { properties: { status: "Actual", event: "Rip Current Statement", severity: "Moderate", expires: "2026-12-22T18:00:00Z" } },
                 { properties: { status: "Actual", event: "Expired Alert", severity: "Extreme", expires: "2026-12-22T07:00:00Z" } },
                 { properties: { status: "Actual", messageType: "Cancel", event: "Tornado Warning", severity: "Extreme", expires: "2026-12-22T12:00:00Z" } }
             ]

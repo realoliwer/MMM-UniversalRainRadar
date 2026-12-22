@@ -127,7 +127,48 @@
     font-weight: bold;
 }
 
-/* Compact official weather warning badge */
+/* Compact docked severe weather alert strip outside the map (zero map occlusion) */
+.rainradar-alert-bar {
+    flex-shrink: 0;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: bold;
+    line-height: 1.3;
+    font-family: Arial, sans-serif;
+    letter-spacing: 0.2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-sizing: border-box;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    contain: layout style paint;
+}
+
+.rainradar-alert-bar.alert-severity-minor {
+    background: rgba(255, 235, 59, 0.18);
+    border-bottom-color: rgba(255, 235, 59, 0.45);
+    color: #ffee58;
+}
+
+.rainradar-alert-bar.alert-severity-moderate {
+    background: rgba(255, 152, 0, 0.22);
+    border-bottom-color: rgba(255, 152, 0, 0.55);
+    color: #ffb74d;
+}
+
+.rainradar-alert-bar.alert-severity-severe {
+    background: rgba(244, 67, 54, 0.25);
+    border-bottom-color: rgba(244, 67, 54, 0.6);
+    color: #ff6b6b;
+}
+
+.rainradar-alert-bar.alert-severity-extreme {
+    background: rgba(213, 0, 249, 0.25);
+    border-bottom-color: rgba(213, 0, 249, 0.65);
+    color: #ea80fc;
+}
+
+/* Compact official weather warning badge (used inside chartOnly header) */
 .rainradar-alert-badge {
     display: inline-block;
     align-self: flex-start;
@@ -618,6 +659,30 @@
     color: #444;
 }
 
+.rainradar-wrapper.rainradar-light .rainradar-alert-bar.alert-severity-minor {
+    background: #fff9c4;
+    border-bottom-color: #fbc02d;
+    color: #6d4c00;
+}
+
+.rainradar-wrapper.rainradar-light .rainradar-alert-bar.alert-severity-moderate {
+    background: #ffe0b2;
+    border-bottom-color: #fb8c00;
+    color: #8c3d00;
+}
+
+.rainradar-wrapper.rainradar-light .rainradar-alert-bar.alert-severity-severe {
+    background: #ffcdd2;
+    border-bottom-color: #e53935;
+    color: #8e0000;
+}
+
+.rainradar-wrapper.rainradar-light .rainradar-alert-bar.alert-severity-extreme {
+    background: #f3e5f5;
+    border-bottom-color: #8e24aa;
+    color: #4a0072;
+}
+
 .rainradar-wrapper.rainradar-light .rainradar-chart-card .sparkline-dry-horizon {
     color: #666;
 }
@@ -637,6 +702,11 @@
 
     .rainradar-countdown {
         font-size: 10.5px;
+    }
+
+    .rainradar-alert-bar {
+        font-size: 10px;
+        padding: 2px 6px;
     }
 
     .rainradar-alert-badge {
@@ -741,6 +811,11 @@
 
     .rainradar-countdown {
         font-size: 9.5px;
+    }
+
+    .rainradar-alert-bar {
+        font-size: 9px;
+        padding: 1px 5px;
     }
 
     .rainradar-alert-badge {

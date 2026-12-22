@@ -92,8 +92,10 @@ function resolveProvider(config, lat, lon) {
     if (isInsideCanada(lat, lon) && eccc.isAvailable(lat, lon)) {
         return { provider: eccc, fallbackProvider: librewxr, errorCode: null, requestedId: "auto" };
     }
+    // In US CONUS, route auto to LibreWXR (seamless NOAA NEXRAD mosaic + smooth dBZ radar extrapolation
+    // with zero NOW-frame discontinuity) backed by institutional IEM NEXRAD+HRRR as fallback/manual option.
     if (isInsideUsConus(lat, lon) && iem.isAvailable(lat, lon)) {
-        return { provider: iem, fallbackProvider: librewxr, errorCode: null, requestedId: "auto" };
+        return { provider: librewxr, fallbackProvider: iem, errorCode: null, requestedId: "auto" };
     }
     if (jma.isAutoRouteJapan(lat, lon)) {
         return { provider: jma, fallbackProvider: librewxr, errorCode: null, requestedId: "auto" };

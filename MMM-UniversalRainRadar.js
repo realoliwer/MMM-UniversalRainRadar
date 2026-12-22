@@ -344,6 +344,23 @@
             return el("div", `rainradar-alert-badge alert-severity-${safeSev}`, text);
         },
 
+        updateDockedAlertBar: function() {
+            const bar = this.domRefs.alertBar;
+            if (!bar) return;
+            const text = this.formatAlertBadgeText();
+            bar.classList.remove("alert-severity-minor", "alert-severity-moderate", "alert-severity-severe", "alert-severity-extreme");
+            if (!text) {
+                bar.textContent = "";
+                bar.style.display = "none";
+                return;
+            }
+            const rawSev = typeof this.activeAlert?.severity === "string" ? this.activeAlert.severity.toLowerCase() : "minor";
+            const safeSev = ["minor", "moderate", "severe", "extreme"].includes(rawSev) ? rawSev : "minor";
+            bar.classList.add(`alert-severity-${safeSev}`);
+            bar.textContent = text;
+            bar.style.display = "block";
+        },
+
         getErrorTitleText: function() {
             const loc = this.getLocationLabel();
             const prefix = loc ? `${this.t("ERROR_TITLE")} (${loc})` : this.t("ERROR_TITLE");
@@ -444,6 +461,7 @@
                 this.updateChartOnlyHeader();
                 return;
             }
+            this.updateDockedAlertBar();
             const frames = this.renderer ? this.renderer.radarFrames : [];
             if (frames.length > 0) {
                 const idx = Math.min(Math.round(this.animProgress), frames.length - 1);
@@ -676,6 +694,12 @@
                 wrapper.appendChild(topLegendBar);
                 this.domRefs.topLegendBar = topLegendBar;
             }
+
+            // Dock severe weather alert strip cleanly outside the map stage so it never obscures radar clouds or the center marker
+            const alertBar = el("div", "rainradar-alert-bar");
+            wrapper.appendChild(alertBar);
+            this.domRefs.alertBar = alertBar;
+            this.updateDockedAlertBar();
 
             const mapStage = el("div", "rainradar-map-stage");
             const mapEl = el("div", "rainradar-map");
@@ -1224,6 +1248,7 @@
                         if (this.providerMeta?.id) this.domRefs.wrapper.dataset.provider = this.providerMeta.id;
                     }
                     this.applyLegendGradient();
+                    this.updateDockedAlertBar();
                     if (this.domRefs.attribution) {
                         this.populateAttributionElement(this.domRefs.attribution, true);
                     }
@@ -1606,8 +1631,6 @@
 
             const rows = [frameRow];
             if (countdownText) rows.push(el("div", "rainradar-countdown", countdownText));
-            const alertEl = this.buildAlertBadgeElement();
-            if (alertEl) rows.push(alertEl);
             if (this.radarError && this.config.showErrorStatus) {
                 rows.push(el("div", "rainradar-error-inline", `⚠ ${this.t("ERROR_STALE")} · ${this.formatErrorReason(this.radarError)}`));
             }

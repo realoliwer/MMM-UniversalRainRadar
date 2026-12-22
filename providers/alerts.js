@@ -467,6 +467,9 @@ function resolveAlertSource(lat, lon) {
 
 // --- Per-source parsers & fetchers ---
 
+// Non-precipitation marine/beach/air-quality statements excluded from rain-radar alert badges
+const IGNORED_NWS_EVENTS_RE = /\b(rip current|beach hazards?|small craft|marine weather statement|air quality|air stagnation|hydrologic outlook|child abduction|amber alert|test message)\b/i;
+
 function parseNwsAlerts(data, nowMs) {
     const features = Array.isArray(data?.features) ? data.features : [];
     const active = [];
@@ -480,7 +483,7 @@ function parseNwsAlerts(data, nowMs) {
         if (Number.isFinite(endMs) && endMs <= nowMs) continue;
 
         const event = cleanAlertText(props.event);
-        if (!event) continue;
+        if (!event || IGNORED_NWS_EVENTS_RE.test(event)) continue;
         const severity = normalizeSeverity(props.severity);
         const onsetMs = props.onset ? Date.parse(props.onset) : nowMs;
         active.push({

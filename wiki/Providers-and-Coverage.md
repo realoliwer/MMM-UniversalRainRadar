@@ -17,9 +17,9 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 | 3 | `geosphere` | **GeoSphere Austria (INCA)** | Austria, Slovenia, Western Slovakia (Bratislava), Northern Croatia (Zagreb), Western Hungary, South Tyrol / NE Italy | `45.51–49.47°N`, `8.10–17.74°E` | Raw 1×1 km numeric grid (`latlon` projection) + smooth advection | `-60 .. +120 min` (15 min; up to `+180 min`) | `dwd` (where inside grid) or `librewxr` |
 | 4 | `dwd` | **DWD / Bright Sky** | Germany, Switzerland, Liechtenstein, Czechia, Luxembourg, Eastern France, Western Poland (interior margin of DWD RV grid) | Full `1200×1100` DWD RV polar-stereographic grid | Raw 1×1 km numeric grid + `/weather` + `/alerts` | `-120 .. +120 min` (5 min) | `geosphere` (where inside grid) or `librewxr` |
 | 5 | `eccc` | **ECCC MSC GeoMet** | Canada (separated from US CONUS via piecewise border curve) | `20.0–70.0°N`, `-165.0..-50.0°E` | WMS 1.3.0 (`EPSG:3857`), 1 km rain/snow + extrapolation | `-60 .. +72 min` (6 min) | `librewxr` |
-| 6 | `iem` | **IEM NEXRAD + HRRR** | USA CONUS (`24.0–49.5°N`, `-125.5..-66.5°E`, south of CA border) | `24.0–50.0°N`, `-126.0..-66.0°E` | WMS 1.3.0 (`n0q-t` past + `hrrr/refd` 15-min forecast) | `-60 .. +120 min` | `librewxr` |
+| 6 | `librewxr` | **LibreWXR** | USA CONUS (`24.0–49.5°N`, `-125.5..-66.5°E`, south of CA border) & Worldwide | Worldwide (`-85..85°N`, `-180..180°E`) | XYZ PNG tiles (`z ≤ 9`, raw dBZ scheme `0` decoded to mm/h + DWD-grade advection & radar-synced sparkline) | `-120 .. +60 min` (10 min; default past 30 min) | `iem` (USA CONUS) or `metno-global` (rest of world) |
 | 7 | `jma` | **JMA Bosai Nowcast** | Japan (`24.0–46.0°N`, `122.0–149.0°E`) | `20.0–48.0°N`, `120.0–154.0°E` | XYZ PNG tiles (`z ≤ 10`, high-res nowcast `hrpns`) | `-60 .. +60 min` (5 min; default past 30 min) | `librewxr` |
-| 8 | `librewxr` | **LibreWXR** | Worldwide (all remaining regions: UK, IE, FR, ES, PT, IT, PL-east, Baltics, Balkans, AU, NZ, BR, …) | Worldwide (`-85..85°N`, `-180..180°E`) | XYZ PNG tiles (`z ≤ 9`, raw dBZ scheme `0` decoded to mm/h + DWD-grade advection & radar-synced sparkline) | `-120 .. +60 min` (10 min; default past 30 min) | `metno-global` |
+| 8 | `iem` | **IEM NEXRAD + HRRR** | USA CONUS institutional fallback / manual (`provider: "iem"`) | `24.0–50.0°N`, `-126.0..-66.0°E` | WMS 1.3.0 (`n0q-t` past + `hrrr/refd` 15-min model forecast) | `-60 .. +120 min` | `librewxr` |
 | 9 | `metno-global` | **MET Norway Global** | Automatic institutional fallback if LibreWXR is unreachable (or selectable manually) | Worldwide (`-85..85°N`, `-180..180°E`) | XYZ PNG tiles (`z ≤ 5`, `precipitation-amount`) | `-1h .. +6h` (1h) | — |
 
 ### Companion Point-Forecast API: Open-Meteo
@@ -73,11 +73,11 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 - **Time Window:** `-60 .. +72 min` in Canada's native **6-minute radar scan cadence** (`PT6M` = 10 scans/hour; ECCC provides 12 extrapolation steps × 6 min = `+72 min`, up to 24 frames). If the extrapolation `GetCapabilities` document times out, `+6 .. +72 min` timestamps are synthesized automatically so forecast frames still load.
 - **Auto-Route Note:** Separated from US CONUS using a piecewise US–Canada border curve (`getUsCanadaBorderLat`) so Toronto, Ottawa, Montreal, Vancouver, and Halifax route cleanly to `eccc`.
 
-### `iem` — IEM NEXRAD + HRRR (USA CONUS)
+### `iem` — IEM NEXRAD + HRRR (USA CONUS Fallback & Manual 2h Model Option)
 - **Agency / Source:** Iowa Environmental Mesonet ([mesonet.agron.iastate.edu](https://mesonet.agron.iastate.edu/ogc/)).
-- **License / Attribution:** Public Domain (NOAA/NWS NEXRAD & NCEP HRRR via IEM) · Displayed as `IEM NEXRAD/HRRR`.
-- **Protocol:** WMS 1.3.0 (`EPSG:3857`) combining past/live NEXRAD base reflectivity (`nexrad-n0q-wmst`, layer `nexrad-n0q-t`) with 15-minute HRRR simulated reflectivity forecast (`hrrr.php`, layers `refd_XXXX`).
-- **HRRR Timing Alignment:** Reads `model_init_utc` from `refd_0000.json` and computes the exact `refd_XXXX` minute offset matching real future wall-clock timestamps (`+15 .. +120 min`). Falls back to `librewxr` if IEM times out.
+- **License / Attribution:** Public Domain (NOAA/NWS NEXRAD & NCEP HRRR via IEM) · Displayed as `IEM / NOAA NEXRAD & HRRR`.
+- **Protocol:** WMS 1.3.0 (`EPSG:3857`) combining past/live NEXRAD base reflectivity (`nexrad-n0q-wmst`) with 15-minute HRRR simulated reflectivity forecast (`hrrr/refd`, layers `refd_XXXX`).
+- **Why `auto` prefers `librewxr` in the USA:** Because `iem` splices live Doppler NEXRAD (`-30..0 min`) with the 3 km numerical HRRR model (`+15..+120 min`), clouds can jump or disappear across the `NOW` frame when the 1–2h-old HRRR run disagrees with live radar. `librewxr` renders a continuous, smooth NOAA NEXRAD mosaic + optical-flow radar nowcast (`-30..+60 min`) with `iem` acting as automatic institutional US fallback (or selectable manually via `provider: "iem"` if you prefer the 2h HRRR model).
 
 ### `jma` — JMA Bosai Nowcast (Japan)
 - **Agency / Source:** Japan Meteorological Agency ([JMA Bosai](https://www.jma.go.jp/bosai/nowc/)).
