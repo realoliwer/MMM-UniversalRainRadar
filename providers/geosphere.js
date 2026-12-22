@@ -4,6 +4,8 @@ const {
     MERCATOR_HALF_WORLD,
     EARTH_RADIUS,
     fetchSafeJson,
+    fetchWithMetaCache,
+    isAutoRouteAlpine,
     parseFiniteNumber,
     createRateLimiter,
     buildRadarAnalysisFromTimeline
@@ -28,22 +30,6 @@ const rateLimit = createRateLimiter(250);
 function isAvailable(lat, lon) {
     return lat >= GEOSPHERE_MIN_LAT && lat <= GEOSPHERE_MAX_LAT
         && lon >= GEOSPHERE_MIN_LON && lon <= GEOSPHERE_MAX_LON;
-}
-
-/**
- * Piecewise northern border keeping Germany & Switzerland on DWD (5-min + DWD alerts),
- * while auto-routing Austria, Slovenia, Western Slovakia (Bratislava), Northern Croatia (Zagreb),
- * Western Hungary, and Northern Italy (South Tyrol / Veneto / Friuli) to GeoSphere Austria INCA.
- */
-function isAutoRouteAlpine(lat, lon) {
-    if (lat < 45.55 || lat > 49.02 || lon < 9.55 || lon > 17.70) {
-        return false;
-    }
-    if (lon <= 10.15) return lat <= 47.52;
-    if (lon <= 12.15) return lat <= 47.45;
-    if (lon <= 13.05) return lat <= 47.82;
-    if (lon <= 13.85) return lat <= 48.52;
-    return lat <= 49.02;
 }
 
 function mercatorToLonLat(x, y) {
@@ -206,14 +192,7 @@ async function fetchMetadata(metadataCache, log) {
             : [];
         return { reftimes };
     };
-    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
-        return metadataCache.getOrFetch(cacheKey, 14 * 60 * 1000, fetcher);
-    }
-    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
-    if (cached) return cached;
-    const result = await fetcher();
-    if (metadataCache) metadataCache.set(cacheKey, result, 14 * 60 * 1000);
-    return result;
+    return fetchWithMetaCache(metadataCache, cacheKey, 14 * 60 * 1000, fetcher);
 }
 
 async function fetchGeoJsonSafe(url, label) {
@@ -357,9 +336,7 @@ async function fetchData({ lat, lon, config, nowMs, viewport, metadataCache, log
     };
 
     const wasCached = metadataCache ? metadataCache.get(payloadCacheKey) !== null : false;
-    const bundle = metadataCache && typeof metadataCache.getOrFetch === "function"
-        ? await metadataCache.getOrFetch(payloadCacheKey, 15 * 60 * 1000, loadGridBundle)
-        : await loadGridBundle();
+    const bundle = await fetchWithMetaCache(metadataCache, payloadCacheKey, 15 * 60 * 1000, loadGridBundle);
     if (wasCached) {
         log("DEBUG", `[GeoSphere] Serving cached INCA nowcast grid (${bboxStr})`);
     }

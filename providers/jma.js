@@ -2,8 +2,10 @@
 
 const {
     fetchSafeJson,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     computeVisibleTiles,
+    isAutoRouteJapan,
     selectFrameTimestamps,
     parseFiniteNumber,
     mapWithConcurrency
@@ -19,20 +21,6 @@ const JMA_MAX_FUTURE_MIN = 60;
 
 function isAvailable(lat, lon) {
     return lat >= 20.0 && lat <= 48.0 && lon >= 120.0 && lon <= 154.0;
-}
-
-function isAutoRouteJapan(lat, lon) {
-    // Ryukyu / Okinawa archipelago (south of 30N, east of Taiwan)
-    if (lat >= 24.0 && lat < 30.0 && lon >= 122.5 && lon <= 132.0) {
-        return true;
-    }
-    // Japanese main islands (Kyushu, Shikoku, Honshu, Hokkaido) — exclude Korea, China & Primorsky Krai
-    if (lat < 30.0 || lat > 46.0 || lon < 128.5 || lon > 149.0) {
-        return false;
-    }
-    if (lat >= 34.5 && lon < 129.4) return false; // Excludes Busan (35.18N, 129.08E) & South/North Korea
-    if (lat >= 38.5 && lon < 136.0) return false; // Excludes North Korea & Vladivostok
-    return true;
 }
 
 function parseJmaTimestampMs(str) {
@@ -84,15 +72,7 @@ async function fetchMetadata(metadataCache, log) {
         return { entries, latestObsMs: latestObsMs || (entries[0]?.ts ?? 0), hasForecast };
     };
 
-    const ttlFn = (val) => (val?.hasForecast ? 4.5 * 60 * 1000 : 30 * 1000);
-    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
-        return metadataCache.getOrFetch(cacheKey, ttlFn, fetcher);
-    }
-    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
-    if (cached) return cached;
-    const result = await fetcher();
-    if (metadataCache) metadataCache.set(cacheKey, result, ttlFn(result));
-    return result;
+    return fetchWithMetaCache(metadataCache, cacheKey, (val) => (val?.hasForecast ? 4.5 * 60 * 1000 : 30 * 1000), fetcher);
 }
 
 async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, log = () => {} }) {

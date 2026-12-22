@@ -2,6 +2,7 @@
 
 const {
     fetchSafeJson,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     computeVisibleTiles,
     sanitizeHttpsUrl,
@@ -42,14 +43,7 @@ async function fetchMetadata(metadataCache, log) {
         return { entries, maxZoom };
     };
 
-    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
-        return metadataCache.getOrFetch(cacheKey, 25 * 60 * 1000, fetcher);
-    }
-    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
-    if (cached) return cached;
-    const result = await fetcher();
-    if (metadataCache) metadataCache.set(cacheKey, result, 25 * 60 * 1000);
-    return result;
+    return fetchWithMetaCache(metadataCache, cacheKey, 25 * 60 * 1000, fetcher);
 }
 
 async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, log = () => {} }) {

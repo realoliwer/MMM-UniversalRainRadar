@@ -2,6 +2,7 @@
 
 const {
     fetchSafeText,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     formatWmsTimeIso,
     parseWmsLayerDimensions,
@@ -51,14 +52,7 @@ async function fetchLayerCaps(layer, metadataCache, log) {
         }
         return dims;
     };
-    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
-        return metadataCache.getOrFetch(cacheKey, 5.5 * 60 * 1000, fetcher);
-    }
-    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
-    if (cached) return cached;
-    const dims = await fetcher();
-    if (dims && metadataCache) metadataCache.set(cacheKey, dims, 5.5 * 60 * 1000);
-    return dims;
+    return fetchWithMetaCache(metadataCache, cacheKey, 5.5 * 60 * 1000, fetcher);
 }
 
 async function fetchData({ config, nowMs, viewport, precipType, frameCache, metadataCache, log = () => {} }) {

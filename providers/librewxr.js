@@ -3,8 +3,10 @@
 const {
     createRateLimiter,
     fetchSafeJson,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     computeVisibleTiles,
+    computeCenterTilePixel,
     selectFrameTimestamps,
     sanitizeHttpsUrl,
     parseFiniteNumber,
@@ -96,15 +98,7 @@ async function fetchMetadata(apiUrl, metadataCache, log) {
         return { host, entries, latestPastMs };
     };
 
-    // LibreWXR publishes new composites every 10 min -> 9-min metadata cache with in-flight deduplication
-    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
-        return metadataCache.getOrFetch(cacheKey, 9 * 60 * 1000, fetcher);
-    }
-    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
-    if (cached) return cached;
-    const result = await fetcher();
-    if (metadataCache) metadataCache.set(cacheKey, result, 9 * 60 * 1000);
-    return result;
+    return fetchWithMetaCache(metadataCache, cacheKey, 9 * 60 * 1000, fetcher);
 }
 
 async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, log = () => {} }) {
@@ -138,16 +132,7 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     }
 
     const { tileZoom, tiles } = computeVisibleTiles(viewport, LIBREWXR_MAX_ZOOM, 1);
-
-    // Exact center tile & pixel coordinate for radar-synced footer sparkline
-    const numTiles = 2 ** tileZoom;
-    const exactTileX = ((viewport.lon + 180) / 360) * numTiles;
-    const latRad = (viewport.lat * Math.PI) / 180;
-    const exactTileY = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * numTiles;
-    const centerTileX = ((Math.floor(exactTileX) % numTiles) + numTiles) % numTiles;
-    const centerTileY = Math.max(0, Math.min(numTiles - 1, Math.floor(exactTileY)));
-    const centerPx = Math.max(0, Math.min(255, Math.floor((exactTileX - Math.floor(exactTileX)) * 256)));
-    const centerPy = Math.max(0, Math.min(255, Math.floor((exactTileY - Math.floor(exactTileY)) * 256)));
+    const { centerTileX, centerTileY, centerPx, centerPy } = computeCenterTilePixel(viewport, tileZoom);
 
     const frames = await mapWithConcurrency(selectedTs, 4, async (ts) => {
         const entry = byTs.get(ts);

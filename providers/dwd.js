@@ -1,7 +1,17 @@
 "use strict";
 
 const zlib = require("node:zlib");
-const { fetchSafeJson, parseFiniteNumber, parsePixelDimension } = require("./base.js");
+const {
+    fetchSafeJson,
+    fetchWithMetaCache,
+    parseFiniteNumber,
+    parsePixelDimension,
+    ALERT_SEVERITY_RANK,
+    MAX_ALERT_LEAD_MS,
+    cleanAlertText,
+    rankAndDedupeAlerts,
+    buildRadarAnalysisFromTimeline
+} = require("./base.js");
 const {
     DWD_GRID_MAX_ROW,
     DWD_GRID_MAX_COL,
@@ -28,9 +38,7 @@ const MAX_ALERTS_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DWD_RADAR_CACHE_TTL_MS = 4 * 60 * 1000;
 const DWD_WEATHER_CACHE_TTL_MS = 20 * 60 * 1000;
 const DWD_ALERTS_CACHE_TTL_MS = 10 * 60 * 1000;
-const MAX_ALERT_LEAD_MS = 2 * 60 * 60 * 1000;
 const VALID_PRECIP_CONDITIONS = new Set(["rain", "snow", "sleet", "hail"]);
-const ALERT_SEVERITY_RANK = { minor: 1, moderate: 2, severe: 3, extreme: 4 };
 
 function dedupeSortedByTimestamp(items) {
     const byTs = new Map();
@@ -219,113 +227,44 @@ function getMaxValueInRadius(values, rows, cols, centerRow, centerCol, radiusKm)
 
 function analyzeRadarFrames(radarData, nowMs, showIfRainWithin, minPrecipitation, rainSearchRadius = 0) {
     const { frames, rows, cols, latlonPosition } = radarData;
-    const thresholdMmH = Math.max(0, Number(minPrecipitation) || 0);
     const baseNowMs = Math.floor(nowMs / (RADAR_SLOT_MINUTES * 60000)) * (RADAR_SLOT_MINUTES * 60000);
-    const triggerLimitMs = nowMs + showIfRainWithin * 60000;
     const activeStartMs = nowMs - RADAR_SLOT_MINUTES * 60000;
     const sparklineEndMs = baseNowMs + SPARKLINE_HORIZON_MINUTES * 60000;
     const center = getCenterIndices(rows, cols, latlonPosition);
     const centerIndex = center.row * cols + center.col;
-
-    const isAboveThreshold = (raw, rateMmH) => raw > 0 && (thresholdMmH === 0 ? true : rateMmH >= thresholdMmH);
 
     const slots = dedupeSortedByTimestamp(frames
         .map(frame => {
             const timestampMs = new Date(frame.timestamp).getTime();
             const centerRaw = frame.values[centerIndex] || 0;
             const areaRaw = getMaxValueInRadius(frame.values, rows, cols, center.row, center.col, rainSearchRadius);
-            const centerRateMmH = Number((centerRaw * 0.12).toFixed(2));
-            const areaRateMmH = Number((areaRaw * 0.12).toFixed(2));
             return {
-                timestamp: frame.timestamp,
                 timestampMs,
-                minsFromNow: Math.round((timestampMs - nowMs) / 60000),
-                centerRateMmH,
-                areaRateMmH,
-                isCenterWet: isAboveThreshold(centerRaw, centerRateMmH),
-                isAreaWet: isAboveThreshold(areaRaw, areaRateMmH)
+                mins: Math.round((timestampMs - baseNowMs) / 60000),
+                rateMmH: Number((centerRaw * 0.12).toFixed(2)),
+                areaRateMmH: Number((areaRaw * 0.12).toFixed(2))
             };
         })
         .filter(slot => Number.isFinite(slot.timestampMs) && slot.timestampMs > activeStartMs));
 
     const rainTimeline = slots
         .filter(slot => slot.timestampMs >= baseNowMs && slot.timestampMs <= sparklineEndMs)
-        .map(slot => ({
-            mins: Math.round((slot.timestampMs - baseNowMs) / 60000),
-            rateMmH: slot.centerRateMmH
-        }));
+        .map(({ mins, rateMmH }) => ({ mins, rateMmH }));
 
-    let centerPeakMmH = 0;
-    let areaPeakMmH = 0;
-    for (const slot of slots) {
-        if (slot.timestampMs <= triggerLimitMs) {
-            if (slot.centerRateMmH > centerPeakMmH) centerPeakMmH = slot.centerRateMmH;
-            if (slot.areaRateMmH > areaPeakMmH) areaPeakMmH = slot.areaRateMmH;
-        }
+    const result = buildRadarAnalysisFromTimeline(slots, minPrecipitation, showIfRainWithin, {
+        nowMs,
+        slotMinutes: RADAR_SLOT_MINUTES,
+        maxDryGapSlots: 1,
+        includeTimestampInTimeline: false
+    });
+    if (!result) {
+        return { hasPrecipitation: false, rainSummary: null, rainTimeline, stats: { centerPeakMmH: 0, areaPeakMmH: 0 } };
     }
-    const stats = { centerPeakMmH, areaPeakMmH };
-
-    const firstCenterWetIndex = slots.findIndex(slot => slot.isCenterWet && slot.timestampMs <= triggerLimitMs);
-    const firstAreaWetIndex = slots.findIndex(slot => slot.isAreaWet && slot.timestampMs <= triggerLimitMs);
-
-    if (firstAreaWetIndex === -1) {
-        return { hasPrecipitation: false, rainSummary: null, rainTimeline, stats };
-    }
-
-    if (firstCenterWetIndex === -1) {
-        const firstAreaWet = slots[firstAreaWetIndex];
-        const peakAreaRateMmH = slots
-            .filter(slot => slot.isAreaWet && slot.timestampMs <= triggerLimitMs)
-            .reduce((max, slot) => Math.max(max, slot.areaRateMmH), firstAreaWet.areaRateMmH);
-        return {
-            hasPrecipitation: true,
-            rainSummary: {
-                isNearbyOnly: true,
-                isOngoing: firstAreaWet.timestampMs <= nowMs || firstAreaWet.minsFromNow <= 0,
-                startsInMin: Math.max(0, Math.round(firstAreaWet.minsFromNow / 5) * 5),
-                durationMin: 0,
-                continuesBeyondForecast: false,
-                peakRateMmH: peakAreaRateMmH,
-                firstTimestampMs: firstAreaWet.timestampMs,
-                firstTimestamp: new Date(firstAreaWet.timestampMs).toISOString()
-            },
-            rainTimeline,
-            stats
-        };
-    }
-
-    const firstWet = slots[firstCenterWetIndex];
-    const isOngoing = firstWet.timestampMs <= nowMs || firstWet.minsFromNow <= 0;
-    const startsInMin = isOngoing ? 0 : Math.max(5, Math.round(firstWet.minsFromNow / 5) * 5);
-    let lastWetIndex = firstCenterWetIndex;
-    let peakRateMmH = firstWet.centerRateMmH;
-    let dryStreak = 0;
-
-    for (let i = firstCenterWetIndex + 1; i < slots.length; i++) {
-        if (slots[i].isCenterWet) {
-            lastWetIndex = i;
-            dryStreak = 0;
-            if (slots[i].centerRateMmH > peakRateMmH) peakRateMmH = slots[i].centerRateMmH;
-        } else {
-            dryStreak++;
-            if (dryStreak > 1) break;
-        }
-    }
-
     return {
-        hasPrecipitation: true,
-        rainSummary: {
-            isNearbyOnly: false,
-            isOngoing,
-            startsInMin,
-            durationMin: ((lastWetIndex - firstCenterWetIndex) + 1) * RADAR_SLOT_MINUTES,
-            continuesBeyondForecast: lastWetIndex === slots.length - 1,
-            peakRateMmH,
-            firstTimestampMs: firstWet.timestampMs,
-            firstTimestamp: new Date(firstWet.timestampMs).toISOString()
-        },
+        hasPrecipitation: result.hasPrecipitation,
+        rainSummary: result.rainSummary,
         rainTimeline,
-        stats
+        stats: result.stats
     };
 }
 
@@ -403,9 +342,7 @@ async function fetchBrightSkyRadar(lat, lon, query, startIso, endIso, log, metad
         return { frames, bbox, rows, cols, rawLatlonPosition: data.latlon_position || null };
     };
 
-    const cached = metadataCache && typeof metadataCache.getOrFetch === "function"
-        ? await metadataCache.getOrFetch(cacheKey, DWD_RADAR_CACHE_TTL_MS, fetcher)
-        : await fetcher();
+    const cached = await fetchWithMetaCache(metadataCache, cacheKey, DWD_RADAR_CACHE_TTL_MS, fetcher);
 
     let latlonPosition;
     if (cached.bbox) {
@@ -448,10 +385,7 @@ async function fetchPrecipitationType(lat, lon, targetTimestampMs, log, metadata
     };
 
     try {
-        if (metadataCache && typeof metadataCache.getOrFetch === "function") {
-            return await metadataCache.getOrFetch(cacheKey, DWD_WEATHER_CACHE_TTL_MS, fetcher);
-        }
-        return await fetcher();
+        return await fetchWithMetaCache(metadataCache, cacheKey, DWD_WEATHER_CACHE_TTL_MS, fetcher);
     } catch (error) {
         log("INFO", `[DWD] Precipitation type lookup failed (${error.message}). Falling back to 'rain'.`);
         return "rain";
@@ -465,68 +399,37 @@ function parseDwdAlertRecords(records, nowMs) {
         if (typeof rec.status === "string" && rec.status.toLowerCase() !== "actual") continue;
         const expiresMs = rec.expires ? new Date(rec.expires).getTime() : NaN;
         if (Number.isFinite(expiresMs) && expiresMs <= nowMs) continue;
-        const sevKey = typeof rec.severity === "string" ? rec.severity.toLowerCase() : "minor";
-        const rank = Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, sevKey) ? ALERT_SEVERITY_RANK[sevKey] : 1;
-        const eventDe = typeof rec.event_de === "string" ? rec.event_de.trim().slice(0, 64) : "";
-        const eventEn = typeof rec.event_en === "string" ? rec.event_en.trim().slice(0, 64) : "";
-        if (!eventDe && !eventEn) continue;
         const onsetMs = rec.onset ? new Date(rec.onset).getTime() : nowMs;
         if (Number.isFinite(onsetMs) && onsetMs > nowMs + MAX_ALERT_LEAD_MS) continue;
+        const sevKey = typeof rec.severity === "string" ? rec.severity.toLowerCase() : "minor";
+        const severity = Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, sevKey) ? sevKey : "minor";
+        const eventDe = cleanAlertText(rec.event_de || "");
+        const eventEn = cleanAlertText(rec.event_en || "");
+        if (!eventDe && !eventEn) continue;
         active.push({
-            severity: Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, sevKey) ? sevKey : "minor",
-            rank,
+            severity,
+            rank: ALERT_SEVERITY_RANK[severity] || 1,
             onsetMs: Number.isFinite(onsetMs) ? onsetMs : nowMs,
             eventDe: eventDe || eventEn,
             eventEn: eventEn || eventDe,
+            source: "DWD",
             onset: typeof rec.onset === "string" ? rec.onset : null,
             expires: typeof rec.expires === "string" ? rec.expires : null
         });
     }
-    if (active.length === 0) return null;
-    const deduped = new Map();
-    for (const item of active) {
-        const key = `${item.severity}|${(item.eventDe || item.eventEn).toLowerCase()}`;
-        const prev = deduped.get(key);
-        if (!prev || item.onsetMs < prev.onsetMs) {
-            deduped.set(key, item);
-        }
-    }
-    const unique = [...deduped.values()];
-    unique.sort((a, b) => (b.rank - a.rank) || (a.onsetMs - b.onsetMs));
-    const top = unique[0];
-    const items = unique.slice(0, 8).map(u => ({
-        severity: u.severity,
-        eventDe: u.eventDe,
-        eventEn: u.eventEn
-    }));
-    return {
-        severity: top.severity,
-        eventDe: top.eventDe,
-        eventEn: top.eventEn,
-        onset: top.onset,
-        expires: top.expires,
-        count: items.length,
-        items
-    };
+    return rankAndDedupeAlerts(active);
 }
 
 async function fetchActiveAlert(lat, lon, nowMs, log, metadataCache = null) {
     const rLat = (Math.round(Number(lat) * 50) / 50).toFixed(2);
     const rLon = (Math.round(Number(lon) * 50) / 50).toFixed(2);
-    const cacheKey = `dwd:alerts:${rLat},${rLon}`;
-
-    const fetcher = async () => {
-        const params = new URLSearchParams({ lat: String(lat), lon: String(lon) });
-        const url = `${BRIGHTSKY_ALERTS_URL}?${params.toString()}`;
-        log("DEBUG", `[DWD] Alerts URL: ${url}`);
-        const data = await fetchSafeJson(url, MAX_ALERTS_RESPONSE_BYTES, "DWD Alerts API");
-        return Array.isArray(data.alerts) ? data.alerts : [];
-    };
-
     try {
-        const records = metadataCache && typeof metadataCache.getOrFetch === "function"
-            ? await metadataCache.getOrFetch(cacheKey, DWD_ALERTS_CACHE_TTL_MS, fetcher, nowMs)
-            : await fetcher();
+        const records = await fetchWithMetaCache(metadataCache, `dwd:alerts:${rLat},${rLon}`, DWD_ALERTS_CACHE_TTL_MS, async () => {
+            const url = `${BRIGHTSKY_ALERTS_URL}?${new URLSearchParams({ lat: String(lat), lon: String(lon) }).toString()}`;
+            log("DEBUG", `[DWD] Alerts URL: ${url}`);
+            const data = await fetchSafeJson(url, MAX_ALERTS_RESPONSE_BYTES, "DWD Alerts API");
+            return Array.isArray(data.alerts) ? data.alerts : [];
+        }, nowMs);
         return parseDwdAlertRecords(Array.isArray(records) ? records : [], nowMs);
     } catch (error) {
         const level = typeof error?.message === "string" && error.message.includes("status 404") ? "DEBUG" : "INFO";

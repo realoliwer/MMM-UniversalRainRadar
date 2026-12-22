@@ -3,6 +3,7 @@
 const {
     createRateLimiter,
     fetchSafeText,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     formatWmsTimeIso,
     parseWmsLayerDimensions,
@@ -86,14 +87,7 @@ async function fetchCapabilities(metadataCache, log) {
             maxForecastMs: dims.timeDefaultMs || (dims.referenceTimeDefaultMs + 120 * 60000)
         };
     };
-    // Cache anonymous capabilities for 9 min so DIM_REFERENCE_TIME does not invalidate all ~10 forecast frames every 5 min
-    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
-        return metadataCache.getOrFetch(cacheKey, 9 * 60 * 1000, fetcher);
-    }
-    if (existing) return existing;
-    const result = await fetcher();
-    if (metadataCache) metadataCache.set(cacheKey, result, 9 * 60 * 1000);
-    return result;
+    return fetchWithMetaCache(metadataCache, cacheKey, 9 * 60 * 1000, fetcher);
 }
 
 async function fetchData({ config, viewport, frameCache, metadataCache, log = () => {} }) {

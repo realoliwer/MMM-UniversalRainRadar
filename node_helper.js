@@ -166,11 +166,8 @@ module.exports = NodeHelper.create({
                 instanceId: key,
                 instanceIndex: this.instances.size,
                 config: null,
-                initTimer: null,
-                updateTimer: null,
-                staggerTimer: null,
-                updateIntervalMs: null,
-                retryTimer: null,
+                pollTimer: null,
+                pollMode: null,
                 retryAttempts: 0,
                 consecutiveFailures: 0,
                 lastErrorLogMs: 0,
@@ -196,23 +193,11 @@ module.exports = NodeHelper.create({
 
     clearInstanceTimers: function(state) {
         if (!state) return;
-        if (state.initTimer) {
-            clearTimeout(state.initTimer);
-            state.initTimer = null;
+        if (state.pollTimer) {
+            clearTimeout(state.pollTimer);
+            state.pollTimer = null;
         }
-        if (state.staggerTimer) {
-            clearTimeout(state.staggerTimer);
-            state.staggerTimer = null;
-        }
-        if (state.updateTimer) {
-            clearInterval(state.updateTimer);
-            state.updateTimer = null;
-        }
-        state.updateIntervalMs = null;
-        if (state.retryTimer) {
-            clearTimeout(state.retryTimer);
-            state.retryTimer = null;
-        }
+        state.pollMode = null;
     },
 
     isInstanceActive: function(state) {
@@ -295,7 +280,6 @@ module.exports = NodeHelper.create({
                     `${tag}Hiding stale radar map after prolonged API outage; switching back to hidden polling interval.`,
                     state.config
                 );
-                this.scheduleRegularUpdates(state, false);
             }
             this.sendSocketNotification("RADAR_ERROR", {
                 instanceId: state.instanceId,
@@ -358,15 +342,12 @@ module.exports = NodeHelper.create({
 
             const tag = this.formatInstanceTag(state.instanceId);
             if (nextInactive) {
-                if (state.initTimer) {
-                    clearTimeout(state.initTimer);
-                    state.initTimer = null;
-                    state.pollDeferred = true;
-                }
-                if (state.retryTimer) {
-                    clearTimeout(state.retryTimer);
-                    state.retryTimer = null;
-                    state.pollDeferred = true;
+                if (state.pollTimer) {
+                    const wasImmediateOrRetry = state.pollMode === "init" || state.pollMode === "retry";
+                    this.clearInstanceTimers(state);
+                    if (wasImmediateOrRetry) {
+                        state.pollDeferred = true;
+                    }
                 }
                 this.log(
                     "DEBUG",
@@ -401,6 +382,7 @@ module.exports = NodeHelper.create({
                         `${tag}[Lifecycle] Client active again -> reusing cached data (age=${ageSec}s < ${Math.round(thresholdMs / 1000)}s).`,
                         state.config
                     );
+                    this.scheduleNextPoll(state, "regular", Math.max(1000, thresholdMs - ageMs));
                 }
             }
             return;
@@ -428,91 +410,7 @@ module.exports = NodeHelper.create({
             );
 
             this.clearInstanceTimers(state);
-            const initDelayMs = 400 + Math.min(4000, (state.instanceIndex || 0) * 200);
-            state.initTimer = setTimeout(() => {
-                state.initTimer = null;
-                if (!this.isInstanceActive(state)) return;
-                if (this.isClientInactive(state)) {
-                    state.pollDeferred = true;
-                    this.log(
-                        "DEBUG",
-                        `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Deferring initial fetch while module starts inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}).`,
-                        state.config
-                    );
-                    return;
-                }
-                this.checkWeather(state.instanceId);
-            }, initDelayMs);
-            this.scheduleRegularUpdates(state, Boolean(alwaysVisible));
-        }
-    },
-
-    scheduleRegularUpdates: function(state, isVisible, hasPrecipitation = state?.lastHasPrecipitation, providerMinPollMs = state?.activeProviderMinPollMs) {
-        if (!this.isInstanceActive(state) || state.isOutOfCoverage) return;
-        const configuredInterval = parseFiniteNumber(state.config?.updateInterval, 600000, 60000, MAX_UPDATE_INTERVAL_MS);
-        const providerMinMs = parseFiniteNumber(providerMinPollMs, VISIBLE_POLL_INTERVAL_MS, 60000, MAX_UPDATE_INTERVAL_MS);
-        const interval = isVisible
-            ? (hasPrecipitation
-                ? Math.max(providerMinMs, Math.min(configuredInterval, VISIBLE_POLL_INTERVAL_MS))
-                : Math.max(providerMinMs, configuredInterval))
-            : configuredInterval;
-        if ((state.updateTimer || state.staggerTimer) && state.updateIntervalMs === interval) {
-            return;
-        }
-        if (state.staggerTimer) {
-            clearTimeout(state.staggerTimer);
-            state.staggerTimer = null;
-        }
-        if (state.updateTimer) {
-            clearInterval(state.updateTimer);
-            state.updateTimer = null;
-        }
-        state.updateIntervalMs = interval;
-        // Stagger multi-instance polling timers gently so 10+ instances never burst upstream APIs simultaneously
-        const staggerMs = (state.instanceIndex || 0) > 0
-            ? Math.min(18000, ((state.instanceIndex || 0) % 12) * 1500)
-            : 0;
-        const runPoll = () => {
-            if (!this.isInstanceActive(state)) return;
-            if (this.isClientInactive(state)) {
-                state.pollDeferred = true;
-                this.log(
-                    "DEBUG",
-                    `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Skipping scheduled poll while module is inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}); marked deferred.`,
-                    state.config
-                );
-                return;
-            }
-            if (state.retryTimer) {
-                this.log("DEBUG", `${this.formatInstanceTag(state.instanceId)}Skipping regular poll while retry backoff is active.`, state.config);
-                return;
-            }
-            const minGapMs = Math.max(30000, Math.round(interval * 0.75));
-            const dataAgeMs = this.getDataAgeMs(state);
-            if (Number.isFinite(dataAgeMs) && dataAgeMs < minGapMs) {
-                this.log(
-                    "DEBUG",
-                    `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Skipping regular poll (data already refreshed ${Math.round(dataAgeMs / 1000)}s ago).`,
-                    state.config
-                );
-                return;
-            }
-            this.log("DEBUG", `${this.formatInstanceTag(state.instanceId)}Regular update interval reached.`, state.config);
-            this.checkWeather(state.instanceId);
-        };
-        this.log(
-            "DEBUG",
-            `${this.formatInstanceTag(state.instanceId)}Polling interval set to ${Math.round(interval / 1000)}s (visible=${isVisible}, precip=${Boolean(hasPrecipitation)}${staggerMs > 0 ? `, stagger=+${Math.round(staggerMs / 1000)}s` : ""}).`,
-            state.config
-        );
-        if (staggerMs > 0) {
-            state.staggerTimer = setTimeout(() => {
-                state.staggerTimer = null;
-                if (!this.isInstanceActive(state) || state.updateIntervalMs !== interval) return;
-                state.updateTimer = setInterval(runPoll, interval);
-            }, staggerMs);
-        } else {
-            state.updateTimer = setInterval(runPoll, interval);
+            this.scheduleNextPoll(state, "init");
         }
     },
 
@@ -523,32 +421,60 @@ module.exports = NodeHelper.create({
         return Math.min(RETRY_BASE_DELAY_MS * (2 ** attempts), RETRY_MAX_DELAY_MS);
     },
 
-    scheduleRetry: function(state) {
-        if (!this.isInstanceActive(state)) return;
+    computeNextPollDelayMs: function(state, mode = "regular") {
+        if (mode === "init") {
+            return 400 + Math.min(4000, (state.instanceIndex || 0) * 200);
+        }
+        if (mode === "retry") {
+            return this.getNextRetryDelayMs(state);
+        }
+        const baseInterval = this.getRefreshThresholdMs(state);
+        const staggerMs = (state.instanceIndex || 0) > 0
+            ? Math.min(18000, ((state.instanceIndex || 0) % 12) * 1500)
+            : 0;
+        return baseInterval + staggerMs;
+    },
+
+    scheduleNextPoll: function(state, mode = "regular", overrideDelayMs = null) {
+        if (!this.isInstanceActive(state) || state.isOutOfCoverage) return;
+        this.clearInstanceTimers(state);
         if (this.isClientInactive(state)) {
             state.pollDeferred = true;
             this.log(
                 "DEBUG",
-                `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Deferring retry while module is inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}).`,
+                `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Deferring ${mode} poll while module is inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}).`,
                 state.config
             );
             return;
         }
-        if (state.retryTimer) {
-            clearTimeout(state.retryTimer);
+        const delayMs = Number.isFinite(overrideDelayMs) && overrideDelayMs >= 0
+            ? overrideDelayMs
+            : this.computeNextPollDelayMs(state, mode);
+        if (mode === "retry") {
+            state.retryAttempts++;
+            const retryLogLevel = state.retryAttempts === 1 ? "INFO" : "DEBUG";
+            this.log(
+                retryLogLevel,
+                `${this.formatInstanceTag(state.instanceId)}Network not ready or API unreachable. Scheduling automatic retry in ${Math.round(delayMs / 1000)} seconds...`,
+                state.config
+            );
+        } else if (mode === "regular") {
+            this.log(
+                "DEBUG",
+                `${this.formatInstanceTag(state.instanceId)}Next poll scheduled in ${Math.round(delayMs / 1000)}s (visible=${Boolean(state.lastShown)}, precip=${Boolean(state.lastHasPrecipitation)}).`,
+                state.config
+            );
         }
-        const delayMs = this.getNextRetryDelayMs(state);
-        state.retryAttempts++;
-        const retryLogLevel = state.retryAttempts === 1 ? "INFO" : "DEBUG";
-        this.log(
-            retryLogLevel,
-            `${this.formatInstanceTag(state.instanceId)}Network not ready or API unreachable. Scheduling automatic retry in ${Math.round(delayMs / 1000)} seconds...`,
-            state.config
-        );
 
-        state.retryTimer = setTimeout(() => {
-            state.retryTimer = null;
-            this.log("DEBUG", `${this.formatInstanceTag(state.instanceId)}Executing scheduled retry after previous failure...`, state.config);
+        state.pollMode = mode;
+        state.pollTimer = setTimeout(() => {
+            state.pollTimer = null;
+            state.pollMode = null;
+            if (!this.isInstanceActive(state)) return;
+            if (this.isClientInactive(state)) {
+                state.pollDeferred = true;
+                return;
+            }
             this.checkWeather(state.instanceId);
         }, delayMs);
     },
@@ -790,11 +716,7 @@ module.exports = NodeHelper.create({
             return;
         }
 
-        if (state.retryTimer) {
-            clearTimeout(state.retryTimer);
-            state.retryTimer = null;
-        }
-
+        this.clearInstanceTimers(state);
         state.isCheckingWeather = true;
         state.pollDeferred = false;
         const runVersion = state.configVersion || 0;
@@ -1028,25 +950,16 @@ module.exports = NodeHelper.create({
 
             state.hasCheckedOnce = true;
             state.lastProviderId = activeProvider.id;
-            const nextHasPrecip = Boolean(analysis.hasPrecipitation);
-            const nextProviderMinPollMs = parseFiniteNumber(
+            state.lastShown = shouldShow;
+            state.lastHasPrecipitation = Boolean(analysis.hasPrecipitation);
+            state.activeProviderMinPollMs = parseFiniteNumber(
                 activeProvider.minVisiblePollIntervalMs,
                 VISIBLE_POLL_INTERVAL_MS,
                 60000,
                 MAX_UPDATE_INTERVAL_MS
             );
-            if (
-                shouldShow !== state.lastShown
-                || nextHasPrecip !== state.lastHasPrecipitation
-                || nextProviderMinPollMs !== state.activeProviderMinPollMs
-            ) {
-                state.lastShown = shouldShow;
-                state.lastHasPrecipitation = nextHasPrecip;
-                state.activeProviderMinPollMs = nextProviderMinPollMs;
-                this.scheduleRegularUpdates(state, shouldShow, nextHasPrecip, nextProviderMinPollMs);
-            }
-
             state.retryAttempts = 0;
+            this.scheduleNextPoll(state, "regular");
             this.sendSocketNotification("SHOW_RADAR", {
                 instanceId: state.instanceId,
                 show: shouldShow,
@@ -1063,14 +976,14 @@ module.exports = NodeHelper.create({
                 return;
             }
             this.logOutageFailure(state, `Radar check failed (${provider.id}): ${error.message}`, classifyError(error));
-            this.scheduleRetry(state);
+            this.scheduleNextPoll(state, "retry");
         } finally {
             state.isCheckingWeather = false;
             if (
                 this.isInstanceActive(state)
                 && (state.configVersion || 0) !== runVersion
                 && !this.isClientInactive(state)
-                && !state.initTimer
+                && state.pollMode !== "init"
             ) {
                 this.checkWeather(state.instanceId);
             }

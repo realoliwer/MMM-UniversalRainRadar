@@ -2,6 +2,7 @@
 
 const {
     fetchSafeJson,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     formatWmsTimeIso,
     parseFiniteNumber,
@@ -105,12 +106,8 @@ async function fetchMetadata(metadataCache, log) {
     };
 
     const [n0qRes, hrrrRes] = await Promise.all([
-        metadataCache && typeof metadataCache.getOrFetch === "function"
-            ? metadataCache.getOrFetch(n0qKey, 4.5 * 60 * 1000, loadN0q)
-            : loadN0q(),
-        metadataCache && typeof metadataCache.getOrFetch === "function"
-            ? metadataCache.getOrFetch(hrrrKey, (val) => (val?.hrrrInitMs ? 15 * 60 * 1000 : 30 * 1000), loadHrrr)
-            : loadHrrr()
+        fetchWithMetaCache(metadataCache, n0qKey, 4.5 * 60 * 1000, loadN0q),
+        fetchWithMetaCache(metadataCache, hrrrKey, (val) => (val?.hrrrInitMs ? 15 * 60 * 1000 : 30 * 1000), loadHrrr)
     ]);
 
     if (n0qRes?.unavailable) {
