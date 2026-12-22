@@ -627,4 +627,48 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         assert.equal(lib.sanitizeTileUrlTemplate("https://tiles.example/no-placeholders.png"), lib.DEFAULT_MAP_TILE_URL);
         assert.equal(lib.sanitizeTileUrlTemplate("https://tiles.example/{z}/{x}/{y}.png"), "https://tiles.example/{z}/{x}/{y}.png");
     });
+
+    it("cycles through all active weather warnings in the docked alert bar and pauses on suspend", () => {
+        const { mod, scheduledTimeouts } = createModuleHarness("en");
+        mod.config = { alwaysVisible: true, showAlerts: true, displayMode: "map" };
+        mod.start();
+
+        mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "librewxr", attribution: "LibreWXR", usesOpenMeteo: true },
+            rainTimeline: [{ mins: 0, rateMmH: 0 }],
+            activeAlert: {
+                severity: "severe",
+                eventEn: "Severe thunderstorm warning",
+                eventDe: "Schweres Gewitter",
+                count: 3,
+                items: [
+                    { severity: "severe", eventEn: "Severe thunderstorm warning", eventDe: "Schweres Gewitter" },
+                    { severity: "moderate", eventEn: "Moderate snow-ice warning", eventDe: "Schnee und Eis" },
+                    { severity: "minor", eventEn: "Wind advisory", eventDe: "Windböen" }
+                ]
+            }
+        });
+
+        assert.equal(collectText(mod.domRefs.alertBar), "⚠ Severe thunderstorm warning1/3");
+        assert.equal(mod.domRefs.alertBar.classList.contains("alert-severity-severe"), true);
+        const cycleTimer = scheduledTimeouts.find(t => t.isInterval && t.delay === 4000 && !t.cleared);
+        assert.ok(cycleTimer, "Must schedule 4s alert cycle interval when multiple warnings are active");
+
+        cycleTimer.fn();
+        assert.equal(collectText(mod.domRefs.alertBar), "⚠ Moderate snow-ice warning2/3");
+        assert.equal(mod.domRefs.alertBar.classList.contains("alert-severity-moderate"), true);
+
+        cycleTimer.fn();
+        assert.equal(collectText(mod.domRefs.alertBar), "⚠ Wind advisory3/3");
+        assert.equal(mod.domRefs.alertBar.classList.contains("alert-severity-minor"), true);
+
+        mod.suspend();
+        assert.equal(cycleTimer.cleared, true, "Alert cycle interval must stop on suspend (0% idle CPU)");
+        assert.equal(mod.alertCycleTimer, null);
+
+        mod.resume();
+        assert.ok(mod.alertCycleTimer !== null, "Alert cycle interval must resume when module becomes visible again");
+    });
 });

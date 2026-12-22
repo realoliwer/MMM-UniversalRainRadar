@@ -493,8 +493,22 @@ async function fetchActiveAlert(lat, lon, nowMs, log, metadataCache = null) {
             });
         }
         if (active.length === 0) return { alert: null };
-        active.sort((a, b) => (b.rank - a.rank) || (a.onsetMs - b.onsetMs));
-        const top = active[0];
+        const deduped = new Map();
+        for (const item of active) {
+            const key = `${item.severity}|${(item.eventDe || item.eventEn).toLowerCase()}`;
+            const prev = deduped.get(key);
+            if (!prev || item.onsetMs < prev.onsetMs) {
+                deduped.set(key, item);
+            }
+        }
+        const unique = [...deduped.values()];
+        unique.sort((a, b) => (b.rank - a.rank) || (a.onsetMs - b.onsetMs));
+        const top = unique[0];
+        const items = unique.slice(0, 8).map(u => ({
+            severity: u.severity,
+            eventDe: u.eventDe,
+            eventEn: u.eventEn
+        }));
         return {
             alert: {
                 severity: top.severity,
@@ -502,7 +516,8 @@ async function fetchActiveAlert(lat, lon, nowMs, log, metadataCache = null) {
                 eventEn: top.eventEn,
                 onset: top.onset,
                 expires: top.expires,
-                count: active.length
+                count: items.length,
+                items
             }
         };
     };

@@ -130,19 +130,35 @@
 /* Compact docked severe weather alert strip outside the map (zero map occlusion) */
 .rainradar-alert-bar {
     flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
     padding: 3px 9px;
     font-size: 11px;
     font-weight: bold;
     line-height: 1.3;
     font-family: Arial, sans-serif;
     letter-spacing: 0.2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
     box-sizing: border-box;
     border: none;
     border-bottom: 1px solid rgba(255, 255, 255, 0.14);
     contain: layout style paint;
+}
+
+.rainradar-alert-text {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.rainradar-alert-counter {
+    flex-shrink: 0;
+    font-size: 0.88em;
+    opacity: 0.85;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 
 .rainradar-alert-bar.alert-severity-minor {
@@ -171,7 +187,9 @@
 
 /* Compact official weather warning badge (used inside chartOnly header) */
 .rainradar-alert-badge {
-    display: inline-block;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     align-self: flex-start;
     margin-top: 3px;
     padding: 1px 6px;
@@ -181,8 +199,6 @@
     line-height: 1.3;
     max-width: 100%;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
     box-sizing: border-box;
 }
 

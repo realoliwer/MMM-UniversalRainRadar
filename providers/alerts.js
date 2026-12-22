@@ -214,24 +214,39 @@ function rankAlertCandidates(candidates) {
     const eventDe = cleanAlertText(top.eventDe || top.eventEn || "");
     if (!eventEn && !eventDe) return null;
 
+    const mapItem = (entry) => {
+        const eEn = cleanAlertText(entry.eventEn || entry.eventDe || "");
+        const eDe = cleanAlertText(entry.eventDe || entry.eventEn || "");
+        const sev = Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, entry.severity) ? entry.severity : "minor";
+        const item = { severity: sev, eventDe: eDe, eventEn: eEn };
+        if (entry.eventByLang && typeof entry.eventByLang === "object") {
+            const cleaned = {};
+            for (const [k, v] of Object.entries(entry.eventByLang)) {
+                const c = cleanAlertText(v);
+                if (c) cleaned[k] = c;
+            }
+            if (Object.keys(cleaned).length > 0) {
+                item.eventByLang = cleaned;
+            }
+        }
+        return item;
+    };
+
+    const items = unique.slice(0, 8).map(mapItem).filter(it => it.eventEn || it.eventDe);
+    if (items.length === 0) return null;
+
     const out = {
-        severity: Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, top.severity) ? top.severity : "minor",
-        eventDe,
-        eventEn,
+        severity: items[0].severity,
+        eventDe: items[0].eventDe,
+        eventEn: items[0].eventEn,
         source: top.source || null,
         onset: typeof top.onset === "string" ? top.onset : null,
         expires: typeof top.expires === "string" ? top.expires : null,
-        count: unique.length
+        count: items.length,
+        items
     };
-    if (top.eventByLang && typeof top.eventByLang === "object") {
-        const cleaned = {};
-        for (const [k, v] of Object.entries(top.eventByLang)) {
-            const c = cleanAlertText(v);
-            if (c) cleaned[k] = c;
-        }
-        if (Object.keys(cleaned).length > 0) {
-            out.eventByLang = cleaned;
-        }
+    if (items[0].eventByLang) {
+        out.eventByLang = items[0].eventByLang;
     }
     return out;
 }

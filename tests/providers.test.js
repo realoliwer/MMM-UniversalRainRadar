@@ -605,6 +605,9 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.equal(nwsAlert.severity, "severe");
         assert.equal(nwsAlert.eventEn, "Flood Watch");
         assert.equal(nwsAlert.count, 2);
+        assert.equal(nwsAlert.items.length, 2);
+        assert.equal(nwsAlert.items[0].eventEn, "Flood Watch");
+        assert.equal(nwsAlert.items[1].eventEn, "Wind Advisory");
 
         // 2) ECCC (GeoJSON polygon check + bilingual EN/FR + skips status_en === 'ended')
         const ecccAlert = alerts.parseEcccAlerts({
