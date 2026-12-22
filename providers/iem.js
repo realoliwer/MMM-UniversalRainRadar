@@ -106,14 +106,17 @@ async function fetchMetadata(metadataCache, log) {
         validMs,
         hrrrInitMs: Number.isFinite(hrrrInitMs) ? hrrrInitMs : null
     };
-    metadataCache.set(cacheKey, result, 3 * 60 * 1000);
+    if (!result.hrrrInitMs) {
+        log("INFO", "[iem] HRRR forecast metadata temporarily unavailable; showing NEXRAD observations only (retrying in 30s).");
+    }
+    metadataCache.set(cacheKey, result, result.hrrrInitMs ? 3 * 60 * 1000 : 30 * 1000);
     return result;
 }
 
 async function fetchData({ config, viewport, frameCache, metadataCache, log = () => {} }) {
     const meta = await fetchMetadata(metadataCache, log);
     const anchorMs = meta.validMs;
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 120);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 120);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 5, 60);
 

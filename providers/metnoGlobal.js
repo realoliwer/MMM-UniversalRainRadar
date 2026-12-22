@@ -4,6 +4,7 @@ const {
     fetchSafeJson,
     fetchCachedImageUrl,
     computeVisibleTiles,
+    sanitizeHttpsUrl,
     parseFiniteNumber,
     mapWithConcurrency
 } = require("./base.js");
@@ -23,12 +24,17 @@ async function fetchMetadata(metadataCache, log) {
 
     log("DEBUG", `[MET Norway Global] Fetching global precipitation-amount metadata`);
     const data = await fetchSafeJson(YR_GLOBAL_PRECIP_URL, 512 * 1024, "MET Norway Global");
+    const isSafeYrTemplate = (u) => {
+        if (typeof u !== "string") return false;
+        const probe = sanitizeHttpsUrl(u.replaceAll("{z}", "1").replaceAll("{x}", "0").replaceAll("{y}", "0"));
+        return Boolean(probe && probe.startsWith("https://tiles.yr.no/"));
+    };
     const entries = [];
     if (data && Array.isArray(data.times)) {
         for (const item of data.times) {
             const ts = Date.parse(item?.time);
             const pngUrl = item?.tiles?.png;
-            if (Number.isFinite(ts) && typeof pngUrl === "string") {
+            if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
                 entries.push({ ts, timeIso: item.time, template: pngUrl });
             }
         }
@@ -48,7 +54,7 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         throw err;
     }
 
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 120);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 120);
     const startMs = nowMs - Math.max(60, clampedPast) * 60000;
     const endMs = nowMs + Math.max(180, clampedFuture + 60) * 60000;

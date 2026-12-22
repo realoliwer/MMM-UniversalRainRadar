@@ -5,6 +5,7 @@ const {
     fetchCachedImageUrl,
     computeVisibleTiles,
     selectFrameTimestamps,
+    sanitizeHttpsUrl,
     parseFiniteNumber,
     mapWithConcurrency
 } = require("./base.js");
@@ -45,12 +46,18 @@ async function fetchMetadata(metadataCache, log) {
         fetchSafeJson(YR_NOWCAST_META_URL, 512 * 1024, "MET Norway Nowcast")
     ]);
 
+    const isSafeYrTemplate = (u) => {
+        if (typeof u !== "string") return false;
+        const probe = sanitizeHttpsUrl(u.replaceAll("{z}", "1").replaceAll("{x}", "0").replaceAll("{y}", "0"));
+        return Boolean(probe && probe.startsWith("https://tiles.yr.no/"));
+    };
+
     const byTime = new Map();
     if (obs && Array.isArray(obs.times)) {
         for (const item of obs.times) {
             const ts = Date.parse(item?.time);
             const pngUrl = item?.tiles?.png;
-            if (Number.isFinite(ts) && typeof pngUrl === "string") {
+            if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
                 byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: false });
             }
         }
@@ -59,7 +66,7 @@ async function fetchMetadata(metadataCache, log) {
         for (const item of nowcast.times) {
             const ts = Date.parse(item?.time);
             const pngUrl = item?.tiles?.png;
-            if (Number.isFinite(ts) && typeof pngUrl === "string") {
+            if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
                 byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: true });
             }
         }
@@ -80,7 +87,7 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         throw err;
     }
 
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 90);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 90);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 115, 0, 120);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 5, 60);
     // When smoothAnimation is enabled, use native 5-min frames (just like DWD) for fluid advection

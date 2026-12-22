@@ -53,7 +53,7 @@ async function fetchMetadata(metadataCache, log) {
     if (Array.isArray(n1)) {
         for (const item of n1) {
             const ts = parseJmaTimestampMs(item?.validtime);
-            if (Number.isFinite(ts) && typeof item?.basetime === "string") {
+            if (Number.isFinite(ts) && typeof item?.basetime === "string" && /^\d{14}$/.test(item.basetime)) {
                 if (ts > latestObsMs) latestObsMs = ts;
                 byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: false });
             }
@@ -62,7 +62,7 @@ async function fetchMetadata(metadataCache, log) {
     if (Array.isArray(n2)) {
         for (const item of n2) {
             const ts = parseJmaTimestampMs(item?.validtime);
-            if (Number.isFinite(ts) && typeof item?.basetime === "string" && !byTs.has(ts)) {
+            if (Number.isFinite(ts) && typeof item?.basetime === "string" && /^\d{14}$/.test(item.basetime) && !byTs.has(ts)) {
                 byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: true });
             }
         }

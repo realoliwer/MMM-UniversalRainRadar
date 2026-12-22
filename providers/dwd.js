@@ -478,7 +478,7 @@ async function fetchActiveAlert(lat, lon, nowMs, log) {
 async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchFull, log = () => {} }) {
     const baseNowMs = Math.floor(nowMs / (RADAR_SLOT_MINUTES * 60000)) * (RADAR_SLOT_MINUTES * 60000);
     const clampedShowWithin = parseFiniteNumber(config.showIfRainWithin, 120, 5, 120);
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 120);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 120);
     const clampedSearchRadius = parseFiniteNumber(config.rainSearchRadius, 0, 0, MAX_SEARCH_RADIUS_KM);
     const minPrecipitation = config.minPrecipitation ?? 0.1;

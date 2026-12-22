@@ -79,7 +79,7 @@ async function fetchCapabilities(metadataCache, log) {
 async function fetchData({ config, viewport, frameCache, metadataCache, log = () => {} }) {
     const caps = await fetchCapabilities(metadataCache, log);
     const refMs = caps.referenceTimeMs;
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 120);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 120);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 5, 60);
     // Respect KNMI 1 req/s rate limit: widen step automatically to >= 10-15 min
@@ -155,6 +155,10 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
                 });
             }
         } catch (error) {
+            if (error?.httpStatus === 403 || error?.httpStatus === 429) {
+                error.errorCode = "RATE_LIMIT";
+                throw error;
+            }
             log("DEBUG", `[KNMI] Skipping frame ${timeIso} (${dataset}): ${error.message}`);
         }
     }

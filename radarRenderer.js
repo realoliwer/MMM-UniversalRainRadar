@@ -1172,6 +1172,7 @@
             this.imageData32 = null;
             this.hasRenderedPixels = false;
             this.ingestSeq = 0;
+            this.motionRecomputeTimer = null;
             this.onFrameReady = null;
             this.lastDrawnKey = null;
             this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
@@ -1223,17 +1224,47 @@
             this.recomputeMotionVectors();
         }
 
-        loadBrowserImage(url, seq, onLoad) {
+        loadBrowserImage(url, seq, onLoad, onError = null) {
             const safeUrl = sanitizeLocalFrameUrl(url);
-            if (!safeUrl || typeof Image === "undefined") return;
+            if (!safeUrl || typeof Image === "undefined") {
+                if (typeof onError === "function") onError();
+                return;
+            }
             const img = new Image();
             img.decoding = "async";
             img.onload = () => {
                 if (seq !== this.ingestSeq) return;
                 onLoad(img);
             };
-            img.onerror = () => {};
+            img.onerror = () => {
+                if (seq !== this.ingestSeq) return;
+                if (typeof onError === "function") onError();
+            };
             img.src = safeUrl;
+        }
+
+        scheduleMotionRecompute(seq) {
+            if (!this.config.smoothAnimation || this.radarFrames.length <= 1) return;
+            const allReady = this.radarFrames.every(f => f.ready);
+            if (allReady) {
+                if (this.motionRecomputeTimer) {
+                    clearTimeout(this.motionRecomputeTimer);
+                    this.motionRecomputeTimer = null;
+                }
+                this.recomputeMotionVectors();
+                return;
+            }
+            if (this.motionRecomputeTimer) return;
+            if (typeof setTimeout !== "function") {
+                this.recomputeMotionVectors();
+                return;
+            }
+            this.motionRecomputeTimer = setTimeout(() => {
+                this.motionRecomputeTimer = null;
+                if (seq !== this.ingestSeq) return;
+                this.recomputeMotionVectors();
+                this.lastDrawnKey = null;
+            }, 100);
         }
 
         computeWmsDrawRect() {
@@ -1355,6 +1386,7 @@
                     frame.numericGrid = null;
                     frame.gridBounds = null;
                 }
+                frame.composite = null;
                 frame.ready = true;
             } catch {
                 frame.ready = true;
@@ -1447,6 +1479,10 @@
             this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
             this.syncCanvasDimensions(canvasEl, mapContainer);
 
+            if (this.motionRecomputeTimer) {
+                clearTimeout(this.motionRecomputeTimer);
+                this.motionRecomputeTimer = null;
+            }
             const seq = ++this.ingestSeq;
             const validFrames = payload.frames
                 .slice(0, MAX_GRID_FRAMES)
@@ -1470,28 +1506,50 @@
                 };
 
                 if (mode === "wms") {
-                    this.loadBrowserImage(frame.frameUrl, seq, (img) => {
-                        entry.img = img;
-                        this.processFramePixels(entry);
-                        this.recomputeMotionVectors();
-                        this.lastDrawnKey = null;
-                        if (typeof this.onFrameReady === "function") this.onFrameReady();
-                    });
+                    this.loadBrowserImage(
+                        frame.frameUrl,
+                        seq,
+                        (img) => {
+                            entry.img = img;
+                            this.processFramePixels(entry);
+                            this.scheduleMotionRecompute(seq);
+                            this.lastDrawnKey = null;
+                            if (typeof this.onFrameReady === "function") this.onFrameReady();
+                        },
+                        () => {
+                            entry.ready = true;
+                            this.scheduleMotionRecompute(seq);
+                        }
+                    );
                 } else if (Array.isArray(frame.tiles) && frame.tiles.length > 0) {
                     const expected = frame.tiles.length;
                     let completed = 0;
-                    for (const t of frame.tiles) {
-                        this.loadBrowserImage(t.url, seq, (img) => {
-                            entry.loadedTiles.push({ x: t.x, y: t.y, tx: t.tx, img });
-                            completed++;
-                            if (completed === expected) {
+                    const onTileSettled = () => {
+                        completed++;
+                        if (completed === expected) {
+                            if (entry.loadedTiles.length > 0) {
                                 this.processFramePixels(entry);
-                                this.recomputeMotionVectors();
-                                this.lastDrawnKey = null;
-                                if (typeof this.onFrameReady === "function") this.onFrameReady();
+                            } else {
+                                entry.ready = true;
                             }
-                        });
+                            this.scheduleMotionRecompute(seq);
+                            this.lastDrawnKey = null;
+                            if (typeof this.onFrameReady === "function") this.onFrameReady();
+                        }
+                    };
+                    for (const t of frame.tiles) {
+                        this.loadBrowserImage(
+                            t.url,
+                            seq,
+                            (img) => {
+                                entry.loadedTiles.push({ x: t.x, y: t.y, tx: t.tx, img });
+                                onTileSettled();
+                            },
+                            onTileSettled
+                        );
                     }
+                } else {
+                    entry.ready = true;
                 }
                 return entry;
             });
@@ -1574,42 +1632,36 @@
                     if (inY && px >= minX && px <= maxXActive) {
                         if (isMorphed) {
                             let va = 0;
-                            let inA = false;
-                            if (bA && gridA) {
-                                const ca = px + shiftAx;
-                                const ra = py + shiftAy;
-                                if (ca >= 0 && ra >= 0 && ca <= maxX && ra <= maxY) {
-                                    inA = true;
-                                    const c0 = ca | 0;
-                                    const r0 = ra | 0;
-                                    const c1 = c0 < maxX ? c0 + 1 : c0;
-                                    const r1 = r0 < maxY ? r0 + 1 : r0;
-                                    const fc = ca - c0;
-                                    const fr = ra - r0;
-                                    const r0Off = r0 * w;
-                                    const r1Off = r1 * w;
-                                    va = (gridA[r0Off + c0] + (gridA[r0Off + c1] - gridA[r0Off + c0]) * fc) * (1 - fr)
-                                        + (gridA[r1Off + c0] + (gridA[r1Off + c1] - gridA[r1Off + c0]) * fc) * fr;
-                                }
+                            const ca = px + shiftAx;
+                            const ra = py + shiftAy;
+                            const inA = ca >= 0 && ra >= 0 && ca <= maxX && ra <= maxY;
+                            if (inA && bA && gridA) {
+                                const c0 = ca | 0;
+                                const r0 = ra | 0;
+                                const c1 = c0 < maxX ? c0 + 1 : c0;
+                                const r1 = r0 < maxY ? r0 + 1 : r0;
+                                const fc = ca - c0;
+                                const fr = ra - r0;
+                                const r0Off = r0 * w;
+                                const r1Off = r1 * w;
+                                va = (gridA[r0Off + c0] + (gridA[r0Off + c1] - gridA[r0Off + c0]) * fc) * (1 - fr)
+                                    + (gridA[r1Off + c0] + (gridA[r1Off + c1] - gridA[r1Off + c0]) * fc) * fr;
                             }
                             let vb = 0;
-                            let inB = false;
-                            if (bB && gridB) {
-                                const cb = px + shiftBx;
-                                const rb = py + shiftBy;
-                                if (cb >= 0 && rb >= 0 && cb <= maxX && rb <= maxY) {
-                                    inB = true;
-                                    const c0 = cb | 0;
-                                    const r0 = rb | 0;
-                                    const c1 = c0 < maxX ? c0 + 1 : c0;
-                                    const r1 = r0 < maxY ? r0 + 1 : r0;
-                                    const fc = cb - c0;
-                                    const fr = rb - r0;
-                                    const r0Off = r0 * w;
-                                    const r1Off = r1 * w;
-                                    vb = (gridB[r0Off + c0] + (gridB[r0Off + c1] - gridB[r0Off + c0]) * fc) * (1 - fr)
-                                        + (gridB[r1Off + c0] + (gridB[r1Off + c1] - gridB[r1Off + c0]) * fc) * fr;
-                                }
+                            const cb = px + shiftBx;
+                            const rb = py + shiftBy;
+                            const inB = cb >= 0 && rb >= 0 && cb <= maxX && rb <= maxY;
+                            if (inB && bB && gridB) {
+                                const c0 = cb | 0;
+                                const r0 = rb | 0;
+                                const c1 = c0 < maxX ? c0 + 1 : c0;
+                                const r1 = r0 < maxY ? r0 + 1 : r0;
+                                const fc = cb - c0;
+                                const fr = rb - r0;
+                                const r0Off = r0 * w;
+                                const r1Off = r1 * w;
+                                vb = (gridB[r0Off + c0] + (gridB[r0Off + c1] - gridB[r0Off + c0]) * fc) * (1 - fr)
+                                    + (gridB[r1Off + c0] + (gridB[r1Off + c1] - gridB[r1Off + c0]) * fc) * fr;
                             }
                             const wSum = (inA ? invFrac : 0) + (inB ? frac : 0);
                             rate = wSum > 0 ? (invFrac * va + frac * vb) / wSum : 0;
@@ -1764,62 +1816,56 @@
                             const ux = px * invW;
                             const localDx = dxTop + (dxBot - dxTop) * ux;
                             const localDy = dyTop + (dyBot - dyTop) * ux;
-                            let inA = false;
-                            let inB = false;
-                            if (bA && pA) {
-                                const xa = px - frac * localDx;
-                                const ya = py - frac * localDy;
-                                if (xa >= 0 && ya >= 0 && xa <= maxX && ya <= maxY) {
-                                    inA = true;
-                                    const x0 = xa | 0;
-                                    const y0 = ya | 0;
-                                    const x1 = x0 < maxX ? x0 + 1 : x0;
-                                    const y1 = y0 < maxY ? y0 + 1 : y0;
-                                    const fx = xa - x0;
-                                    const fy = ya - y0;
-                                    const w00 = (1 - fx) * (1 - fy);
-                                    const w10 = fx * (1 - fy);
-                                    const w01 = (1 - fx) * fy;
-                                    const w11 = fx * fy;
-                                    const o00 = (y0 * w + x0) * 4;
-                                    const o10 = (y0 * w + x1) * 4;
-                                    const o01 = (y1 * w + x0) * 4;
-                                    const o11 = (y1 * w + x1) * 4;
-                                    const aa = pA[o00 + 3] * w00 + pA[o10 + 3] * w10 + pA[o01 + 3] * w01 + pA[o11 + 3] * w11;
-                                    if (aa > 1) {
-                                        pr += invBlendT * (pA[o00] * w00 + pA[o10] * w10 + pA[o01] * w01 + pA[o11] * w11);
-                                        pg += invBlendT * (pA[o00 + 1] * w00 + pA[o10 + 1] * w10 + pA[o01 + 1] * w01 + pA[o11 + 1] * w11);
-                                        pb += invBlendT * (pA[o00 + 2] * w00 + pA[o10 + 2] * w10 + pA[o01 + 2] * w01 + pA[o11 + 2] * w11);
-                                        pa += invBlendT * aa;
-                                    }
+                            const xa = px - frac * localDx;
+                            const ya = py - frac * localDy;
+                            const inA = xa >= 0 && ya >= 0 && xa <= maxX && ya <= maxY;
+                            if (inA && bA && pA) {
+                                const x0 = xa | 0;
+                                const y0 = ya | 0;
+                                const x1 = x0 < maxX ? x0 + 1 : x0;
+                                const y1 = y0 < maxY ? y0 + 1 : y0;
+                                const fx = xa - x0;
+                                const fy = ya - y0;
+                                const w00 = (1 - fx) * (1 - fy);
+                                const w10 = fx * (1 - fy);
+                                const w01 = (1 - fx) * fy;
+                                const w11 = fx * fy;
+                                const o00 = (y0 * w + x0) * 4;
+                                const o10 = (y0 * w + x1) * 4;
+                                const o01 = (y1 * w + x0) * 4;
+                                const o11 = (y1 * w + x1) * 4;
+                                const aa = pA[o00 + 3] * w00 + pA[o10 + 3] * w10 + pA[o01 + 3] * w01 + pA[o11 + 3] * w11;
+                                if (aa > 1) {
+                                    pr += invBlendT * (pA[o00] * w00 + pA[o10] * w10 + pA[o01] * w01 + pA[o11] * w11);
+                                    pg += invBlendT * (pA[o00 + 1] * w00 + pA[o10 + 1] * w10 + pA[o01 + 1] * w01 + pA[o11 + 1] * w11);
+                                    pb += invBlendT * (pA[o00 + 2] * w00 + pA[o10 + 2] * w10 + pA[o01 + 2] * w01 + pA[o11 + 2] * w11);
+                                    pa += invBlendT * aa;
                                 }
                             }
-                            if (bB && pB) {
-                                const xb = px + invFrac * localDx;
-                                const yb = py + invFrac * localDy;
-                                if (xb >= 0 && yb >= 0 && xb <= maxX && yb <= maxY) {
-                                    inB = true;
-                                    const x0 = xb | 0;
-                                    const y0 = yb | 0;
-                                    const x1 = x0 < maxX ? x0 + 1 : x0;
-                                    const y1 = y0 < maxY ? y0 + 1 : y0;
-                                    const fx = xb - x0;
-                                    const fy = yb - y0;
-                                    const w00 = (1 - fx) * (1 - fy);
-                                    const w10 = fx * (1 - fy);
-                                    const w01 = (1 - fx) * fy;
-                                    const w11 = fx * fy;
-                                    const o00 = (y0 * w + x0) * 4;
-                                    const o10 = (y0 * w + x1) * 4;
-                                    const o01 = (y1 * w + x0) * 4;
-                                    const o11 = (y1 * w + x1) * 4;
-                                    const ab = pB[o00 + 3] * w00 + pB[o10 + 3] * w10 + pB[o01 + 3] * w01 + pB[o11 + 3] * w11;
-                                    if (ab > 1) {
-                                        pr += blendT * (pB[o00] * w00 + pB[o10] * w10 + pB[o01] * w01 + pB[o11] * w11);
-                                        pg += blendT * (pB[o00 + 1] * w00 + pB[o10 + 1] * w10 + pB[o01 + 1] * w01 + pB[o11 + 1] * w11);
-                                        pb += blendT * (pB[o00 + 2] * w00 + pB[o10 + 2] * w10 + pB[o01 + 2] * w01 + pB[o11 + 2] * w11);
-                                        pa += blendT * ab;
-                                    }
+                            const xb = px + invFrac * localDx;
+                            const yb = py + invFrac * localDy;
+                            const inB = xb >= 0 && yb >= 0 && xb <= maxX && yb <= maxY;
+                            if (inB && bB && pB) {
+                                const x0 = xb | 0;
+                                const y0 = yb | 0;
+                                const x1 = x0 < maxX ? x0 + 1 : x0;
+                                const y1 = y0 < maxY ? y0 + 1 : y0;
+                                const fx = xb - x0;
+                                const fy = yb - y0;
+                                const w00 = (1 - fx) * (1 - fy);
+                                const w10 = fx * (1 - fy);
+                                const w01 = (1 - fx) * fy;
+                                const w11 = fx * fy;
+                                const o00 = (y0 * w + x0) * 4;
+                                const o10 = (y0 * w + x1) * 4;
+                                const o01 = (y1 * w + x0) * 4;
+                                const o11 = (y1 * w + x1) * 4;
+                                const ab = pB[o00 + 3] * w00 + pB[o10 + 3] * w10 + pB[o01 + 3] * w01 + pB[o11 + 3] * w11;
+                                if (ab > 1) {
+                                    pr += blendT * (pB[o00] * w00 + pB[o10] * w10 + pB[o01] * w01 + pB[o11] * w11);
+                                    pg += blendT * (pB[o00 + 1] * w00 + pB[o10 + 1] * w10 + pB[o01 + 1] * w01 + pB[o11 + 1] * w11);
+                                    pb += blendT * (pB[o00 + 2] * w00 + pB[o10 + 2] * w10 + pB[o01 + 2] * w01 + pB[o11 + 2] * w11);
+                                    pa += blendT * ab;
                                 }
                             }
                             // Normalize near viewport borders when one advected coordinate falls off-canvas
@@ -1895,6 +1941,13 @@
 
             const ctx = canvasEl && typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
             if (ctx && this.canvasWidth > 0 && this.canvasHeight > 0) {
+                if (canvasEl.width !== this.canvasWidth || canvasEl.height !== this.canvasHeight) {
+                    canvasEl.width = this.canvasWidth;
+                    canvasEl.height = this.canvasHeight;
+                    if (this.imageData32) this.imageData32.fill(0);
+                    else if (this.imageData && this.imageData.data) this.imageData.data.fill(0);
+                    this.hasRenderedPixels = false;
+                }
                 const frameA = this.radarFrames[idxA];
                 const frameB = this.radarFrames[idxB];
 
@@ -1930,6 +1983,10 @@
 
         dispose() {
             this.ingestSeq++;
+            if (this.motionRecomputeTimer) {
+                clearTimeout(this.motionRecomputeTimer);
+                this.motionRecomputeTimer = null;
+            }
             this.radarFrames = [];
             this.motionVectors = [];
             this.sourceBbox3857 = null;

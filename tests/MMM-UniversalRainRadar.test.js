@@ -479,4 +479,67 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         mod.suspend();
         assert.equal(mod.animationTimer, null);
     });
+
+    it("smoothly fades dry->wet transitions without snapping to 100% and finishes multi-tile frames even if one tile errors", () => {
+        const { context } = createModuleHarness("en");
+        const lib = context.MMMUniversalRainRadar;
+
+        // 1) Numeric & RGBA dry->wet transition must blend smoothly instead of snapping to full intensity at frac=0.2
+        const renderer = new lib.RadarImageRenderer({
+            lat: 51.5, lon: -0.1, zoomLevel: 8, width: "100px", height: "100px",
+            radarOpacity: 1.0, darkMode: true, smoothAnimation: true
+        });
+        const uploaded = [];
+        const canvas = {
+            width: 4,
+            height: 4,
+            getContext: () => ({
+                createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+                putImageData: (img) => uploaded.push(new Uint8ClampedArray(img.data)),
+                clearRect: () => {}
+            })
+        };
+        renderer.canvasWidth = 4;
+        renderer.canvasHeight = 4;
+        renderer.imageData = canvas.getContext().createImageData(4, 4);
+        renderer.imageData32 = new Uint32Array(renderer.imageData.data.buffer);
+        renderer.tilePixelMode = "rgba";
+
+        const dryFrame = { time: new Date(0), mins: 0, premul: new Uint8ClampedArray(4 * 4 * 4), pixelBounds: null, ready: true };
+        const wetPremul = new Uint8ClampedArray(4 * 4 * 4);
+        for (let i = 0; i < 16; i++) {
+            wetPremul[i * 4] = 0;
+            wetPremul[i * 4 + 1] = 200;
+            wetPremul[i * 4 + 2] = 255;
+            wetPremul[i * 4 + 3] = 200;
+        }
+        const wetFrame = { time: new Date(600000), mins: 10, premul: wetPremul, pixelBounds: { minX: 0, maxX: 3, minY: 0, maxY: 3 }, ready: true };
+        renderer.radarFrames = [dryFrame, wetFrame];
+        renderer.motionVectors = [{ dx: 0, dy: 0 }];
+
+        // At frac=0.2 (smoothstep ~0.104), alpha must be gently faded (~21), NOT snapped to 200!
+        renderer.renderAtProgress(0.2, canvas);
+        assert.ok(uploaded.length > 0);
+        const alphaAt02 = uploaded[uploaded.length - 1][3];
+        assert.ok(alphaAt02 > 0 && alphaAt02 < 60, `Expected smooth fade-in alpha < 60 at frac=0.2, got ${alphaAt02}`);
+
+        // 2) Tile frame with 1 failing URL and 1 valid URL must still mark frame ready
+        const tileRenderer = new lib.RadarImageRenderer({
+            lat: 51.5, lon: -0.1, zoomLevel: 8, width: "100px", height: "100px",
+            radarOpacity: 0.75, darkMode: true, smoothAnimation: false
+        });
+        tileRenderer.ingestPayload({
+            renderMode: "tiles",
+            tileZoom: 8,
+            frames: [{
+                timestamp: new Date().toISOString(),
+                mins: 0,
+                tiles: [
+                    { x: 10, y: 10, tx: 10, url: "/MMM-UniversalRainRadar/frame/0123456789abcdef01234567" },
+                    { x: 11, y: 10, tx: 11, url: "invalid-url-triggers-onerror" }
+                ]
+            }]
+        }, canvas, { clientWidth: 100, clientHeight: 100 });
+        assert.equal(tileRenderer.radarFrames[0].ready, true, "Frame must complete even when a single tile fails");
+    });
 });

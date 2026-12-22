@@ -39,11 +39,21 @@ function getEffectiveApiUrl(config) {
 function sampleDbzPngMmH(buf, px, py) {
     if (!Buffer.isBuffer(buf) || buf.length < 33) return 0;
     try {
+        // Verify PNG signature & IHDR chunk
+        if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return 0;
         const w = buf.readUInt32BE(16);
         const h = buf.readUInt32BE(20);
         const bitDepth = buf[24];
         const colorType = buf[25];
-        if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || bitDepth !== 8) return 0;
+        const interlaceMethod = buf[28];
+        if (
+            w <= 0 || h <= 0 || w > 1024 || h > 1024
+            || bitDepth !== 8
+            || interlaceMethod !== 0
+            || ![0, 2, 3, 4, 6].includes(colorType)
+        ) {
+            return 0;
+        }
 
         let pos = 8;
         const idats = [];
@@ -58,6 +68,7 @@ function sampleDbzPngMmH(buf, px, py) {
             if (type === "IDAT") idats.push(data);
             else if (type === "PLTE") plte = data;
             else if (type === "tRNS") trns = data;
+            else if (type === "IEND") break;
             pos += 12 + len;
         }
         if (idats.length === 0) return 0;
@@ -139,13 +150,17 @@ function sampleDbzPngMmH(buf, px, py) {
     }
 }
 
-function buildRadarAnalysisFromTimeline(timeline, minPrecipitation = 0.1) {
+function buildRadarAnalysisFromTimeline(timeline, minPrecipitation = 0.1, showIfRainWithin = 120) {
     if (!Array.isArray(timeline) || timeline.length === 0) return null;
     const thresholdMmH = Math.max(0, Number(minPrecipitation) || 0);
+    const maxTriggerMin = parseFiniteNumber(showIfRainWithin, 120, 5, 120);
     const isWet = (rate) => rate > 0 && (thresholdMmH === 0 ? true : rate >= thresholdMmH);
 
-    const firstWetIdx = timeline.findIndex(pt => isWet(pt.rateMmH));
-    const centerPeakMmH = timeline.reduce((max, pt) => Math.max(max, pt.rateMmH), 0);
+    const firstWetIdx = timeline.findIndex(pt => isWet(pt.rateMmH) && pt.mins <= maxTriggerMin);
+    const centerPeakMmH = timeline.reduce(
+        (max, pt) => (pt.mins <= maxTriggerMin ? Math.max(max, pt.rateMmH) : max),
+        0
+    );
 
     if (firstWetIdx === -1) {
         return {
@@ -159,9 +174,14 @@ function buildRadarAnalysisFromTimeline(timeline, minPrecipitation = 0.1) {
     const firstWet = timeline[firstWetIdx];
     const isOngoing = firstWet.mins <= 0;
     const startsInMin = isOngoing ? 0 : Math.max(5, Math.round(firstWet.mins / 5) * 5);
-    const stepMin = timeline.length >= 2
-        ? Math.max(5, Math.round(timeline[1].mins - timeline[0].mins))
-        : 10;
+
+    const deltas = [];
+    for (let i = 1; i < timeline.length; i++) {
+        const d = Math.round(timeline[i].mins - timeline[i - 1].mins);
+        if (d > 0) deltas.push(d);
+    }
+    deltas.sort((a, b) => a - b);
+    const nominalStepMin = deltas.length > 0 ? Math.max(5, deltas[Math.floor(deltas.length / 2)]) : 10;
 
     let lastWetIdx = firstWetIdx;
     let peakRateMmH = firstWet.rateMmH;
@@ -174,13 +194,14 @@ function buildRadarAnalysisFromTimeline(timeline, minPrecipitation = 0.1) {
         }
     }
 
+    const spanMin = Math.max(0, Math.round(timeline[lastWetIdx].mins - firstWet.mins));
     return {
         hasPrecipitation: true,
         rainSummary: {
             isNearbyOnly: false,
             isOngoing,
             startsInMin,
-            durationMin: ((lastWetIdx - firstWetIdx) + 1) * stepMin,
+            durationMin: spanMin + nominalStepMin,
             continuesBeyondForecast: lastWetIdx === timeline.length - 1,
             peakRateMmH,
             firstTimestampMs: firstWet.timestampMs,
@@ -210,16 +231,18 @@ async function fetchMetadata(apiUrl, metadataCache, log) {
     const byTs = new Map();
     let latestPastMs = 0;
 
+    const isSafePath = (p) => typeof p === "string" && /^\/[a-zA-Z0-9/_.-]+$/.test(p) && !p.startsWith("//") && !p.includes("..");
+
     for (const item of past) {
         const ts = Number(item?.time) * 1000;
-        if (Number.isFinite(ts) && typeof item?.path === "string" && item.path.startsWith("/")) {
+        if (Number.isFinite(ts) && isSafePath(item?.path)) {
             if (ts > latestPastMs) latestPastMs = ts;
             byTs.set(ts, { ts, path: item.path, isForecast: false });
         }
     }
     for (const item of nowcast) {
         const ts = Number(item?.time) * 1000;
-        if (Number.isFinite(ts) && typeof item?.path === "string" && item.path.startsWith("/") && !byTs.has(ts)) {
+        if (Number.isFinite(ts) && isSafePath(item?.path) && !byTs.has(ts)) {
             byTs.set(ts, { ts, path: item.path, isForecast: true });
         }
     }
@@ -325,7 +348,7 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
         .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
     const radarAnalysis = futurePoints.length >= 2
-        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1)
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120)
         : null;
 
     return {

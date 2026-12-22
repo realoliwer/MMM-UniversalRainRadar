@@ -14,8 +14,8 @@ const MAX_TILES_PER_FRAME = 16;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_XML_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 1024 * 1024;
-const MAX_CACHE_ENTRIES = 260;
-const MAX_CACHE_BYTES = 32 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 1200;
+const MAX_CACHE_BYTES = 48 * 1024 * 1024;
 const DEFAULT_CACHE_TTL_MS = 45 * 60 * 1000;
 
 function parseValidCoordinate(value, min, max) {
@@ -215,9 +215,9 @@ function parseWmsLayerDimensions(xml, layerName) {
     while ((match = dimRe.exec(targetChunk)) !== null) {
         const attrs = match[1] || "";
         const body = (match[2] || "").trim();
-        const nameMatch = attrs.match(/\bname="([^"]+)"/i);
+        const nameMatch = attrs.match(/\bname=["']([^"']+)["']/i);
         const dimName = nameMatch ? nameMatch[1].toLowerCase() : "";
-        const defMatch = attrs.match(/\bdefault="([^"]+)"/i);
+        const defMatch = attrs.match(/\bdefault=["']([^"']+)["']/i);
         const defMs = defMatch ? Date.parse(defMatch[1]) : NaN;
 
         if (dimName === "reference_time") {
@@ -376,6 +376,7 @@ function sanitizeHttpsUrl(url) {
     try {
         const parsed = new URL(trimmed);
         if (parsed.protocol !== "https:") return null;
+        if (parsed.username || parsed.password) return null;
         return parsed.toString();
     } catch {
         return null;
@@ -712,7 +713,9 @@ class MetadataCache {
     }
 
     set(key, value, ttlMs = this.defaultTtlMs, nowMs = Date.now()) {
-        if (this.entries.size > 64) {
+        if (this.entries.has(key)) {
+            this.entries.delete(key);
+        } else if (this.entries.size >= 128) {
             const oldest = this.entries.keys().next().value;
             if (oldest) this.entries.delete(oldest);
         }

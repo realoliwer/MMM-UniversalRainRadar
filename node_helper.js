@@ -857,9 +857,18 @@ module.exports = NodeHelper.create({
                     forecastHorizonMin = Math.max(30, Math.min(120, Math.ceil(maxFutureMin / 15) * 15));
                 }
             }
-            const alignedTimeline = Array.isArray(analysis.rainTimeline)
+            let alignedTimeline = Array.isArray(analysis.rainTimeline)
                 ? analysis.rainTimeline.filter(pt => Number(pt?.mins) <= forecastHorizonMin)
                 : [];
+            // Avoid contradiction where header countdown announces upcoming rain beyond a shorter radar horizon
+            // (e.g. JMA +60m) while the trimmed sparkline claims "No precipitation expected"
+            if (analysis.hasPrecipitation && Array.isArray(analysis.rainTimeline) && alignedTimeline.length < analysis.rainTimeline.length) {
+                const hasWetInAligned = alignedTimeline.some(pt => Number(pt?.rateMmH) > 0);
+                if (!hasWetInAligned && analysis.rainTimeline.some(pt => Number(pt?.rateMmH) > 0)) {
+                    forecastHorizonMin = 120;
+                    alignedTimeline = analysis.rainTimeline;
+                }
+            }
 
             if (analysis.hasPrecipitation) {
                 const { isNearbyOnly, isOngoing, startsInMin, durationMin, continuesBeyondForecast, peakRateMmH } = analysis.rainSummary;
@@ -915,7 +924,12 @@ module.exports = NodeHelper.create({
             this.scheduleRetry(state);
         } finally {
             state.isCheckingWeather = false;
-            if (this.isInstanceActive(state) && (state.configVersion || 0) !== runVersion) {
+            if (
+                this.isInstanceActive(state)
+                && (state.configVersion || 0) !== runVersion
+                && !this.isClientInactive(state)
+                && !state.initTimer
+            ) {
                 this.checkWeather(state.instanceId);
             }
         }

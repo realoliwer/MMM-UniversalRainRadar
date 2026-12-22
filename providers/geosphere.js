@@ -201,7 +201,9 @@ async function fetchMetadata(metadataCache, log) {
     log("DEBUG", `[GeoSphere] Fetching nowcast metadata: ${GEOSPHERE_META_URL}`);
     const data = await rateLimit(() => fetchSafeJson(GEOSPHERE_META_URL, 512 * 1024, "GeoSphere Metadata"));
     const reftimes = Array.isArray(data.available_forecast_reftimes)
-        ? data.available_forecast_reftimes.filter(s => typeof s === "string" && Number.isFinite(Date.parse(s)))
+        ? data.available_forecast_reftimes
+            .filter(s => typeof s === "string" && Number.isFinite(Date.parse(s)))
+            .sort((a, b) => Date.parse(b) - Date.parse(a))
         : [];
     const result = { reftimes };
     metadataCache.set(cacheKey, result, 5 * 60 * 1000);
@@ -220,12 +222,13 @@ async function fetchGeoJsonSafe(url, label) {
 }
 
 async function fetchData({ config, nowMs, viewport, metadataCache, log = () => {} }) {
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 75);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 75);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 180);
     const bbox = computeGeoSphereBbox(viewport);
     const bboxStr = bbox.join(",");
+    const baseNowMs = Math.floor(nowMs / (SLOT_MINUTES * 60000)) * (SLOT_MINUTES * 60000);
 
-    const payloadCacheKey = `geosphere:grid:${bboxStr}:${clampedPast}:${clampedFuture}`;
+    const payloadCacheKey = `geosphere:grid:${bboxStr}:${baseNowMs}:${clampedPast}:${clampedFuture}`;
     const cachedPayload = metadataCache.get(payloadCacheKey);
     if (cachedPayload) {
         log("DEBUG", `[GeoSphere] Serving cached INCA nowcast grid (${bboxStr})`);
@@ -239,10 +242,10 @@ async function fetchData({ config, nowMs, viewport, metadataCache, log = () => {
         throw err;
     }
 
-    const baseNowMs = Math.floor(nowMs / (SLOT_MINUTES * 60000)) * (SLOT_MINUTES * 60000);
     const latestRef = meta.reftimes[0];
     const latestRefMs = Date.parse(latestRef);
-    const futureEndIso = new Date(baseNowMs + clampedFuture * 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const futureEndMs = Math.max(latestRefMs, baseNowMs + clampedFuture * 60000);
+    const futureEndIso = new Date(futureEndMs).toISOString().replace(/\.\d{3}Z$/, "Z");
     const latestUrl = `${GEOSPHERE_BASE_URL}?parameters=rr&bbox=${encodeURIComponent(bboxStr)}&start=${encodeURIComponent(latestRef)}&end=${encodeURIComponent(futureEndIso)}&output_format=geojson`;
 
     const requests = [];

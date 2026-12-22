@@ -358,4 +358,59 @@ describe("Provider-specific logic (IEM HRRR, JMA, ECCC Snow, KNMI, MET Norway, L
         assert.equal(result.frames[4].mins, 30);
         assert.ok(result.frames.every(f => typeof f.b64 === "string" && f.b64.length > 0));
     });
+
+    it("enforces security & edge-case guards across base, Open-Meteo, LibreWXR, and KNMI", async () => {
+        // 1) sanitizeHttpsUrl rejects embedded credentials
+        assert.equal(base.sanitizeHttpsUrl("https://user:pass@example.com/maps.json"), null);
+        assert.equal(base.sanitizeHttpsUrl("https://example.com/maps.json"), "https://example.com/maps.json");
+
+        // 2) Open-Meteo centerPeakMmH must ignore past (-15m) slots
+        const nowMs = Date.parse("2026-12-22T06:00:00Z");
+        const om = openMeteo.analyzeOpenMeteoData({
+            minutely_15: {
+                time: ["2026-12-22T05:45", "2026-12-22T06:00", "2026-12-22T06:15", "2026-12-22T06:30"],
+                precipitation: [2.5, 0, 0, 0],
+                rain: [2.5, 0, 0, 0],
+                snowfall: [0, 0, 0, 0],
+                weather_code: [63, 1, 1, 1]
+            }
+        }, nowMs, 120, 0.1);
+        assert.equal(om.hasPrecipitation, false);
+        assert.equal(om.stats.centerPeakMmH, 0, "Past -15m slot must not inflate future centerPeakMmH");
+
+        // 3) LibreWXR buildRadarAnalysisFromTimeline respects showIfRainWithin & handles missing intermediate frames
+        const tl = [
+            { mins: 0, rateMmH: 0, timestampMs: nowMs },
+            { mins: 20, rateMmH: 2.0, timestampMs: nowMs + 20 * 60000 }, // gap at +10
+            { mins: 30, rateMmH: 2.5, timestampMs: nowMs + 30 * 60000 },
+            { mins: 40, rateMmH: 0, timestampMs: nowMs + 40 * 60000 }
+        ];
+        const constrained = librewxr.buildRadarAnalysisFromTimeline(tl, 0.1, 15);
+        assert.equal(constrained.hasPrecipitation, false, "Rain at +20m must not trigger when showIfRainWithin=15");
+        const full = librewxr.buildRadarAnalysisFromTimeline(tl, 0.1, 60);
+        assert.equal(full.hasPrecipitation, true);
+        assert.equal(full.rainSummary.durationMin, 20, "Duration must use actual span + median step, not doubled gap step");
+
+        // 4) KNMI aborts immediately with RATE_LIMIT on HTTP 429 during frame fetch (no 14-frame storm)
+        let getMapCalls = 0;
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("GetCapabilities")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/xml" }),
+                    text: async () => `<Layer><Name>precipitationfc</Name><Dimension name="reference_time" default="2026-12-22T06:00:00Z">2026-12-22T06:00:00Z</Dimension><Dimension name="time" default="2026-12-22T08:00:00Z">2026-12-22T06:00:00Z/2026-12-22T08:00:00Z/PT5M</Dimension></Layer>`
+                };
+            }
+            getMapCalls++;
+            return { ok: false, status: 429, headers: new Headers() };
+        };
+        const metadataCache = new base.MetadataCache();
+        const frameCache = new base.FrameCache();
+        const viewport = base.computeViewportSpec({ lat: 52.37, lon: 4.9, zoomLevel: 8, width: "260px", height: "200px" });
+        await assert.rejects(
+            () => knmi.fetchData({ config: { timePast: 30, timeFuture: 60 }, viewport, frameCache, metadataCache }),
+            (err) => err && err.errorCode === "RATE_LIMIT"
+        );
+        assert.equal(getMapCalls, 1, "KNMI must abort immediately after first HTTP 429 instead of retrying all frames");
+    });
 });

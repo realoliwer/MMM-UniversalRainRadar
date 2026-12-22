@@ -119,7 +119,7 @@ function analyzeOpenMeteoData(data, nowMs, showIfRainWithin = 120, minPrecipitat
 
     let centerPeakMmH = 0;
     for (const s of slots) {
-        if (s.timestampMs <= triggerLimitMs && s.rateMmH > centerPeakMmH) {
+        if (s.timestampMs >= baseNowMs && s.timestampMs <= triggerLimitMs && s.rateMmH > centerPeakMmH) {
             centerPeakMmH = s.rateMmH;
         }
     }

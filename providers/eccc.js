@@ -79,8 +79,9 @@ async function fetchData({ config, nowMs, viewport, precipType, frameCache, meta
         throw err;
     }
 
-    const latestObsMs = obsTs.length > 0 ? obsTs[obsTs.length - 1] : (extrapCaps?.referenceTimeDefaultMs || nowMs);
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 120);
+    const fallbackNowMs = Math.floor(nowMs / (6 * 60000)) * (6 * 60000);
+    const latestObsMs = obsTs.length > 0 ? obsTs[obsTs.length - 1] : (extrapCaps?.referenceTimeDefaultMs || fallbackNowMs);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 72, 0, 120);
     const configuredStep = parseFiniteNumber(config.frameStep, 12, 6, 60);
     const effectiveStep = config.smoothAnimation === false ? configuredStep : 6;

@@ -391,4 +391,53 @@ describe("node_helper.js", () => {
         assert.equal(fetchCount, 2, "Deferred poll must execute immediately when page becomes visible again");
         assert.equal(notifications.length, prevNotifCount + 1, "Deferred refresh must emit updated SHOW_RADAR");
     });
+
+    it("keeps full 2h sparkline horizon when upcoming rain occurs beyond a shorter radar horizon (e.g. JMA +60m vs rain at +90m)", async () => {
+        const nowMs = Math.floor(Date.now() / (15 * 60000)) * (15 * 60000);
+        const pad2 = n => String(n).padStart(2, "0");
+        const toJma = (ms) => {
+            const d = new Date(ms);
+            return `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}00`;
+        };
+
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("open-meteo")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        minutely_15: {
+                            time: [0, 15, 30, 45, 60, 75, 90, 105, 120].map(m => new Date(nowMs + m * 60000).toISOString().slice(0, 16)),
+                            precipitation: [0, 0, 0, 0, 0, 0, 1.0, 1.0, 0],
+                            rain: [0, 0, 0, 0, 0, 0, 1.0, 1.0, 0],
+                            snowfall: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+                            weather_code: [1, 1, 1, 1, 1, 1, 61, 61, 1]
+                        }
+                    })
+                };
+            }
+            if (s.includes("targetTimes_N1.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => [{ basetime: toJma(nowMs), validtime: toJma(nowMs) }]
+                };
+            }
+            if (s.includes("targetTimes_N2.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => [{ basetime: toJma(nowMs), validtime: toJma(nowMs + 60 * 60000) }]
+                };
+            }
+            return { ok: true, status: 200, headers: new Headers({ "content-type": "image/png" }), arrayBuffer: async () => TINY_PNG };
+        };
+
+        const state = helper.getOrCreateInstance("jma_horizon");
+        state.config = { instanceId: "jma_horizon", lat: 35.6895, lon: 139.6917, provider: "jma", alwaysVisible: true, logLevel: "INFO" };
+        await helper.checkWeather("jma_horizon");
+
+        const msg = notifications.find(n => n.notification === "SHOW_RADAR");
+        assert.ok(msg);
+        assert.equal(msg.payload.forecastHorizonMin, 120, "Must expand sparkline to 120m so header countdown and footer chart agree");
+        assert.ok(msg.payload.rainTimeline.some(pt => pt.rateMmH > 0), "Sparkline must include the upcoming rain bar at +90m");
+    });
 });
