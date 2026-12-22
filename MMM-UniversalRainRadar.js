@@ -301,18 +301,35 @@
             return String(this.config?.displayMode || "map").toLowerCase() === "chartonly";
         },
 
+        getActiveBaseLanguage: function() {
+            const raw = String(this.config?.language || "auto").toLowerCase().trim();
+            if (raw && raw !== "auto") {
+                return raw.includes("-") ? raw.split("-")[0] : raw;
+            }
+            if (this.t("DRY") === "Trocken") return "de";
+            if (this.t("DRY") === "Sec") return "fr";
+            if (this.t("DRY") === "Torrt") return "sv";
+            if (this.t("DRY") === "Tørt") return "no";
+            return "en";
+        },
+
         isGermanLanguage: function() {
-            const lang = String(this.config?.language || "auto").toLowerCase().trim();
-            if (lang === "de" || lang.startsWith("de-")) return true;
-            if (lang === "en" || lang.startsWith("en-")) return false;
-            return this.t("DRY") === "Trocken";
+            return this.getActiveBaseLanguage() === "de";
         },
 
         formatAlertBadgeText: function() {
             if (!this.config.showAlerts || !this.activeAlert || typeof this.activeAlert !== "object") return "";
-            const text = this.isGermanLanguage()
-                ? (this.activeAlert.eventDe || this.activeAlert.eventEn || "")
-                : (this.activeAlert.eventEn || this.activeAlert.eventDe || "");
+            const baseLang = this.getActiveBaseLanguage();
+            const byLang = this.activeAlert.eventByLang && typeof this.activeAlert.eventByLang === "object"
+                ? this.activeAlert.eventByLang
+                : null;
+            const langLookup = (baseLang === "nb" || baseLang === "nn") ? "no" : baseLang;
+            let text = (byLang && typeof byLang[langLookup] === "string" && byLang[langLookup]) || "";
+            if (!text) {
+                text = baseLang === "de"
+                    ? (this.activeAlert.eventDe || this.activeAlert.eventEn || "")
+                    : (this.activeAlert.eventEn || this.activeAlert.eventDe || "");
+            }
             if (!text) return "";
             const extra = Number(this.activeAlert.count) > 1 ? ` (+${Number(this.activeAlert.count) - 1})` : "";
             return `⚠ ${text}${extra}`;

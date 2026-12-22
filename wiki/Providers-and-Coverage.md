@@ -36,7 +36,7 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 - **License / Attribution:** Open Data DWD (CC BY 4.0) · Displayed as `DWD`.
 - **Protocol:** Compressed 1×1 km RV precipitation grid JSON (`/radar`) + point precipitation condition (`/weather`) + official DWD severe weather warnings (`/alerts`).
 - **Time Window:** Up to `-120 .. +120 min` in 5-minute steps.
-- **Why it is special:** The only provider with `nativePrecipitationData: true` and `supportsAlerts: true` — no Open-Meteo call required, supports `rainSearchRadius` area scanning up to 50 km, and renders live official DWD warning badges.
+- **Why it is special:** The only provider with `nativePrecipitationData: true` — no Open-Meteo call required, supports `rainSearchRadius` area scanning up to 50 km, and includes native German DWD warning badges (additional countries receive official warning badges via `providers/alerts.js` below).
 - **Auto-Route Note:** Uses a 35 km interior margin in `provider: "auto"` so border cities don't receive half-sliced radar edges; manual `provider: "dwd"` unlocks the entire `1200×1100` DWD RV grid.
 
 ### `geosphere` — GeoSphere Austria (INCA Nowcast — Austria & Alpine Central Europe)
@@ -107,7 +107,29 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 
 ---
 
-## 3. Manual Provider Override
+## 3. Official Severe Weather Warning Badges (`showAlerts`)
+
+When `showAlerts: true` (default) and the module is visible, `MMM-UniversalRainRadar` displays a compact, severity-colored warning badge (`minor` / `moderate` / `severe` / `extreme`) in the header whenever an official national weather warning is active at your exact coordinates.
+
+All warning feeds are **100% free, keyless**, cached for **10 minutes**, and strictly matched by **exact coordinate query or polygon ray-casting** (so warnings for another region of the same country never trigger false badges):
+
+| Region / Country | Official Warning Source | Endpoint / Protocol | Location Matching | Languages |
+|---|---|---|---|---|
+| **Germany** | **DWD via Bright Sky** | `api.brightsky.dev/alerts` (JSON, native on `dwd`) | Server-side DWD warn cell | DE, EN |
+| **USA** *(all 50 states incl. AK/HI + PR/VI/GU)* | **NOAA / NWS** | `api.weather.gov/alerts/active?point={lat},{lon}` (GeoJSON, Public Domain) | Server-side exact point query | EN |
+| **Canada** *(all provinces & territories)* | **ECCC MSC GeoMet** | `api.weather.gc.ca/collections/weather-alerts/items` (OGC GeoJSON) | Server `bbox` + local GeoJSON polygon check | EN, FR |
+| **Austria** | **GeoSphere Austria (ZAMG)** | `warnungen.zamg.at/wsapp/api/getWarningsForCoords` (JSON, CC BY 4.0) | Server-side municipal lookup | DE, EN |
+| **Norway** *(+ Svalbard)* | **MET Norway MetAlerts 2.0** | `api.met.no/weatherapi/metalerts/2.0/current.json` (GeoJSON, CC BY 4.0) | Server-side exact point query | EN |
+| **Sweden** | **SMHI (IBWW)** | `opendata-download-warnings.smhi.se/ibww/api/version/1/warning.json` (JSON, CC BY 4.0) | Local GeoJSON polygon check | SV, EN |
+| **UK, Switzerland, Netherlands, Slovenia, Estonia, Latvia, Iceland, Ukraine** | **MeteoAlarm (EUMETNET)** | `feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-{country}` (CAP Atom, CC BY 4.0) | Local OASIS `<cap:polygon>` ray-casting | EN |
+| **Hong Kong** | **Hong Kong Observatory (HKO)** | `data.weather.gov.hk/.../weather.php?dataType=warnsum` (JSON) | City-state exact bbox | EN |
+
+> **Why are some other European countries (e.g., France, Spain, Italy, Poland, Belgium, Finland, Denmark) not listed for badges yet?**
+> Their public MeteoAlarm Atom feeds currently reference regional EMMA geocode IDs (`<cap:geocode>`) without embedded `<cap:polygon>` coordinates, so exact coordinate matching without an external polygon database is not possible yet. To prevent false warnings for the wrong city, `MMM-UniversalRainRadar` only enables warning badges where exact point or polygon matching is verified.
+
+---
+
+## 4. Manual Provider Override
 
 Override auto-routing at any time in your MagicMirror² `config.js`:
 
@@ -123,7 +145,7 @@ If your coordinates lie outside a manually chosen regional provider's coverage (
 
 ---
 
-## 4. European National Weather Radar API Audit
+## 5. European National Weather Radar API Audit
 
 Every European national meteorological service was evaluated against our strict v0.1 criteria (**free, zero API key, animated map forecast/nowcast included, zero runtime dependencies**):
 

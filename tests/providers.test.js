@@ -13,6 +13,7 @@ const eccc = require("../providers/eccc.js");
 const iem = require("../providers/iem.js");
 const jma = require("../providers/jma.js");
 const librewxr = require("../providers/librewxr.js");
+const alerts = require("../providers/alerts.js");
 const registry = require("../providers/index.js");
 
 const TINY_PNG = Buffer.from([
@@ -546,5 +547,146 @@ describe("Provider-specific logic (IEM HRRR, JMA, ECCC Snow, KNMI, MET Norway, L
             openMeteo.fetchOpenMeteoForecast(51.504, -0.124, nowMs, {}, () => {}, mc)
         ]);
         assert.equal(omCalls, 1, "Nearby Open-Meteo lookups within 0.02 deg must share 1 upstream request");
+    });
+});
+
+describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", () => {
+    it("routes alert sources accurately by coordinates while excluding Germany (handled natively by DWD) and border cities", () => {
+        // Germany stays null in external alerts (handled natively by DWD Bright Sky)
+        assert.equal(alerts.resolveAlertSource(53.5511, 9.9937), null); // Hamburg
+        assert.equal(alerts.resolveAlertSource(48.1351, 11.5820), null); // Munich
+        assert.equal(alerts.resolveAlertSource(48.1486, 17.1077), null); // Bratislava (outside Austria)
+        assert.equal(alerts.resolveAlertSource(55.6761, 12.5683), null); // Copenhagen (outside Sweden)
+        assert.equal(alerts.resolveAlertSource(60.1699, 24.9384), null); // Helsinki (outside Sweden)
+        assert.equal(alerts.resolveAlertSource(50.8503, 4.3517), null); // Brussels (outside NL)
+        assert.equal(alerts.resolveAlertSource(53.3498, -6.2603), null); // Dublin (outside UK)
+
+        // Supported keyless exact-location alert countries
+        assert.equal(alerts.resolveAlertSource(40.7128, -74.0060)?.id, "nws"); // New York
+        assert.equal(alerts.resolveAlertSource(61.2181, -149.9003)?.id, "nws"); // Anchorage AK
+        assert.equal(alerts.resolveAlertSource(21.3069, -157.8583)?.id, "nws"); // Honolulu HI
+        assert.equal(alerts.resolveAlertSource(18.4655, -66.1057)?.id, "nws"); // San Juan PR
+        assert.equal(alerts.resolveAlertSource(43.6532, -79.3832)?.id, "eccc"); // Toronto
+        assert.equal(alerts.resolveAlertSource(45.5017, -73.5673)?.id, "eccc"); // Montreal
+        assert.equal(alerts.resolveAlertSource(48.2082, 16.3738)?.id, "geosphere"); // Vienna
+        assert.equal(alerts.resolveAlertSource(47.2692, 11.4041)?.id, "geosphere"); // Innsbruck
+        assert.equal(alerts.resolveAlertSource(47.3769, 8.5417)?.slug, "switzerland"); // Zurich
+        assert.equal(alerts.resolveAlertSource(52.3676, 4.9041)?.slug, "netherlands"); // Amsterdam
+        assert.equal(alerts.resolveAlertSource(51.5074, -0.1278)?.slug, "united-kingdom"); // London
+        assert.equal(alerts.resolveAlertSource(59.9139, 10.7522)?.id, "metno"); // Oslo
+        assert.equal(alerts.resolveAlertSource(59.3293, 18.0686)?.id, "smhi"); // Stockholm
+        assert.equal(alerts.resolveAlertSource(46.0569, 14.5058)?.slug, "slovenia"); // Ljubljana
+        assert.equal(alerts.resolveAlertSource(59.4370, 24.7536)?.slug, "estonia"); // Tallinn
+        assert.equal(alerts.resolveAlertSource(56.9496, 24.1052)?.slug, "latvia"); // Riga
+        assert.equal(alerts.resolveAlertSource(64.1466, -21.9426)?.slug, "iceland"); // Reykjavik
+        assert.equal(alerts.resolveAlertSource(50.4501, 30.5234)?.slug, "ukraine"); // Kyiv
+        assert.equal(alerts.resolveAlertSource(22.3193, 114.1694)?.id, "hko"); // Hong Kong
+    });
+
+    it("parses and ranks NWS, ECCC (EN/FR), GeoSphere (DE/EN), MET Norway, SMHI (polygon), MeteoAlarm (CAP polygon), and HKO alerts", () => {
+        const nowMs = Date.parse("2026-12-22T08:00:00Z");
+
+        // 1) NOAA/NWS (ranks Severe above Minor, ignores expired & Cancel)
+        const nwsAlert = alerts.parseNwsAlerts({
+            features: [
+                { properties: { status: "Actual", event: "Wind Advisory", severity: "Minor", expires: "2026-12-22T12:00:00Z" } },
+                { properties: { status: "Actual", event: "Flood Watch", severity: "Severe", expires: "2026-12-22T18:00:00Z" } },
+                { properties: { status: "Actual", event: "Expired Alert", severity: "Extreme", expires: "2026-12-22T07:00:00Z" } },
+                { properties: { status: "Actual", messageType: "Cancel", event: "Tornado Warning", severity: "Extreme", expires: "2026-12-22T12:00:00Z" } }
+            ]
+        }, nowMs);
+        assert.equal(nwsAlert.severity, "severe");
+        assert.equal(nwsAlert.eventEn, "Flood Watch");
+        assert.equal(nwsAlert.count, 2);
+
+        // 2) ECCC (GeoJSON polygon check + bilingual EN/FR + skips status_en === 'ended')
+        const ecccAlert = alerts.parseEcccAlerts({
+            features: [
+                {
+                    geometry: { type: "Polygon", coordinates: [[[-79.6, 43.5], [-79.2, 43.5], [-79.2, 43.8], [-79.6, 43.8], [-79.6, 43.5]]] },
+                    properties: {
+                        status_en: "active",
+                        alert_type: "warning",
+                        alert_name_en: "snowfall warning",
+                        alert_name_fr: "avertissement de neige",
+                        risk_colour_en: "orange",
+                        expiration_datetime: "2026-12-22T15:00:00Z"
+                    }
+                },
+                {
+                    geometry: { type: "Polygon", coordinates: [[[-79.6, 43.5], [-79.2, 43.5], [-79.2, 43.8], [-79.6, 43.8], [-79.6, 43.5]]] },
+                    properties: { status_en: "ended", alert_name_en: "old warning", expiration_datetime: "2026-12-22T15:00:00Z" }
+                }
+            ]
+        }, 43.65, -79.38, nowMs);
+        assert.equal(ecccAlert.severity, "severe");
+        assert.equal(ecccAlert.eventEn, "Snowfall Warning");
+        assert.equal(ecccAlert.eventByLang.fr, "Avertissement De Neige");
+        assert.equal(ecccAlert.count, 1);
+        assert.equal(alerts.parseEcccAlerts({ features: [{ geometry: { type: "Polygon", coordinates: [[[-79.6, 43.5], [-79.2, 43.5], [-79.2, 43.8], [-79.6, 43.8], [-79.6, 43.5]]] }, properties: { status_en: "active", alert_name_en: "snowfall warning", expiration_datetime: "2026-12-22T15:00:00Z" } }] }, 45.5, -73.5, nowMs), null);
+
+        // 3) GeoSphere Austria (wtype DE/EN & wlevel)
+        const geoAlert = alerts.parseGeoSphereAlerts({
+            properties: {
+                warnings: [
+                    { properties: { rawinfo: { wtype: 3, wlevel: 2, start: Math.floor(nowMs / 1000), end: Math.floor(nowMs / 1000) + 7200 } } }
+                ]
+            }
+        }, nowMs);
+        assert.equal(geoAlert.severity, "severe");
+        assert.equal(geoAlert.eventDe, "Schnee");
+        assert.equal(geoAlert.eventEn, "Snowfall");
+
+        // 4) MET Norway MetAlerts (skips green level 1)
+        const mnAlert = alerts.parseMetNoAlerts({
+            features: [
+                { properties: { status: "Actual", eventAwarenessName: "Gale", awareness_level: "3; orange; Severe" }, when: { interval: ["2026-12-22T06:00:00Z", "2026-12-22T18:00:00Z"] } },
+                { properties: { status: "Actual", eventAwarenessName: "Green", awareness_level: "1; green; Minor" }, when: { interval: ["2026-12-22T06:00:00Z", "2026-12-22T18:00:00Z"] } }
+            ]
+        }, nowMs);
+        assert.equal(mnAlert.severity, "severe");
+        assert.equal(mnAlert.eventEn, "Gale");
+        assert.equal(mnAlert.count, 1);
+
+        // 5) SMHI Sweden (skips MESSAGE, matches GeoJSON polygon, SV/EN)
+        const smhiAlert = alerts.parseSmhiAlerts([
+            {
+                event: { sv: "Risk för vattenbrist", en: "Risk for water shortage" },
+                warningAreas: [{ warningLevel: { code: "MESSAGE" }, area: { geometry: { type: "Polygon", coordinates: [[[17.5, 59.0], [18.5, 59.0], [18.5, 59.6], [17.5, 59.6], [17.5, 59.0]]] } } }]
+            },
+            {
+                event: { sv: "Snöfall", en: "Snowfall" },
+                warningAreas: [{ warningLevel: { code: "YELLOW" }, approximateEnd: "2026-12-22T18:00:00Z", area: { geometry: { type: "Polygon", coordinates: [[[17.5, 59.0], [18.5, 59.0], [18.5, 59.6], [17.5, 59.6], [17.5, 59.0]]] } } }]
+            }
+        ], 59.33, 18.07, nowMs);
+        assert.equal(smhiAlert.severity, "moderate");
+        assert.equal(smhiAlert.eventEn, "Snowfall");
+        assert.equal(smhiAlert.eventByLang.sv, "Snöfall");
+
+        // 6) MeteoAlarm Atom CAP polygon (lat,lon order!)
+        const maXml = `
+            <feed>
+                <entry>
+                    <cap:status>Actual</cap:status>
+                    <cap:event>Yellow Ice Warning</cap:event>
+                    <cap:severity>Moderate</cap:severity>
+                    <cap:onset>2026-12-22T06:00:00Z</cap:onset>
+                    <cap:expires>2026-12-22T16:00:00Z</cap:expires>
+                    <cap:polygon>51.3,-0.5 51.3,0.3 51.7,0.3 51.7,-0.5 51.3,-0.5</cap:polygon>
+                </entry>
+            </feed>`;
+        const maEntries = alerts.parseMeteoAlarmAtomEntries(maXml);
+        assert.equal(maEntries.length, 1);
+        const maLondon = alerts.matchMeteoAlarmEntries(maEntries, 51.5074, -0.1278, nowMs, "MeteoAlarm / Met Office");
+        assert.equal(maLondon.severity, "moderate");
+        assert.equal(maLondon.eventEn, "Yellow Ice Warning");
+        assert.equal(alerts.matchMeteoAlarmEntries(maEntries, 55.95, -3.19, nowMs), null, "Edinburgh must not match London CAP polygon");
+
+        // 7) Hong Kong Observatory
+        const hkoAlert = alerts.parseHkoAlerts({
+            WRAIN: { code: "WRAINR", type: "Red", name: "Rainstorm Warning Signal", actionCode: "ISSUE", issueTime: "2026-12-22T07:00:00+08:00" }
+        }, nowMs);
+        assert.equal(hkoAlert.severity, "severe");
+        assert.ok(hkoAlert.eventEn.includes("Red"));
     });
 });

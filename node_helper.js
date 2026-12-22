@@ -18,6 +18,7 @@ const {
     sanitizeHttpsUrl
 } = require("./providers/base.js");
 const { fetchOpenMeteoForecast } = require("./providers/openMeteo.js");
+const { fetchExternalAlert, resolveAlertSource } = require("./providers/alerts.js");
 const { resolveProvider, getProviderPublicMeta } = require("./providers/index.js");
 
 const LOG_LEVELS = { NONE: 0, ERROR: 1, INFO: 2, DEBUG: 3 };
@@ -936,7 +937,18 @@ module.exports = NodeHelper.create({
                 );
             }
 
-            const { activeProvider, shouldShow, analysis, precipType, activeAlert, radarPayload, openMeteoFailed } = result;
+            const { activeProvider, shouldShow, analysis, precipType, radarPayload, openMeteoFailed } = result;
+            let activeAlert = result.activeAlert || null;
+            const alertSource = resolveAlertSource(parsedLat, parsedLon);
+            if (!activeAlert && shouldShow && config.showAlerts !== false && alertSource) {
+                activeAlert = await fetchExternalAlert(parsedLat, parsedLon, nowMs, {
+                    metadataCache: this.metadataCache,
+                    log: logFn
+                });
+                if (!isCurrentRun()) {
+                    return;
+                }
+            }
             if (!openMeteoFailed && analysis && Array.isArray(analysis.rainTimeline)) {
                 state.lastGoodAnalysis = analysis;
             }
@@ -1031,7 +1043,7 @@ module.exports = NodeHelper.create({
             this.sendSocketNotification("SHOW_RADAR", {
                 instanceId: state.instanceId,
                 show: shouldShow,
-                providerMeta: getProviderPublicMeta(activeProvider, !activeProvider.nativePrecipitationData),
+                providerMeta: getProviderPublicMeta(activeProvider, !activeProvider.nativePrecipitationData, Boolean(alertSource)),
                 forecastHorizonMin,
                 precipType,
                 activeAlert,

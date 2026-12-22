@@ -580,4 +580,66 @@ describe("node_helper.js", () => {
         assert.equal(weatherCalls, 1, "DWD /weather must be cached across consecutive polls");
         assert.equal(alertCalls, 1, "DWD /alerts (even empty) must be cached across consecutive polls");
     });
+
+    it("attaches official NOAA/NWS severe weather alert badges for US locations in node_helper", async () => {
+        const nowMs = Math.floor(Date.now() / (15 * 60000)) * (15 * 60000);
+        let nwsCalls = 0;
+
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("open-meteo")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        minutely_15: {
+                            time: [0, 15, 30, 45].map(m => new Date(nowMs + m * 60000).toISOString().slice(0, 16)),
+                            precipitation: [0, 0, 0, 0],
+                            rain: [0, 0, 0, 0],
+                            snowfall: [0, 0, 0, 0],
+                            weather_code: [1, 1, 1, 1]
+                        }
+                    })
+                };
+            }
+            if (s.includes("api.weather.gov/alerts/active")) {
+                nwsCalls++;
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/geo+json" }),
+                    json: async () => ({
+                        features: [{
+                            properties: {
+                                status: "Actual",
+                                event: "Flood Watch",
+                                severity: "Severe",
+                                onset: new Date(nowMs).toISOString(),
+                                expires: new Date(nowMs + 4 * 3600000).toISOString()
+                            }
+                        }]
+                    })
+                };
+            }
+            throw new Error(`Unexpected URL: ${s}`);
+        };
+
+        const state = helper.getOrCreateInstance("nyc_alert");
+        state.config = {
+            instanceId: "nyc_alert",
+            lat: 40.7128,
+            lon: -74.0060,
+            provider: "auto",
+            displayMode: "chartOnly",
+            alwaysVisible: true,
+            showAlerts: true,
+            logLevel: "INFO"
+        };
+        await helper.checkWeather("nyc_alert");
+        await helper.checkWeather("nyc_alert");
+
+        assert.equal(nwsCalls, 1, "NOAA/NWS alerts must be cached for 10 min across consecutive polls");
+        const msg = notifications.find(n => n.notification === "SHOW_RADAR" && n.payload.instanceId === "nyc_alert");
+        assert.ok(msg);
+        assert.equal(msg.payload.providerMeta.supportsAlerts, true);
+        assert.equal(msg.payload.activeAlert.severity, "severe");
+        assert.equal(msg.payload.activeAlert.eventEn, "Flood Watch");
+    });
 });

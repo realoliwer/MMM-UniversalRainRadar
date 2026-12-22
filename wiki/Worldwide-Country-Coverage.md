@@ -4,6 +4,7 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 
 - Every automatic provider is **free**, requires **zero API keys**, and includes **animated map forecast/nowcast**.
 - All non-DWD providers are paired automatically with **Open-Meteo** for global 15-minute sparklines, countdowns, rain/snow/sleet/hail detection, Auto-Hide, and `chartOnly` mode.
+- Countries marked with **Alerts** in the Regional Notes column also display live official severe weather warning badges (`showAlerts: true`) via keyless exact-point or polygon feeds (see **[Providers & Coverage](Providers-and-Coverage.md#3-official-severe-weather-warning-badges-showalerts)**).
 - Full technical details (endpoints, protocols, forecast windows, rate limits, licenses) for every provider ID below are documented in **[Providers & Coverage](Providers-and-Coverage.md)**.
 
 ---
@@ -14,7 +15,7 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 |---|---|---|---|
 | **Albania** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Andorra** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **Austria** | `geosphere` | Open-Meteo / `dwd` → `librewxr` | Full 1 km GeoSphere Austria INCA nowcast (`-60..+120 min`); `dwd` selectable manually |
+| **Austria** | `geosphere` | Open-Meteo / `dwd` → `librewxr` | Full 1 km GeoSphere Austria INCA nowcast (`-60..+120 min`); `dwd` selectable manually · **Alerts:** GeoSphere Austria |
 | **Belarus** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Belgium** | `knmi` (west/core) / `dwd` (far east) | Open-Meteo / `dwd` → `librewxr` | Brussels, Antwerp, Ghent, Bruges → `knmi`; Eupen/East Ardennes (`> 6.0°E`) → `dwd` |
 | **Bosnia and Herzegovina** | `librewxr` | Open-Meteo / `metno-global` | — |
@@ -23,18 +24,18 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | **Cyprus** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Czechia (Czech Republic)** | `dwd` (west/central) / `geosphere` (south) / `librewxr` (far east) | Native (DWD) or Open-Meteo / `librewxr` | Prague, Plzeň, Ostrava-west → `dwd`; Brno/South Moravia → `geosphere` |
 | **Denmark** | `metno` | Open-Meteo / `dwd` → `librewxr` | Copenhagen, Aarhus, Odense, Aalborg → `metno` (full Nordic 5-min composite) |
-| **Estonia** | `librewxr` | Open-Meteo / `metno-global` | Excluded from `metno` auto-route (outside MET Norway radar mask) |
+| **Estonia** | `librewxr` | Open-Meteo / `metno-global` | Excluded from `metno` auto-route (outside MET Norway radar mask) · **Alerts:** MeteoAlarm |
 | **Finland** | `metno` | Open-Meteo / `librewxr` | Helsinki, Tampere, Turku, Oulu, Lapland → `metno` (5-min Nordic nowcast) |
 | **France** | `librewxr` (most) / `dwd` (east) | Open-Meteo / `metno-global` | Alsace/Lorraine (Strasbourg, Metz, Mulhouse) → `dwd`; Paris, Lyon, Marseille, rest → `librewxr` |
-| **Germany** | `dwd` | Native DWD (grid + weather + alerts) / `geosphere` or `librewxr` | 100% native 1 km 5-min DWD RV grid + official DWD severe weather warnings |
+| **Germany** | `dwd` | Native DWD (grid + weather + alerts) / `geosphere` or `librewxr` | 100% native 1 km 5-min DWD RV grid · **Alerts:** DWD (Bright Sky) |
 | **Greece** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Holy See (Vatican City)** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Hungary** | `geosphere` (west) / `librewxr` (central/east) | Open-Meteo / `librewxr` | Győr, Sopron, Szombathely (`≤ 17.70°E`) → `geosphere`; Budapest & east → `librewxr` |
-| **Iceland** | `librewxr` | Open-Meteo / `metno-global` | — |
+| **Iceland** | `librewxr` | Open-Meteo / `metno-global` | **Alerts:** MeteoAlarm (IMO) |
 | **Ireland** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Italy** | `librewxr` (most) / `geosphere` (far north) | Open-Meteo / `metno-global` | South Tyrol, Trentino, Friuli, Northern Veneto (`≥ 45.55°N`) → `geosphere`; Milan, Rome, Naples, rest → `librewxr` |
 | **Kosovo** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | — |
-| **Latvia** | `librewxr` | Open-Meteo / `metno-global` | Excluded from `metno` auto-route (outside MET Norway radar mask) |
+| **Latvia** | `librewxr` | Open-Meteo / `metno-global` | Excluded from `metno` auto-route (outside MET Norway radar mask) · **Alerts:** MeteoAlarm (LVĢMC) |
 | **Liechtenstein** | `dwd` (north) / `geosphere` (east/manual) | Native (DWD) or Open-Meteo | Covered by both `dwd` and `geosphere` |
 | **Lithuania** | `librewxr` | Open-Meteo / `metno-global` | Excluded from `metno` auto-route (outside MET Norway radar mask) |
 | **Luxembourg** | `dwd` (east/city) / `knmi` (west) | Native (DWD) or Open-Meteo | Luxembourg City (`6.13°E`) → `dwd`; western border (`≤ 6.0°E`) → `knmi` |
@@ -42,9 +43,9 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | **Moldova** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Monaco** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Montenegro** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **Netherlands** | `knmi` (west/central) / `dwd` (far east) | Open-Meteo / `dwd` → `librewxr` | Amsterdam, Rotterdam, Utrecht, Eindhoven → `knmi`; far east (`> 6.0°E`, Groningen/Enschede) → `dwd` |
+| **Netherlands** | `knmi` (west/central) / `dwd` (far east) | Open-Meteo / `dwd` → `librewxr` | Amsterdam, Rotterdam, Utrecht, Eindhoven → `knmi`; far east (`> 6.0°E`) → `dwd` · **Alerts:** MeteoAlarm (KNMI) |
 | **North Macedonia** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **Norway** | `metno` | Open-Meteo / `librewxr` | Oslo, Bergen, Trondheim, Tromsø → `metno` (5-min Nordic nowcast) |
+| **Norway** | `metno` | Open-Meteo / `librewxr` | Oslo, Bergen, Trondheim, Tromsø → `metno` (5-min Nordic nowcast) · **Alerts:** MET Norway MetAlerts |
 | **Poland** | `dwd` (west) / `librewxr` (central/east) | Native (DWD) or Open-Meteo | Szczecin, Poznań, Wrocław (western border) → `dwd`; Warsaw, Kraków, Gdańsk → `librewxr` |
 | **Portugal** | `librewxr` | Open-Meteo / `metno-global` | Mainland, Madeira, Azores |
 | **Romania** | `librewxr` | Open-Meteo / `metno-global` | — |
@@ -52,12 +53,12 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | **San Marino** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Serbia** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Slovakia** | `geosphere` (west) / `librewxr` (central/east) | Open-Meteo / `librewxr` | Bratislava & western Slovakia (`≤ 17.70°E`) → `geosphere`; Košice & central/east → `librewxr` |
-| **Slovenia** | `geosphere` | Open-Meteo / `dwd` → `librewxr` | 100% covered by GeoSphere Austria INCA 1 km nowcast (Ljubljana, Maribor, Koper) |
+| **Slovenia** | `geosphere` | Open-Meteo / `dwd` → `librewxr` | 100% covered by GeoSphere Austria INCA 1 km nowcast · **Alerts:** MeteoAlarm (ARSO) |
 | **Spain** | `librewxr` | Open-Meteo / `metno-global` | Mainland, Balearic Islands, Canary Islands |
-| **Sweden** | `metno` | Open-Meteo / `librewxr` | Stockholm, Gothenburg, Malmö, Umeå, Kiruna → `metno` (5-min Nordic nowcast) |
-| **Switzerland** | `dwd` | Native DWD / `geosphere` or `librewxr` | Zurich, Bern, Basel, Geneva, Lucerne → `dwd` (5-min); `geosphere` also available in eastern CH |
-| **Ukraine** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **United Kingdom** | `librewxr` | Open-Meteo / `metno-global` | England, Scotland, Wales, Northern Ireland (Met Office DataHub requires an API key) |
+| **Sweden** | `metno` | Open-Meteo / `librewxr` | Stockholm, Gothenburg, Malmö, Umeå, Kiruna → `metno` (5-min Nordic nowcast) · **Alerts:** SMHI |
+| **Switzerland** | `dwd` | Native DWD / `geosphere` or `librewxr` | Zurich, Bern, Basel, Geneva, Lucerne → `dwd` (5-min); `geosphere` in eastern CH · **Alerts:** MeteoAlarm (MeteoSwiss) |
+| **Ukraine** | `librewxr` | Open-Meteo / `metno-global` | **Alerts:** MeteoAlarm |
+| **United Kingdom** | `librewxr` | Open-Meteo / `metno-global` | England, Scotland, Wales, Northern Ireland (Met Office DataHub requires an API key) · **Alerts:** MeteoAlarm (Met Office) |
 | **Faroe Islands** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | — |
 
 ---
@@ -70,7 +71,7 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | **Bahamas** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Barbados** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Belize** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **Canada** | `eccc` | Open-Meteo / `librewxr` | Toronto, Ottawa, Montreal, Vancouver, Calgary, Halifax → `eccc` (auto rain/snow layers) |
+| **Canada** | `eccc` | Open-Meteo / `librewxr` | Toronto, Ottawa, Montreal, Vancouver, Calgary, Halifax → `eccc` (auto rain/snow layers) · **Alerts:** ECCC GeoMet (EN/FR) |
 | **Costa Rica** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Cuba** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Dominica** | `librewxr` | Open-Meteo / `metno-global` | — |
@@ -88,9 +89,9 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | **Saint Lucia** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Saint Vincent and the Grenadines** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Trinidad and Tobago** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **United States** | `iem` (CONUS) / `librewxr` (AK, HI, territories) | Open-Meteo / `librewxr` → `metno-global` | Lower 48 states → `iem` (NEXRAD + HRRR 15-min forecast); Alaska, Hawaii, Puerto Rico → `librewxr` |
+| **United States** | `iem` (CONUS) / `librewxr` (AK, HI, territories) | Open-Meteo / `librewxr` → `metno-global` | Lower 48 → `iem` (NEXRAD + HRRR); Alaska, Hawaii → `librewxr` · **Alerts:** NOAA/NWS (all 50 states + territories) |
 | **Greenland** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | — |
-| **Puerto Rico** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | — |
+| **Puerto Rico** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | **Alerts:** NOAA/NWS |
 
 ---
 
@@ -164,7 +165,7 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | **Uzbekistan** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Vietnam** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Yemen** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **Hong Kong** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | — |
+| **Hong Kong** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | **Alerts:** Hong Kong Observatory (HKO) |
 | **Macau** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Taiwan** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | Northern tip overlaps `jma` manual box |
 

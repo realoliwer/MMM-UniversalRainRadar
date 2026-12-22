@@ -101,7 +101,7 @@ function resolveProvider(config, lat, lon) {
     return { provider: librewxr, fallbackProvider: metnoGlobal, errorCode: null, requestedId: "auto" };
 }
 
-function getProviderPublicMeta(provider, usesOpenMeteo) {
+function getProviderPublicMeta(provider, usesOpenMeteo, hasExternalAlerts = false) {
     if (!provider) return null;
     return {
         id: provider.id,
@@ -110,7 +110,7 @@ function getProviderPublicMeta(provider, usesOpenMeteo) {
         attributionUrl: provider.attributionUrl || null,
         renderMode: provider.renderMode,
         supportsForecast: Boolean(provider.supportsForecast),
-        supportsAlerts: Boolean(provider.supportsAlerts),
+        supportsAlerts: Boolean(provider.supportsAlerts || hasExternalAlerts),
         usesOpenMeteo: Boolean(usesOpenMeteo),
         maxZoom: provider.maxZoom || 18,
         legendGradient: provider.legendGradient || null

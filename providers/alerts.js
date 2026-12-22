@@ -1,0 +1,695 @@
+"use strict";
+
+const {
+    fetchSafeJson,
+    fetchSafeText,
+    isInsideCanada,
+    isInsideUsConus
+} = require("./base.js");
+
+const ALERTS_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_ALERT_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_ALERT_XML_BYTES = 1024 * 1024;
+const ALERT_SEVERITY_RANK = { minor: 1, moderate: 2, severe: 3, extreme: 4 };
+
+const GEOSPHERE_WTYPE_LABELS = {
+    1: { de: "Sturm", en: "Wind / Gale" },
+    2: { de: "Regen", en: "Heavy Rain" },
+    3: { de: "Schnee", en: "Snowfall" },
+    4: { de: "Glatteis", en: "Glaze / Ice" },
+    5: { de: "Gewitter", en: "Thunderstorm" },
+    6: { de: "Hitze", en: "Heat" },
+    7: { de: "Kälte", en: "Extreme Cold" }
+};
+
+function cleanAlertText(text, maxLen = 64) {
+    if (typeof text !== "string") return "";
+    return text
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, "\"")
+        .replace(/&#39;|&apos;/g, "'")
+        .replace(/[\x00-\x1f\x7f]+/g, " ") // eslint-disable-line no-control-regex
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, maxLen);
+}
+
+function titleCaseIfLower(text) {
+    if (!text) return "";
+    if (text === text.toLowerCase()) {
+        return text.replace(/(^|\s)\S/g, (ch) => ch.toUpperCase());
+    }
+    return text;
+}
+
+function normalizeSeverity(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "extreme" || s === "red" || s === "4" || s.includes("red") || s.includes("extreme")) return "extreme";
+    if (s === "severe" || s === "orange" || s === "amber" || s === "3" || s.includes("orange") || s.includes("severe")) return "severe";
+    if (s === "moderate" || s === "yellow" || s === "2" || s.includes("yellow") || s.includes("moderate")) return "moderate";
+    return "minor";
+}
+
+function rankAlertCandidates(candidates) {
+    if (!Array.isArray(candidates) || candidates.length === 0) return null;
+    candidates.sort((a, b) => (b.rank - a.rank) || (a.onsetMs - b.onsetMs));
+    const top = candidates[0];
+    const eventEn = cleanAlertText(top.eventEn || top.eventDe || "");
+    const eventDe = cleanAlertText(top.eventDe || top.eventEn || "");
+    if (!eventEn && !eventDe) return null;
+
+    const out = {
+        severity: Object.prototype.hasOwnProperty.call(ALERT_SEVERITY_RANK, top.severity) ? top.severity : "minor",
+        eventDe,
+        eventEn,
+        source: top.source || null,
+        onset: typeof top.onset === "string" ? top.onset : null,
+        expires: typeof top.expires === "string" ? top.expires : null,
+        count: candidates.length
+    };
+    if (top.eventByLang && typeof top.eventByLang === "object") {
+        const cleaned = {};
+        for (const [k, v] of Object.entries(top.eventByLang)) {
+            const c = cleanAlertText(v);
+            if (c) cleaned[k] = c;
+        }
+        if (Object.keys(cleaned).length > 0) {
+            out.eventByLang = cleaned;
+        }
+    }
+    return out;
+}
+
+/**
+ * Ray-casting point-in-ring test. Ring is array of [lon, lat] pairs.
+ */
+function pointInRing(lon, lat, ring) {
+    if (!Array.isArray(ring) || ring.length < 3) return false;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < ring.length; i++) {
+        const pt = ring[i];
+        if (!Array.isArray(pt) || pt.length < 2) continue;
+        const x = Number(pt[0]);
+        const y = Number(pt[1]);
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+    }
+    if (lon < minX || lon > maxX || lat < minY || lat > maxY) return false;
+
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const xi = Number(ring[i]?.[0]);
+        const yi = Number(ring[i]?.[1]);
+        const xj = Number(ring[j]?.[0]);
+        const yj = Number(ring[j]?.[1]);
+        if (!Number.isFinite(xi) || !Number.isFinite(yi) || !Number.isFinite(xj) || !Number.isFinite(yj)) continue;
+        const intersects = ((yi > lat) !== (yj > lat))
+            && (lon < ((xj - xi) * (lat - yi)) / ((yj - yi) || 1e-12) + xi);
+        if (intersects) inside = !inside;
+    }
+    return inside;
+}
+
+function pointInGeoJsonPolygon(lon, lat, rings) {
+    if (!Array.isArray(rings) || rings.length === 0) return false;
+    if (!pointInRing(lon, lat, rings[0])) return false;
+    for (let h = 1; h < rings.length; h++) {
+        if (pointInRing(lon, lat, rings[h])) return false;
+    }
+    return true;
+}
+
+function pointInGeoJsonGeometry(lon, lat, geometry) {
+    if (!geometry || typeof geometry !== "object") return false;
+    if (geometry.type === "Polygon") {
+        return pointInGeoJsonPolygon(lon, lat, geometry.coordinates);
+    }
+    if (geometry.type === "MultiPolygon" && Array.isArray(geometry.coordinates)) {
+        for (let i = 0; i < geometry.coordinates.length; i++) {
+            if (pointInGeoJsonPolygon(lon, lat, geometry.coordinates[i])) return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Parses an OASIS CAP 1.2 <cap:polygon> string ("lat1,lon1 lat2,lon2 ...") into [lon, lat] pairs.
+ */
+function parseCapPolygon(polyStr) {
+    if (typeof polyStr !== "string" || polyStr.trim().length === 0) return [];
+    const tokens = polyStr.trim().split(/\s+/);
+    const ring = [];
+    for (let i = 0; i < tokens.length; i++) {
+        const parts = tokens[i].split(",");
+        if (parts.length !== 2) continue;
+        const lat = Number(parts[0]);
+        const lon = Number(parts[1]);
+        if (Number.isFinite(lat) && Number.isFinite(lon)) {
+            ring.push([lon, lat]);
+        }
+    }
+    return ring;
+}
+
+// --- Geographic routing helpers for official keyless alert feeds ---
+
+function isInsideUsAlertCoverage(lat, lon) {
+    if (isInsideUsConus(lat, lon)) return true;
+    // Alaska (including Aleutian chain)
+    if (lat >= 51.0 && lat <= 71.6 && (lon <= -130.0 || lon >= 172.0)) return true;
+    // Hawaii
+    if (lat >= 18.8 && lat <= 22.4 && lon >= -160.5 && lon <= -154.7) return true;
+    // Puerto Rico & US Virgin Islands
+    if (lat >= 17.6 && lat <= 18.6 && lon >= -67.4 && lon <= -64.5) return true;
+    // Guam & Northern Mariana Islands
+    if (lat >= 13.2 && lat <= 15.3 && lon >= 144.6 && lon <= 145.9) return true;
+    return false;
+}
+
+function isInsideAustria(lat, lon) {
+    if (lat < 46.37 || lat > 49.02 || lon < 9.53 || lon > 17.16) return false;
+    // Northern border separating Austria from Bavaria (Germany) & Czechia
+    if (lon <= 10.15) return lat <= 47.52;
+    if (lon <= 12.15) return lat <= 47.45;
+    if (lon <= 13.05) return lat <= 47.82;
+    if (lon <= 13.85) return lat <= 48.52;
+    // Southern & eastern borders separating Austria from South Tyrol (Italy), Slovenia, and Bratislava (Slovakia)
+    if (lon < 12.2 && lat < 46.85) return false;
+    if (lon >= 13.7 && lat < 46.50) return false;
+    if (lat > 48.05 && lon > 16.98) return false;
+    return true;
+}
+
+function isInsideSwitzerland(lat, lon) {
+    if (lat < 45.82 || lat > 47.81 || lon < 5.95 || lon > 10.49) return false;
+    if (isInsideAustria(lat, lon)) return false;
+    // Exclude Lake Constance / Baden-Wuerttemberg northern corners (Freiburg, Konstanz, Stuttgart)
+    if (lon < 7.5 && lat > 47.56) return false;
+    if (lon >= 7.5 && lon < 9.0 && lat > 47.70) return false;
+    if (lon >= 9.0 && lat > 47.58) return false;
+    return true;
+}
+
+function isInsideNetherlands(lat, lon) {
+    if (lat < 50.75 || lat > 53.55 || lon < 3.35 || lon > 7.23) return false;
+    // Exclude Belgium (south) and German Lower Saxony / NRW (east)
+    if (lon < 5.0 && lat < 51.35) return false;
+    if (lon >= 5.0 && lon < 5.6 && lat < 51.15) return false;
+    if (lon > 6.15 && lat < 51.85) return false;
+    if (lon > 7.08 && lat < 52.7) return false;
+    return true;
+}
+
+function isInsideUnitedKingdom(lat, lon) {
+    if (lat < 49.85 || lat > 60.9 || lon < -8.2 || lon > 1.8) return false;
+    // Exclude Republic of Ireland (keep Northern Ireland: ~54.0..55.3N, -8.15..-5.4E)
+    if (lon < -5.4 && lat < 54.05) return false;
+    if (lon < -5.4 && lat > 55.35 && lat < 55.6) return false;
+    return true;
+}
+
+function isInsideNorway(lat, lon) {
+    if (lat >= 74.0 && lat <= 81.0 && lon >= 10.0 && lon <= 34.0) return true; // Svalbard
+    if (lat < 57.95 || lat > 71.25 || lon < 4.5 || lon > 31.2) return false;
+    // Piecewise Norway-Sweden border
+    if (lat < 59.0) return lon < 11.45;
+    if (lat < 61.5) return lon < 12.2;
+    if (lat < 64.5) return lon < 13.8;
+    if (lat < 67.5) return lon < 15.8;
+    if (lat < 68.8) return lon < 18.2;
+    return true;
+}
+
+function isInsideSweden(lat, lon) {
+    if (lat < 55.33 || lat > 69.06 || lon < 10.95 || lon > 24.18) return false;
+    if (isInsideNorway(lat, lon)) return false;
+    // Exclude Denmark (Copenhagen / Zealand / Bornholm)
+    if (lat < 56.1 && lon < 12.68) return false;
+    // Exclude Finland east of the Gulf of Bothnia / Torne River
+    if (lat < 63.5 && lon > 19.3) return false;
+    if (lat >= 63.5 && lat < 65.5 && lon > 21.8) return false;
+    return true;
+}
+
+function isInsideSlovenia(lat, lon) {
+    if (lat < 45.42 || lat > 46.88 || lon < 13.38 || lon > 16.61) return false;
+    if (isInsideAustria(lat, lon)) return false;
+    return true;
+}
+
+function isInsideEstonia(lat, lon) {
+    return lat >= 57.51 && lat <= 59.72 && lon >= 21.75 && lon <= 28.21;
+}
+
+function isInsideLatvia(lat, lon) {
+    return lat >= 55.67 && lat <= 58.09 && lon >= 20.97 && lon <= 28.24 && !isInsideEstonia(lat, lon);
+}
+
+function isInsideIceland(lat, lon) {
+    return lat >= 63.3 && lat <= 66.6 && lon >= -24.6 && lon <= -13.4;
+}
+
+function isInsideUkraine(lat, lon) {
+    return lat >= 44.38 && lat <= 52.38 && lon >= 22.14 && lon <= 40.23;
+}
+
+function isInsideHongKong(lat, lon) {
+    return lat >= 22.15 && lat <= 22.56 && lon >= 113.83 && lon <= 114.42;
+}
+
+/**
+ * Resolves the official keyless weather alert source covering (lat, lon), or null if none.
+ * Note: Germany is handled natively by DWD / Bright Sky inside providers/dwd.js.
+ */
+function resolveAlertSource(lat, lon) {
+    if (isInsideUsAlertCoverage(lat, lon)) return { id: "nws", name: "NOAA/NWS" };
+    if (isInsideCanada(lat, lon)) return { id: "eccc", name: "ECCC" };
+    if (isInsideAustria(lat, lon)) return { id: "geosphere", name: "GeoSphere Austria" };
+    if (isInsideSwitzerland(lat, lon)) return { id: "meteoalarm", slug: "switzerland", name: "MeteoAlarm / MeteoSwiss" };
+    if (isInsideNetherlands(lat, lon)) return { id: "meteoalarm", slug: "netherlands", name: "MeteoAlarm / KNMI" };
+    if (isInsideUnitedKingdom(lat, lon)) return { id: "meteoalarm", slug: "united-kingdom", name: "MeteoAlarm / Met Office" };
+    if (isInsideNorway(lat, lon)) return { id: "metno", name: "MET Norway" };
+    if (isInsideSweden(lat, lon)) return { id: "smhi", name: "SMHI" };
+    if (isInsideSlovenia(lat, lon)) return { id: "meteoalarm", slug: "slovenia", name: "MeteoAlarm / ARSO" };
+    if (isInsideEstonia(lat, lon)) return { id: "meteoalarm", slug: "estonia", name: "MeteoAlarm / Estonia" };
+    if (isInsideLatvia(lat, lon)) return { id: "meteoalarm", slug: "latvia", name: "MeteoAlarm / LVĢMC" };
+    if (isInsideIceland(lat, lon)) return { id: "meteoalarm", slug: "iceland", name: "MeteoAlarm / IMO" };
+    if (isInsideUkraine(lat, lon)) return { id: "meteoalarm", slug: "ukraine", name: "MeteoAlarm / Ukraine" };
+    if (isInsideHongKong(lat, lon)) return { id: "hko", name: "HKO" };
+    return null;
+}
+
+// --- Per-source parsers & fetchers ---
+
+function parseNwsAlerts(data, nowMs) {
+    const features = Array.isArray(data?.features) ? data.features : [];
+    const active = [];
+    for (const feat of features) {
+        const props = feat?.properties;
+        if (!props || typeof props !== "object") continue;
+        if (typeof props.status === "string" && props.status.toLowerCase() !== "actual") continue;
+        if (typeof props.messageType === "string" && props.messageType.toLowerCase() === "cancel") continue;
+        const endIso = props.ends || props.expires || null;
+        const endMs = endIso ? Date.parse(endIso) : NaN;
+        if (Number.isFinite(endMs) && endMs <= nowMs) continue;
+
+        const event = cleanAlertText(props.event);
+        if (!event) continue;
+        const severity = normalizeSeverity(props.severity);
+        const onsetMs = props.onset ? Date.parse(props.onset) : nowMs;
+        active.push({
+            severity,
+            rank: ALERT_SEVERITY_RANK[severity] || 1,
+            onsetMs: Number.isFinite(onsetMs) ? onsetMs : nowMs,
+            eventEn: event,
+            eventDe: event,
+            source: "NOAA/NWS",
+            onset: typeof props.onset === "string" ? props.onset : null,
+            expires: typeof endIso === "string" ? endIso : null
+        });
+    }
+    return rankAlertCandidates(active);
+}
+
+function parseEcccAlerts(data, lat, lon, nowMs) {
+    const features = Array.isArray(data?.features) ? data.features : [];
+    const active = [];
+    for (const feat of features) {
+        const props = feat?.properties;
+        if (!props || typeof props !== "object") continue;
+        if (typeof props.status_en === "string" && props.status_en.toLowerCase() === "ended") continue;
+        const endIso = props.event_end_datetime || props.expiration_datetime || null;
+        const endMs = endIso ? Date.parse(endIso) : NaN;
+        if (Number.isFinite(endMs) && endMs <= nowMs) continue;
+        if (feat.geometry && !pointInGeoJsonGeometry(lon, lat, feat.geometry)) continue;
+
+        const enRaw = props.alert_name_en || props.alert_short_name_en || "";
+        const frRaw = props.alert_name_fr || props.alert_short_name_fr || "";
+        const eventEn = titleCaseIfLower(cleanAlertText(enRaw));
+        const eventFr = titleCaseIfLower(cleanAlertText(frRaw));
+        if (!eventEn && !eventFr) continue;
+
+        let severity = "minor";
+        if (props.risk_colour_en) {
+            severity = normalizeSeverity(props.risk_colour_en);
+        } else {
+            const alertType = String(props.alert_type || "").toLowerCase();
+            if (alertType === "warning") severity = "severe";
+            else if (alertType === "watch") severity = "moderate";
+        }
+        const onsetIso = props.validity_datetime || props.publication_datetime || null;
+        const onsetMs = onsetIso ? Date.parse(onsetIso) : nowMs;
+        active.push({
+            severity,
+            rank: ALERT_SEVERITY_RANK[severity] || 1,
+            onsetMs: Number.isFinite(onsetMs) ? onsetMs : nowMs,
+            eventEn: eventEn || eventFr,
+            eventDe: eventEn || eventFr,
+            eventByLang: {
+                en: eventEn || eventFr,
+                fr: eventFr || eventEn
+            },
+            source: "ECCC",
+            onset: typeof onsetIso === "string" ? onsetIso : null,
+            expires: typeof endIso === "string" ? endIso : null
+        });
+    }
+    return rankAlertCandidates(active);
+}
+
+function parseGeoSphereAlerts(data, nowMs) {
+    const warnings = Array.isArray(data?.properties?.warnings) ? data.properties.warnings : [];
+    const active = [];
+    for (const item of warnings) {
+        const props = item?.properties || item;
+        if (!props || typeof props !== "object") continue;
+        const raw = props.rawinfo || {};
+        const endEpochSec = Number(raw.end);
+        const endMs = Number.isFinite(endEpochSec) && endEpochSec > 0 ? endEpochSec * 1000 : NaN;
+        if (Number.isFinite(endMs) && endMs <= nowMs) continue;
+        const startEpochSec = Number(raw.start);
+        const onsetMs = Number.isFinite(startEpochSec) && startEpochSec > 0 ? startEpochSec * 1000 : nowMs;
+
+        const wtype = Number(raw.wtype ?? props.warntypid);
+        const labels = GEOSPHERE_WTYPE_LABELS[wtype] || null;
+        const fallbackTitle = cleanAlertText(props.name || props.text || "");
+        const eventDe = labels?.de || fallbackTitle;
+        const eventEn = labels?.en || fallbackTitle;
+        if (!eventDe && !eventEn) continue;
+
+        const wlevel = Number(raw.wlevel ?? props.warnstufeid);
+        const severity = wlevel >= 3 ? "extreme" : (wlevel === 2 ? "severe" : (wlevel === 1 ? "moderate" : "minor"));
+        active.push({
+            severity,
+            rank: ALERT_SEVERITY_RANK[severity] || 1,
+            onsetMs,
+            eventDe,
+            eventEn,
+            source: "GeoSphere Austria",
+            onset: Number.isFinite(onsetMs) ? new Date(onsetMs).toISOString() : null,
+            expires: Number.isFinite(endMs) ? new Date(endMs).toISOString() : null
+        });
+    }
+    return rankAlertCandidates(active);
+}
+
+function parseMetNoAlerts(data, nowMs) {
+    const features = Array.isArray(data?.features) ? data.features : [];
+    const active = [];
+    for (const feat of features) {
+        const props = feat?.properties;
+        if (!props || typeof props !== "object") continue;
+        if (typeof props.status === "string" && props.status.toLowerCase() !== "actual") continue;
+        const interval = Array.isArray(feat?.when?.interval) ? feat.when.interval : [];
+        const onsetIso = typeof interval[0] === "string" ? interval[0] : null;
+        const endIso = typeof interval[1] === "string" ? interval[1] : null;
+        const endMs = endIso ? Date.parse(endIso) : NaN;
+        if (Number.isFinite(endMs) && endMs <= nowMs) continue;
+
+        const awarenessRaw = String(props.awareness_level || "").toLowerCase();
+        if (awarenessRaw.startsWith("1;") || awarenessRaw.includes("green")) continue;
+        const severity = normalizeSeverity(awarenessRaw || props.severity);
+        const eventLabel = titleCaseIfLower(cleanAlertText(props.eventAwarenessName || props.event || ""));
+        if (!eventLabel) continue;
+        const onsetMs = onsetIso ? Date.parse(onsetIso) : nowMs;
+        active.push({
+            severity,
+            rank: ALERT_SEVERITY_RANK[severity] || 1,
+            onsetMs: Number.isFinite(onsetMs) ? onsetMs : nowMs,
+            eventEn: eventLabel,
+            eventDe: eventLabel,
+            source: "MET Norway",
+            onset: onsetIso,
+            expires: endIso
+        });
+    }
+    return rankAlertCandidates(active);
+}
+
+function parseSmhiAlerts(data, lat, lon, nowMs) {
+    const items = Array.isArray(data) ? data : [];
+    const active = [];
+    for (const warning of items) {
+        if (!warning || typeof warning !== "object") continue;
+        const areas = Array.isArray(warning.warningAreas) ? warning.warningAreas : [];
+        for (const area of areas) {
+            if (!area || typeof area !== "object") continue;
+            const levelCode = String(area?.warningLevel?.code || "").toUpperCase();
+            // Skip low-priority multi-month hydrological/informational "MESSAGE" notices
+            if (!levelCode || levelCode === "MESSAGE") continue;
+            const endIso = area.approximateEnd || null;
+            const endMs = endIso ? Date.parse(endIso) : NaN;
+            if (Number.isFinite(endMs) && endMs <= nowMs) continue;
+            if (!pointInGeoJsonGeometry(lon, lat, area?.area?.geometry)) continue;
+
+            const eventEn = cleanAlertText(warning?.event?.en || area?.eventDescription?.en || "");
+            const eventSv = cleanAlertText(warning?.event?.sv || area?.eventDescription?.sv || "");
+            if (!eventEn && !eventSv) continue;
+            const severity = normalizeSeverity(levelCode);
+            const onsetIso = area.approximateStart || area.published || null;
+            const onsetMs = onsetIso ? Date.parse(onsetIso) : nowMs;
+            active.push({
+                severity,
+                rank: ALERT_SEVERITY_RANK[severity] || 1,
+                onsetMs: Number.isFinite(onsetMs) ? onsetMs : nowMs,
+                eventEn: eventEn || eventSv,
+                eventDe: eventEn || eventSv,
+                eventByLang: {
+                    en: eventEn || eventSv,
+                    sv: eventSv || eventEn
+                },
+                source: "SMHI",
+                onset: typeof onsetIso === "string" ? onsetIso : null,
+                expires: typeof endIso === "string" ? endIso : null
+            });
+        }
+    }
+    return rankAlertCandidates(active);
+}
+
+function parseMeteoAlarmAtomEntries(xml) {
+    if (typeof xml !== "string" || xml.length === 0) return [];
+    const entries = [];
+    const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+    const tagVal = (block, tag) => {
+        const m = block.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"));
+        return m ? cleanAlertText(m[1], 128) : "";
+    };
+
+    let match;
+    while ((match = entryRe.exec(xml)) !== null) {
+        const block = match[1];
+        const status = tagVal(block, "cap:status").toLowerCase();
+        if (status && status !== "actual") continue;
+        const msgType = tagVal(block, "cap:message_type").toLowerCase();
+        if (msgType === "cancel") continue;
+
+        const polygons = [];
+        const polyRe = /<cap:polygon\b[^>]*>([\s\S]*?)<\/cap:polygon>/gi;
+        let pMatch;
+        while ((pMatch = polyRe.exec(block)) !== null) {
+            const ring = parseCapPolygon(pMatch[1]);
+            if (ring.length >= 3) polygons.push(ring);
+        }
+        if (polygons.length === 0) continue;
+
+        const event = cleanAlertText(tagVal(block, "cap:event") || tagVal(block, "title"), 64);
+        if (!event) continue;
+        const severity = normalizeSeverity(tagVal(block, "cap:severity") || event);
+        const onset = tagVal(block, "cap:onset") || tagVal(block, "cap:sent") || null;
+        const expires = tagVal(block, "cap:expires") || null;
+        entries.push({
+            event,
+            severity,
+            rank: ALERT_SEVERITY_RANK[severity] || 1,
+            onset,
+            expires,
+            polygons
+        });
+    }
+    return entries;
+}
+
+function matchMeteoAlarmEntries(entries, lat, lon, nowMs, sourceName = "MeteoAlarm") {
+    if (!Array.isArray(entries) || entries.length === 0) return null;
+    const active = [];
+    for (const item of entries) {
+        const endMs = item.expires ? Date.parse(item.expires) : NaN;
+        if (Number.isFinite(endMs) && endMs <= nowMs) continue;
+        if (!item.polygons.some(ring => pointInRing(lon, lat, ring))) continue;
+        const onsetMs = item.onset ? Date.parse(item.onset) : nowMs;
+        active.push({
+            severity: item.severity,
+            rank: item.rank,
+            onsetMs: Number.isFinite(onsetMs) ? onsetMs : nowMs,
+            eventEn: item.event,
+            eventDe: item.event,
+            source: sourceName,
+            onset: item.onset,
+            expires: item.expires
+        });
+    }
+    return rankAlertCandidates(active);
+}
+
+function parseHkoAlerts(data, nowMs) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    const active = [];
+    for (const item of Object.values(data)) {
+        if (!item || typeof item !== "object") continue;
+        const action = String(item.actionCode || "").toUpperCase();
+        if (action === "CANCEL") continue;
+        const name = cleanAlertText(item.type ? `${item.type} (${item.name || ""})` : (item.name || ""));
+        if (!name) continue;
+        const sig = `${item.code || ""} ${item.type || ""}`.toUpperCase();
+        let severity = "moderate";
+        if (sig.includes("WRAINB") || sig.includes("BLACK") || /\b(?:TC|T)(?:8|9|10)\b/.test(sig) || /NO\.\s*(?:8|9|10)\b/.test(sig)) {
+            severity = "extreme";
+        } else if (sig.includes("WRAINR") || sig.includes("RED") || /\b(?:TC|T)3\b/.test(sig) || /NO\.\s*3\b/.test(sig)) {
+            severity = "severe";
+        } else if (sig.includes("WTS") || sig.includes("WFIREY")) {
+            severity = "minor";
+        }
+        const onsetMs = item.issueTime ? Date.parse(item.issueTime) : nowMs;
+        active.push({
+            severity,
+            rank: ALERT_SEVERITY_RANK[severity] || 1,
+            onsetMs: Number.isFinite(onsetMs) ? onsetMs : nowMs,
+            eventEn: name,
+            eventDe: name,
+            source: "HKO",
+            onset: typeof item.issueTime === "string" ? item.issueTime : null,
+            expires: null
+        });
+    }
+    return rankAlertCandidates(active);
+}
+
+async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, log = () => {} } = {}) {
+    const source = resolveAlertSource(lat, lon);
+    if (!source) return null;
+
+    const rLat = (Math.round(Number(lat) * 50) / 50).toFixed(2);
+    const rLon = (Math.round(Number(lon) * 50) / 50).toFixed(2);
+    const getOrFetch = async (key, fetcher) => {
+        if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+            return metadataCache.getOrFetch(key, ALERTS_CACHE_TTL_MS, fetcher, nowMs);
+        }
+        return fetcher();
+    };
+
+    const checkExpiry = (alert) => {
+        if (!alert) return null;
+        if (alert.expires) {
+            const expMs = Date.parse(alert.expires);
+            if (Number.isFinite(expMs) && expMs <= nowMs) return null;
+        }
+        return alert;
+    };
+
+    try {
+        if (source.id === "nws") {
+            const cacheKey = `alerts:nws:${rLat},${rLon}`;
+            const res = await getOrFetch(cacheKey, async () => {
+                const url = `https://api.weather.gov/alerts/active?point=${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`;
+                log("DEBUG", `[Alerts/NWS] URL: ${url}`);
+                const data = await fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "NOAA/NWS Alerts API");
+                return { alert: parseNwsAlerts(data, nowMs) };
+            });
+            return checkExpiry(res?.alert || null);
+        }
+
+        if (source.id === "eccc") {
+            const cacheKey = `alerts:eccc:${rLat},${rLon}`;
+            const res = await getOrFetch(cacheKey, async () => {
+                const d = 0.02;
+                const bbox = `${(lon - d).toFixed(4)},${(lat - d).toFixed(4)},${(lon + d).toFixed(4)},${(lat + d).toFixed(4)}`;
+                const url = `https://api.weather.gc.ca/collections/weather-alerts/items?bbox=${encodeURIComponent(bbox)}&f=json&limit=20`;
+                log("DEBUG", `[Alerts/ECCC] URL: ${url}`);
+                const data = await fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "ECCC Alerts API");
+                return { alert: parseEcccAlerts(data, lat, lon, nowMs) };
+            });
+            return checkExpiry(res?.alert || null);
+        }
+
+        if (source.id === "geosphere") {
+            const cacheKey = `alerts:geosphere:${rLat},${rLon}`;
+            const res = await getOrFetch(cacheKey, async () => {
+                const url = `https://warnungen.zamg.at/wsapp/api/getWarningsForCoords?lon=${Number(lon).toFixed(4)}&lat=${Number(lat).toFixed(4)}&lang=en`;
+                log("DEBUG", `[Alerts/GeoSphere] URL: ${url}`);
+                const data = await fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "GeoSphere Warnings API");
+                return { alert: parseGeoSphereAlerts(data, nowMs) };
+            });
+            return checkExpiry(res?.alert || null);
+        }
+
+        if (source.id === "metno") {
+            const cacheKey = `alerts:metno:${rLat},${rLon}`;
+            const res = await getOrFetch(cacheKey, async () => {
+                const url = `https://api.met.no/weatherapi/metalerts/2.0/current.json?lat=${Number(lat).toFixed(4)}&lon=${Number(lon).toFixed(4)}&lang=en`;
+                log("DEBUG", `[Alerts/METNo] URL: ${url}`);
+                const data = await fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "MET Norway MetAlerts API");
+                return { alert: parseMetNoAlerts(data, nowMs) };
+            });
+            return checkExpiry(res?.alert || null);
+        }
+
+        if (source.id === "smhi") {
+            const feed = await getOrFetch("alerts:smhi:country", async () => {
+                const url = "https://opendata-download-warnings.smhi.se/ibww/api/version/1/warning.json";
+                log("DEBUG", `[Alerts/SMHI] URL: ${url}`);
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "SMHI Warnings API");
+            });
+            return parseSmhiAlerts(feed, lat, lon, nowMs);
+        }
+
+        if (source.id === "meteoalarm" && source.slug) {
+            const entries = await getOrFetch(`alerts:ma:${source.slug}`, async () => {
+                const url = `https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-${source.slug}`;
+                log("DEBUG", `[Alerts/MeteoAlarm] URL: ${url}`);
+                const xml = await fetchSafeText(url, MAX_ALERT_XML_BYTES, `MeteoAlarm (${source.slug})`);
+                return parseMeteoAlarmAtomEntries(xml);
+            });
+            return matchMeteoAlarmEntries(entries, lat, lon, nowMs, source.name);
+        }
+
+        if (source.id === "hko") {
+            const data = await getOrFetch("alerts:hko:warnsum", async () => {
+                const url = "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warnsum&lang=en";
+                log("DEBUG", `[Alerts/HKO] URL: ${url}`);
+                return fetchSafeJson(url, 256 * 1024, "HKO Warnings API");
+            });
+            return parseHkoAlerts(data, nowMs);
+        }
+    } catch (error) {
+        const level = typeof error?.message === "string" && error.message.includes("status 404") ? "DEBUG" : "INFO";
+        log(level, `[Alerts/${source.id}] Alert lookup failed (${error.message}).`);
+        return null;
+    }
+
+    return null;
+}
+
+module.exports = {
+    ALERTS_CACHE_TTL_MS,
+    resolveAlertSource,
+    pointInRing,
+    pointInGeoJsonGeometry,
+    parseCapPolygon,
+    parseNwsAlerts,
+    parseEcccAlerts,
+    parseGeoSphereAlerts,
+    parseMetNoAlerts,
+    parseSmhiAlerts,
+    parseMeteoAlarmAtomEntries,
+    matchMeteoAlarmEntries,
+    parseHkoAlerts,
+    fetchExternalAlert
+};

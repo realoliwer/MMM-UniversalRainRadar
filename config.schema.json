@@ -264,7 +264,7 @@
     "showAlerts": {
       "type": "boolean",
       "title": "Show Weather Alerts",
-      "description": "Display a compact color-coded badge when an official weather warning is active (supported by DWD / Bright Sky).",
+      "description": "Display a compact color-coded badge when an official weather warning is active for your coordinates (Germany/DWD, USA/NOAA-NWS, Canada/ECCC, Austria/GeoSphere, Norway/MET Norway, Sweden/SMHI, UK/CH/NL/SI/EE/LV/IS/UA via MeteoAlarm polygons, Hong Kong/HKO).",
       "default": true
     },
     "showSearchRadius": {
