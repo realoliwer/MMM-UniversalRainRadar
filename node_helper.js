@@ -27,7 +27,7 @@ const ERROR_DISPLAY_AFTER_FAILURES = 3;
 const STALE_HIDE_AFTER_MS = 30 * 60 * 1000;
 const VISIBLE_POLL_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const MAX_INSTANCES = 20;
+const MAX_INSTANCES = 32;
 const FRAME_ROUTE_PREFIX = "/MMM-UniversalRainRadar/frame";
 
 function classifyError(error) {
@@ -69,6 +69,9 @@ function resetInstanceCounters(state) {
     state.lastShown = false;
     state.hasCheckedOnce = false;
     state.isOutOfCoverage = false;
+    state.isSuspended = false;
+    state.isScreenOff = false;
+    state.pollDeferred = false;
     state.lastProviderId = null;
     state.lastGoodAnalysis = null;
     state.loggedNotices = new Set();
@@ -140,6 +143,7 @@ module.exports = NodeHelper.create({
                 instanceId: key,
                 instanceIndex: this.instances.size,
                 config: null,
+                initTimer: null,
                 updateTimer: null,
                 staggerTimer: null,
                 updateIntervalMs: null,
@@ -153,6 +157,9 @@ module.exports = NodeHelper.create({
                 lastShown: false,
                 hasCheckedOnce: false,
                 isOutOfCoverage: false,
+                isSuspended: false,
+                isScreenOff: false,
+                pollDeferred: false,
                 lastProviderId: null,
                 lastGoodAnalysis: null,
                 loggedNotices: new Set()
@@ -163,6 +170,10 @@ module.exports = NodeHelper.create({
 
     clearInstanceTimers: function(state) {
         if (!state) return;
+        if (state.initTimer) {
+            clearTimeout(state.initTimer);
+            state.initTimer = null;
+        }
         if (state.staggerTimer) {
             clearTimeout(state.staggerTimer);
             state.staggerTimer = null;
@@ -180,6 +191,16 @@ module.exports = NodeHelper.create({
 
     isInstanceActive: function(state) {
         return Boolean(state && this.instances && this.instances.get(state.instanceId) === state);
+    },
+
+    isClientInactive: function(state) {
+        return Boolean(state && (state.isSuspended || state.isScreenOff));
+    },
+
+    getRefreshThresholdMs: function(state) {
+        const configuredInterval = parseFiniteNumber(state?.config?.updateInterval, 600000, 60000, MAX_UPDATE_INTERVAL_MS);
+        const isVisible = Boolean(state?.lastShown || state?.config?.alwaysVisible);
+        return isVisible ? Math.min(configuredInterval, VISIBLE_POLL_INTERVAL_MS) : configuredInterval;
     },
 
     formatInstanceTag: function(instanceId) {
@@ -281,6 +302,63 @@ module.exports = NodeHelper.create({
             return;
         }
 
+        if (notification === "VISIBILITY_STATE" && payload && typeof payload === "object" && !Array.isArray(payload)) {
+            const state = this.instances.get(String(payload.instanceId || "default"));
+            if (!state || !state.config) return;
+
+            const prevInactive = this.isClientInactive(state);
+            if (typeof payload.suspended === "boolean") {
+                state.isSuspended = payload.suspended;
+            }
+            if (typeof payload.screenOff === "boolean") {
+                state.isScreenOff = payload.screenOff;
+            }
+            const nextInactive = this.isClientInactive(state);
+            if (prevInactive === nextInactive) return;
+
+            const tag = this.formatInstanceTag(state.instanceId);
+            if (nextInactive) {
+                if (state.initTimer) {
+                    clearTimeout(state.initTimer);
+                    state.initTimer = null;
+                    state.pollDeferred = true;
+                }
+                if (state.retryTimer) {
+                    clearTimeout(state.retryTimer);
+                    state.retryTimer = null;
+                    state.pollDeferred = true;
+                }
+                this.log(
+                    "DEBUG",
+                    `${tag}[Lifecycle] Client inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}) -> deferring background polls until visible.`,
+                    state.config
+                );
+            } else {
+                const thresholdMs = this.getRefreshThresholdMs(state);
+                const ageMs = state.lastSuccessMs ? (Date.now() - state.lastSuccessMs) : Infinity;
+                const needsRefresh = !state.hasCheckedOnce || state.pollDeferred || ageMs >= thresholdMs;
+                if (needsRefresh && !state.isOutOfCoverage) {
+                    const reason = !state.hasCheckedOnce ? "initial" : (state.pollDeferred ? "deferred-poll" : "stale");
+                    const ageLabel = Number.isFinite(ageMs) ? `${Math.round(ageMs / 1000)}s` : "none";
+                    state.pollDeferred = false;
+                    this.log(
+                        "DEBUG",
+                        `${tag}[Lifecycle] Client active again -> refreshing radar data (reason=${reason}, age=${ageLabel}).`,
+                        state.config
+                    );
+                    this.checkWeather(state.instanceId);
+                } else {
+                    const ageSec = Number.isFinite(ageMs) ? Math.round(ageMs / 1000) : 0;
+                    this.log(
+                        "DEBUG",
+                        `${tag}[Lifecycle] Client active again -> reusing cached data (age=${ageSec}s < ${Math.round(thresholdMs / 1000)}s).`,
+                        state.config
+                    );
+                }
+            }
+            return;
+        }
+
         if (notification === "CONFIG" && payload && typeof payload === "object" && !Array.isArray(payload)) {
             const instanceId = payload.instanceId || "default";
             const state = this.getOrCreateInstance(instanceId);
@@ -303,7 +381,21 @@ module.exports = NodeHelper.create({
             );
 
             this.clearInstanceTimers(state);
-            this.checkWeather(state.instanceId);
+            const initDelayMs = 400 + Math.min(4000, (state.instanceIndex || 0) * 200);
+            state.initTimer = setTimeout(() => {
+                state.initTimer = null;
+                if (!this.isInstanceActive(state)) return;
+                if (this.isClientInactive(state)) {
+                    state.pollDeferred = true;
+                    this.log(
+                        "DEBUG",
+                        `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Deferring initial fetch while module starts inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}).`,
+                        state.config
+                    );
+                    return;
+                }
+                this.checkWeather(state.instanceId);
+            }, initDelayMs);
             this.scheduleRegularUpdates(state, Boolean(alwaysVisible));
         }
     },
@@ -330,6 +422,15 @@ module.exports = NodeHelper.create({
             : 0;
         const runPoll = () => {
             if (!this.isInstanceActive(state)) return;
+            if (this.isClientInactive(state)) {
+                state.pollDeferred = true;
+                this.log(
+                    "DEBUG",
+                    `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Skipping scheduled poll while module is inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}); marked deferred.`,
+                    state.config
+                );
+                return;
+            }
             if (state.retryTimer) {
                 this.log("DEBUG", `${this.formatInstanceTag(state.instanceId)}Skipping regular poll while retry backoff is active.`, state.config);
                 return;
@@ -362,6 +463,15 @@ module.exports = NodeHelper.create({
 
     scheduleRetry: function(state) {
         if (!this.isInstanceActive(state)) return;
+        if (this.isClientInactive(state)) {
+            state.pollDeferred = true;
+            this.log(
+                "DEBUG",
+                `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Deferring retry while module is inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}).`,
+                state.config
+            );
+            return;
+        }
         if (state.retryTimer) {
             clearTimeout(state.retryTimer);
         }

@@ -343,4 +343,52 @@ describe("node_helper.js", () => {
         assert.equal(msg.payload.rainTimeline.length, 2);
         assert.equal(msg.payload.rainSummary.durationMin, 45);
     });
+
+    it("defers background polls while suspended (MMM-pages) and reuses fresh cache or refreshes stale data on resume", async () => {
+        let fetchCount = 0;
+        const nowMs = Math.floor(Date.now() / (15 * 60000)) * (15 * 60000);
+        global.fetch = async (url) => {
+            fetchCount++;
+            const s = String(url);
+            if (s.includes("open-meteo")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        minutely_15: {
+                            time: [0, 15].map(m => new Date(nowMs + m * 60000).toISOString().slice(0, 16)),
+                            precipitation: [0, 0],
+                            rain: [0, 0],
+                            snowfall: [0, 0],
+                            weather_code: [1, 1]
+                        }
+                    })
+                };
+            }
+            throw new Error(`Unexpected URL: ${s}`);
+        };
+
+        const state = helper.getOrCreateInstance("page2_inst");
+        state.config = { instanceId: "page2_inst", lat: 35.6895, lon: 139.6917, provider: "auto", alwaysVisible: false, updateInterval: 600000, logLevel: "DEBUG" };
+        await helper.checkWeather("page2_inst");
+        assert.equal(fetchCount, 1);
+
+        // Suspend module (page rotated away)
+        helper.socketNotificationReceived("VISIBILITY_STATE", { instanceId: "page2_inst", suspended: true, screenOff: false });
+        assert.equal(state.isSuspended, true);
+        assert.equal(helper.isClientInactive(state), true);
+
+        // Resume quickly while data is still fresh -> must NOT refetch
+        helper.socketNotificationReceived("VISIBILITY_STATE", { instanceId: "page2_inst", suspended: false, screenOff: false });
+        assert.equal(fetchCount, 1, "Fresh data must be reused without refetching on rapid page rotation");
+
+        // Suspend again, simulate deferred poll while hidden (and expired metadata cache), then resume -> must refresh immediately
+        helper.socketNotificationReceived("VISIBILITY_STATE", { instanceId: "page2_inst", suspended: true, screenOff: false });
+        state.pollDeferred = true;
+        helper.metadataCache.clear();
+        const prevNotifCount = notifications.length;
+        helper.socketNotificationReceived("VISIBILITY_STATE", { instanceId: "page2_inst", suspended: false, screenOff: false });
+        await new Promise(resolve => setTimeout(resolve, 420));
+        assert.equal(fetchCount, 2, "Deferred poll must execute immediately when page becomes visible again");
+        assert.equal(notifications.length, prevNotifCount + 1, "Deferred refresh must emit updated SHOW_RADAR");
+    });
 });

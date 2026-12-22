@@ -419,4 +419,64 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         assert.equal(renderer.hasRenderedPixels, true);
         assert.ok(uploadedRects.length >= 1);
     });
+
+    it("handles MMM-pages suspend/resume cleanly, emits VISIBILITY_STATE, waits for non-zero layout, and tags client logs with locationLabel", () => {
+        const { mod, scheduledTimeouts, logs, sentSockets } = createModuleHarness("en", "module_pages_test");
+        mod.config = {
+            lat: 53.5511,
+            lon: 9.9937,
+            alwaysVisible: true,
+            locationLabel: "P2·Garmisch",
+            logLevel: "DEBUG"
+        };
+        mod.start();
+
+        assert.ok(logs.some(([, m]) => m.includes("[MMM-UniversalRainRadar] [P2·Garmisch]")));
+
+        // Module starts on a hidden page -> MMM-pages calls suspend()
+        mod.suspend();
+        assert.equal(mod.isSuspended, true);
+        assert.equal(mod.isAnimationPaused(), true);
+        assert.ok(sentSockets.some(s => s.n === "VISIBILITY_STATE" && s.p.suspended === true && s.p.screenOff === false));
+
+        // First radar payload arrives while hidden on inactive page
+        mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainTimeline: [{ mins: 0, rateMmH: 0 }],
+            radarPayload: {
+                renderMode: "wms",
+                bbox3857: [500000, 6800000, 600000, 6900000],
+                frames: [
+                    { timestamp: new Date().toISOString(), mins: 0, frameUrl: "/MMM-UniversalRainRadar/frame/0123456789abcdef01234567" },
+                    { timestamp: new Date(Date.now() + 600000).toISOString(), mins: 10, frameUrl: "/MMM-UniversalRainRadar/frame/abcdef0123456789abcdef01" }
+                ]
+            }
+        });
+        assert.equal(mod.basemapInitialized, false, "Hidden page must not initialize basemap or animate");
+        assert.equal(mod.animationTimer, null);
+
+        // Simulate display:none 0x0 layout right when resume() fires, then layout becomes visible
+        mod.domRefs.map.clientWidth = 0;
+        mod.domRefs.map.clientHeight = 0;
+        mod.resume();
+        assert.equal(mod.isSuspended, false);
+        assert.ok(sentSockets.some(s => s.n === "VISIBILITY_STATE" && s.p.suspended === false));
+        assert.equal(mod.basemapInitialized, false, "Must wait for non-zero layout instead of initializing 0x0");
+        assert.ok(mod.domCheckTimer !== null);
+
+        // Layout completes -> next domCheck tick initializes basemap and starts animation
+        mod.domRefs.map.clientWidth = 260;
+        mod.domRefs.map.clientHeight = 160;
+        const domCheck = scheduledTimeouts.find(t => t.isInterval && !t.cleared);
+        assert.ok(domCheck);
+        domCheck.fn();
+        assert.equal(mod.basemapInitialized, true);
+        assert.ok(mod.animationTimer !== null);
+
+        // Page rotates away -> suspend stops animation immediately
+        mod.suspend();
+        assert.equal(mod.animationTimer, null);
+    });
 });

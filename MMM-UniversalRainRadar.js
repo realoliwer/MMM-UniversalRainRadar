@@ -476,7 +476,8 @@
             const msgLevel = hasOwn(LOG_LEVELS, level) ? LOG_LEVELS[level] : LOG_LEVELS.INFO;
 
             if (msgLevel <= configLevel) {
-                const prefix = `[${this.name}] `;
+                const loc = this.getLocationLabel();
+                const prefix = loc ? `[${this.name}] [${loc}] ` : `[${this.name}] `;
                 if (level === "ERROR") {
                     Log.error(prefix + message);
                 } else if (level === "DEBUG") {
@@ -1058,6 +1059,21 @@
             return Boolean(mapEl && (typeof mapEl.isConnected === "boolean" ? mapEl.isConnected : true));
         },
 
+        hasVisibleMapLayout: function() {
+            if (!this.isMapAttached()) return false;
+            const mapEl = this.domRefs.map;
+            return Number(mapEl.clientWidth) > 0 && Number(mapEl.clientHeight) > 0;
+        },
+
+        notifyVisibilityState: function() {
+            if (typeof this.sendSocketNotification !== "function") return;
+            this.sendSocketNotification("VISIBILITY_STATE", {
+                instanceId: this.getInstanceId(),
+                suspended: Boolean(this.isSuspended),
+                screenOff: Boolean(this.isScreenOff)
+            });
+        },
+
         socketNotificationReceived: function(notification, payload) {
             if (!payload || typeof payload !== "object") return;
             if (payload.instanceId && payload.instanceId !== this.getInstanceId()) return;
@@ -1260,8 +1276,8 @@
 
             let didRefreshLayout = false;
             if (!this.basemapInitialized) {
-                if (!this.isMapAttached()) {
-                    this.log("DEBUG", "Map container not in DOM yet. Waiting for DOM attachment.");
+                if (!this.hasVisibleMapLayout()) {
+                    this.log("DEBUG", "Map container not laid out in DOM yet. Waiting for visible container dimensions.");
                     if (!this.domCheckTimer) this.waitForMapContainer();
                     return;
                 }
@@ -1329,7 +1345,7 @@
                     return;
                 }
 
-                if (this.isMapAttached()) {
+                if (this.hasVisibleMapLayout()) {
                     this.clearDomCheckTimer();
                     this.updateRainChart();
                     this.applyRadarUpdate();
@@ -1338,7 +1354,14 @@
 
                 if (++retries > DOM_CHECK_MAX_RETRIES) {
                     this.clearDomCheckTimer();
-                    this.log("ERROR", "Timed out waiting for map container in DOM.");
+                    if (this.isMapAttached()) {
+                        this.log("DEBUG", "Map container attached with 0x0 layout after wait; initializing with configured fallback dimensions.");
+                        this.initBasemapAndObserver();
+                        this.updateRainChart();
+                        this.applyRadarUpdate();
+                    } else {
+                        this.log("ERROR", "Timed out waiting for map container in DOM.");
+                    }
                 }
             }, DOM_CHECK_INTERVAL_MS);
         },
@@ -1359,15 +1382,16 @@
             const nextOff = Boolean(off);
             if (nextOff === this.isScreenOff) return;
             this.isScreenOff = nextOff;
+            this.notifyVisibilityState();
             if (nextOff) {
                 this.flushPerfStats("screen-off");
-                this.debugClient("[PIR] Screen turned off -> pausing radar animation (0% GPU).");
+                this.debugClient("[PIR] Screen turned off -> pausing radar animation (0% GPU) and deferring background polls.");
                 this.clearDomCheckTimer();
                 this.stopAnimation();
             } else {
                 this.debugClient(`[PIR] Screen turned on -> resuming radar animation (showRadar=${this.showRadar}, paused=${this.isAnimationPaused()}).`);
                 if (!this.showRadar || this.isAnimationPaused()) return;
-                if (!this.basemapInitialized && !this.isMapAttached()) {
+                if (!this.basemapInitialized && !this.hasVisibleMapLayout()) {
                     this.waitForMapContainer();
                 } else {
                     this.applyRadarUpdate();
@@ -1411,18 +1435,27 @@
         },
 
         suspend: function() {
+            if (this.isSuspended) return;
             this.isSuspended = true;
             this.flushPerfStats("suspend");
-            this.debugClient("[PIR] Module suspended -> stopping radar animation.");
+            this.notifyVisibilityState();
+            this.debugClient(
+                `[Lifecycle] Module suspended (page hidden) -> pausing animation (0% GPU) and deferring background polls (showRadar=${this.showRadar}).`
+            );
             this.clearDomCheckTimer();
             this.stopAnimation();
         },
 
         resume: function() {
+            if (!this.isSuspended) return;
             this.isSuspended = false;
-            this.debugClient(`[PIR] Module resumed (showRadar=${this.showRadar}, paused=${this.isAnimationPaused()}).`);
+            this.notifyVisibilityState();
+            const frameCount = this.renderer ? this.renderer.radarFrames.length : 0;
+            this.debugClient(
+                `[Lifecycle] Module resumed (page visible) -> showRadar=${this.showRadar}, pendingPayload=${Boolean(this.pendingRadarPayload)}, cachedFrames=${frameCount}, paused=${this.isAnimationPaused()}.`
+            );
             if (!this.showRadar || this.isAnimationPaused()) return;
-            if (!this.basemapInitialized && !this.isMapAttached()) {
+            if (!this.basemapInitialized && !this.hasVisibleMapLayout()) {
                 this.waitForMapContainer();
             } else {
                 this.applyRadarUpdate();
