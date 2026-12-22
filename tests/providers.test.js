@@ -829,7 +829,7 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.equal(later.count, 1);
     });
 
-    it("avoids misrouting neighboring capitals (Zagreb, Bucharest, Chisinau, Trieste, Lublin) and handles edge cases in analysis/cache", () => {
+    it("avoids misrouting neighboring capitals (Zagreb, Bucharest, Chisinau, Trieste, Lublin) and handles edge cases in analysis/cache", async () => {
         // Border capitals must fall through to meteoalarm-geo (Nominatim ISO country) instead of Ukraine/Slovenia/Latvia rectangles
         assert.equal(alerts.resolveAlertSource(45.8150, 15.9819)?.id, "meteoalarm-geo", "Zagreb (Croatia) must not route to Slovenia");
         assert.equal(alerts.resolveAlertSource(45.6495, 13.7768)?.id, "meteoalarm-geo", "Trieste (Italy) must not route to Slovenia");
@@ -865,5 +865,18 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.deepEqual(mc.get("hot", 1500), { v: 1 });
         mc.set("new", { v: 2 }, 60000, 1500);
         assert.deepEqual(mc.get("hot", 1600), { v: 1 }, "Recently read key must survive eviction via LRU + expired sweep");
+
+        // Alert failures are negatively cached for 2 minutes so sibling instances don't pile onto a broken feed
+        let failingCalls = 0;
+        global.fetch = async () => {
+            failingCalls++;
+            return { ok: false, status: 503, headers: new Headers() };
+        };
+        const alertCache = new base.MetadataCache();
+        const r1 = await alerts.fetchExternalAlert(40.71, -74.01, 2_000_000, { metadataCache: alertCache });
+        const r2 = await alerts.fetchExternalAlert(40.71, -74.01, 2_030_000, { metadataCache: alertCache });
+        assert.equal(r1, null);
+        assert.equal(r2, null);
+        assert.equal(failingCalls, 1, "Failing alert endpoint must be negatively cached for 2 minutes");
     });
 });

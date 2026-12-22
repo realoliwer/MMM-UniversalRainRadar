@@ -12,6 +12,8 @@ const MAX_OPEN_METEO_BYTES = 512 * 1024;
 const SLOT_MINUTES = 15;
 const SPARKLINE_HORIZON_MINUTES = 120;
 const OPEN_METEO_CACHE_TTL_MS = 12 * 60 * 1000;
+const OPEN_METEO_RATE_LIMIT_COOLDOWN_MS = 60 * 1000;
+const OPEN_METEO_RATE_LIMIT_KEY = "openmeteo:ratelimited";
 
 const openMeteoLimiter = createRateLimiter(350);
 
@@ -114,8 +116,17 @@ async function fetchOpenMeteoForecast(lat, lon, nowMs, config, log = () => {}, m
     const cacheKey = `openmeteo:${rLat},${rLon}`;
     const effectiveTtlMs = Number.isFinite(cacheTtlMs) && cacheTtlMs > 0 ? cacheTtlMs : OPEN_METEO_CACHE_TTL_MS;
     const wasCached = metadataCache ? metadataCache.get(cacheKey, nowMs) !== null : false;
+    if (!wasCached && metadataCache) {
+        const blocked = metadataCache.get(OPEN_METEO_RATE_LIMIT_KEY, nowMs);
+        if (blocked?.rateLimited) {
+            const err = new Error(blocked.message || "Open-Meteo API status 429");
+            err.httpStatus = 429;
+            err.errorCode = "RATE_LIMIT";
+            throw err;
+        }
+    }
 
-    const data = await fetchWithMetaCache(metadataCache, cacheKey, effectiveTtlMs, () => {
+    const data = await fetchWithMetaCache(metadataCache, cacheKey, effectiveTtlMs, async () => {
         const params = new URLSearchParams({
             latitude: String(lat),
             longitude: String(lon),
@@ -127,7 +138,14 @@ async function fetchOpenMeteoForecast(lat, lon, nowMs, config, log = () => {}, m
         });
         const url = `${OPEN_METEO_URL}?${params.toString()}`;
         log("DEBUG", `[Open-Meteo] URL: ${url}`);
-        return openMeteoLimiter(() => fetchSafeJson(url, MAX_OPEN_METEO_BYTES, "Open-Meteo API"));
+        try {
+            return await openMeteoLimiter(() => fetchSafeJson(url, MAX_OPEN_METEO_BYTES, "Open-Meteo API"));
+        } catch (error) {
+            if (error?.httpStatus === 429 && metadataCache) {
+                metadataCache.set(OPEN_METEO_RATE_LIMIT_KEY, { rateLimited: true, message: error.message }, OPEN_METEO_RATE_LIMIT_COOLDOWN_MS, nowMs);
+            }
+            throw error;
+        }
     }, nowMs);
 
     if (wasCached) log("DEBUG", `[Open-Meteo] Serving cached point forecast (${cacheKey})`);

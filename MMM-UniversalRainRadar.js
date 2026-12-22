@@ -1433,7 +1433,6 @@
 
                 if (this.hasVisibleMapLayout()) {
                     this.clearDomCheckTimer();
-                    this.updateRainChart();
                     this.applyRadarUpdate();
                     return;
                 }
@@ -1443,7 +1442,6 @@
                     if (this.isMapAttached()) {
                         this.log("DEBUG", "Map container attached with 0x0 layout after wait; initializing with configured fallback dimensions.");
                         this.initBasemapAndObserver();
-                        this.updateRainChart();
                         this.applyRadarUpdate();
                     } else {
                         this.log("ERROR", "Timed out waiting for map container in DOM.");

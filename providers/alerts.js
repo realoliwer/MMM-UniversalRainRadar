@@ -26,6 +26,8 @@ const {
 } = require("./base.js");
 
 const ALERTS_CACHE_TTL_MS = 10 * 60 * 1000;
+const ALERTS_ERROR_COOLDOWN_MS = 2 * 60 * 1000;
+const ALERT_TIMEOUT_MS = 6000;
 const NOMINATIM_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_ALERT_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_ALERT_XML_BYTES = 1024 * 1024;
@@ -450,7 +452,7 @@ async function resolveNominatimRegion(lat, lon, nowMs, metadataCache, log) {
     return fetchWithMetaCache(metadataCache, `alerts:nominatim:${rLat},${rLon}`, NOMINATIM_CACHE_TTL_MS, async () => {
         const url = `https://nominatim.openstreetmap.org/reverse?lat=${Number(lat).toFixed(4)}&lon=${Number(lon).toFixed(4)}&format=jsonv2&zoom=10&addressdetails=1`;
         log("DEBUG", `[Alerts/Nominatim] Resolving region once (24h cache): ${url}`);
-        const data = await nominatimLimiter(() => fetchSafeJson(url, 64 * 1024, "OSM Nominatim Reverse"));
+        const data = await nominatimLimiter(() => fetchSafeJson(url, 64 * 1024, "OSM Nominatim Reverse", ALERT_TIMEOUT_MS));
         const addr = data?.address || {};
         const cc = typeof addr.country_code === "string" ? addr.country_code.trim().toLowerCase() : "";
         const maInfo = Object.prototype.hasOwnProperty.call(COUNTRY_CODE_TO_METEOALARM, cc) ? COUNTRY_CODE_TO_METEOALARM[cc] : null;
@@ -469,16 +471,33 @@ async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, alert
 
     const rLat = (Math.round(Number(lat) * 50) / 50).toFixed(2);
     const rLon = (Math.round(Number(lon) * 50) / 50).toFixed(2);
-    const cachedFetch = (key, fn) => fetchWithMetaCache(metadataCache, key, ALERTS_CACHE_TTL_MS, fn, nowMs);
+    const cachedFetch = async (key, fn) => {
+        const res = await fetchWithMetaCache(
+            metadataCache,
+            key,
+            (val) => (val?.__alertFailed ? ALERTS_ERROR_COOLDOWN_MS : ALERTS_CACHE_TTL_MS),
+            async () => {
+                try {
+                    return await fn();
+                } catch (error) {
+                    const level = typeof error?.message === "string" && error.message.includes("status 404") ? "DEBUG" : "INFO";
+                    log(level, `[Alerts/${source.id}] Alert lookup failed (${error.message}).`);
+                    return { __alertFailed: true };
+                }
+            },
+            nowMs
+        );
+        return res?.__alertFailed ? null : res;
+    };
 
     try {
         if (source.id === "nws") {
             const data = await cachedFetch(`alerts:nws:${rLat},${rLon}`, () => {
                 const url = `https://api.weather.gov/alerts/active?point=${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`;
                 log("DEBUG", `[Alerts/NWS] URL: ${url}`);
-                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "NOAA/NWS Alerts API");
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "NOAA/NWS Alerts API", ALERT_TIMEOUT_MS);
             });
-            return parseNwsAlerts(data, nowMs);
+            return data ? parseNwsAlerts(data, nowMs) : null;
         }
         if (source.id === "eccc") {
             const data = await cachedFetch(`alerts:eccc:${rLat},${rLon}`, () => {
@@ -486,40 +505,41 @@ async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, alert
                 const bbox = `${(lon - d).toFixed(4)},${(lat - d).toFixed(4)},${(lon + d).toFixed(4)},${(lat + d).toFixed(4)}`;
                 const url = `https://api.weather.gc.ca/collections/weather-alerts/items?bbox=${encodeURIComponent(bbox)}&f=json&limit=20`;
                 log("DEBUG", `[Alerts/ECCC] URL: ${url}`);
-                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "ECCC Alerts API");
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "ECCC Alerts API", ALERT_TIMEOUT_MS);
             });
-            return parseEcccAlerts(data, lat, lon, nowMs);
+            return data ? parseEcccAlerts(data, lat, lon, nowMs) : null;
         }
         if (source.id === "geosphere") {
             const data = await cachedFetch(`alerts:geosphere:${rLat},${rLon}`, () => {
                 const url = `https://warnungen.zamg.at/wsapp/api/getWarningsForCoords?lon=${Number(lon).toFixed(4)}&lat=${Number(lat).toFixed(4)}&lang=en`;
                 log("DEBUG", `[Alerts/GeoSphere] URL: ${url}`);
-                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "GeoSphere Warnings API");
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "GeoSphere Warnings API", ALERT_TIMEOUT_MS);
             });
-            return parseGeoSphereAlerts(data, nowMs);
+            return data ? parseGeoSphereAlerts(data, nowMs) : null;
         }
         if (source.id === "metno") {
             const data = await cachedFetch(`alerts:metno:${rLat},${rLon}`, () => {
                 const url = `https://api.met.no/weatherapi/metalerts/2.0/current.json?lat=${Number(lat).toFixed(4)}&lon=${Number(lon).toFixed(4)}&lang=en`;
                 log("DEBUG", `[Alerts/METNo] URL: ${url}`);
-                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "MET Norway MetAlerts API");
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "MET Norway MetAlerts API", ALERT_TIMEOUT_MS);
             });
-            return parseMetNoAlerts(data, nowMs);
+            return data ? parseMetNoAlerts(data, nowMs) : null;
         }
         if (source.id === "smhi") {
             const feed = await cachedFetch("alerts:smhi:country", () => {
                 const url = "https://opendata-download-warnings.smhi.se/ibww/api/version/1/warning.json";
                 log("DEBUG", `[Alerts/SMHI] URL: ${url}`);
-                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "SMHI Warnings API");
+                return fetchSafeJson(url, MAX_ALERT_JSON_BYTES, "SMHI Warnings API", ALERT_TIMEOUT_MS);
             });
-            return parseSmhiAlerts(feed, lat, lon, nowMs);
+            return feed ? parseSmhiAlerts(feed, lat, lon, nowMs) : null;
         }
         if (source.id === "meteoalarm" && source.slug) {
             const entries = await cachedFetch(`alerts:ma:${source.slug}`, async () => {
                 const url = `https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-${source.slug}`;
                 log("DEBUG", `[Alerts/MeteoAlarm] URL: ${url}`);
-                return parseMeteoAlarmAtomEntries(await fetchSafeText(url, MAX_ALERT_XML_BYTES, `MeteoAlarm (${source.slug})`));
+                return parseMeteoAlarmAtomEntries(await fetchSafeText(url, MAX_ALERT_XML_BYTES, `MeteoAlarm (${source.slug})`, ALERT_TIMEOUT_MS));
             });
+            if (!Array.isArray(entries)) return null;
             let regionTokens = [];
             if (!alertRegion && entries.some(e => e.polygons.length === 0)) {
                 const nom = await resolveNominatimRegion(lat, lon, nowMs, metadataCache, log).catch(() => null);
@@ -533,8 +553,9 @@ async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, alert
             const entries = await cachedFetch(`alerts:ma:${nom.slug}`, async () => {
                 const url = `https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-${nom.slug}`;
                 log("DEBUG", `[Alerts/MeteoAlarm] URL: ${url}`);
-                return parseMeteoAlarmAtomEntries(await fetchSafeText(url, MAX_ALERT_XML_BYTES, `MeteoAlarm (${nom.slug})`));
+                return parseMeteoAlarmAtomEntries(await fetchSafeText(url, MAX_ALERT_XML_BYTES, `MeteoAlarm (${nom.slug})`, ALERT_TIMEOUT_MS));
             });
+            if (!Array.isArray(entries)) return null;
             return matchMeteoAlarmEntries(entries, lat, lon, nowMs, nom.sourceName || "MeteoAlarm", {
                 alertRegion, regionTokens: nom.tokens || []
             });
@@ -543,9 +564,9 @@ async function fetchExternalAlert(lat, lon, nowMs, { metadataCache = null, alert
             const data = await cachedFetch("alerts:hko:warnsum", () => {
                 const url = "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=warnsum&lang=en";
                 log("DEBUG", `[Alerts/HKO] URL: ${url}`);
-                return fetchSafeJson(url, 256 * 1024, "HKO Warnings API");
+                return fetchSafeJson(url, 256 * 1024, "HKO Warnings API", ALERT_TIMEOUT_MS);
             });
-            return parseHkoAlerts(data, nowMs);
+            return data ? parseHkoAlerts(data, nowMs) : null;
         }
     } catch (error) {
         const level = typeof error?.message === "string" && error.message.includes("status 404") ? "DEBUG" : "INFO";

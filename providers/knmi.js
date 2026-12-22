@@ -81,10 +81,12 @@ async function fetchCapabilities(metadataCache, log) {
             throw err;
         }
 
+        const lastParsedMs = dims.timestampsMs.length > 0 ? dims.timestampsMs[dims.timestampsMs.length - 1] : 0;
+        const maxForecastMs = Math.max(lastParsedMs, dims.timeDefaultMs || 0) || (dims.referenceTimeDefaultMs + 120 * 60000);
         return {
             referenceTimeMs: dims.referenceTimeDefaultMs,
             referenceTimeIso: formatWmsTimeIso(dims.referenceTimeDefaultMs),
-            maxForecastMs: dims.timeDefaultMs || (dims.referenceTimeDefaultMs + 120 * 60000)
+            maxForecastMs
         };
     };
     return fetchWithMetaCache(metadataCache, cacheKey, 9 * 60 * 1000, fetcher);

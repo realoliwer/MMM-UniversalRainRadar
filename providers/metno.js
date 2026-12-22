@@ -94,7 +94,9 @@ async function fetchMetadata(metadataCache, log) {
         }
 
         const entries = [...byTime.values()].sort((a, b) => a.ts - b.ts);
-        const maxZoom = Number.isInteger(nowcast?.maxzoom) ? nowcast.maxzoom : METNO_MAX_ZOOM;
+        const maxZoom = Number.isInteger(nowcast?.maxzoom)
+            ? Math.max(1, Math.min(METNO_MAX_ZOOM, nowcast.maxzoom))
+            : METNO_MAX_ZOOM;
         return { entries, maxZoom };
     };
 
@@ -135,11 +137,10 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     const baseNowMs = Math.floor(nowMs / (5 * 60000)) * (5 * 60000);
     const { centerTileX, centerTileY, centerPx, centerPy } = computeCenterTilePixel(viewport, tileZoom);
 
-    const frames = await mapWithConcurrency(selectedTs, 4, async (ts) => {
+    const frames = await mapWithConcurrency(selectedTs, 3, async (ts) => {
         const entry = byTs.get(ts);
         let centerRateMmH = null;
-        const frameTiles = [];
-        for (const tile of tiles) {
+        const settled = await Promise.all(tiles.map(async (tile) => {
             const tileUrl = entry.template
                 .replaceAll("{z}", String(tile.z))
                 .replaceAll("{x}", String(tile.x))
@@ -161,12 +162,14 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                             centerRateMmH = sampleYrPngMmH(cachedEntry.buffer, centerPx, centerPy);
                         }
                     }
-                    frameTiles.push({ z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl });
+                    return { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl };
                 }
             } catch (error) {
                 log("DEBUG", `[MET Norway] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
             }
-        }
+            return null;
+        }));
+        const frameTiles = settled.filter(Boolean);
         return frameTiles.length > 0
             ? {
                 timestamp: new Date(ts).toISOString(),

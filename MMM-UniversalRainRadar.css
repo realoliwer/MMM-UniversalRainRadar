@@ -104,6 +104,7 @@
     z-index: 12;
     color: #fff;
     font-family: Arial, sans-serif;
+    contain: layout style;
 }
 
 .rainradar-wrapper.has-timeline .rainradar-time {
@@ -467,6 +468,7 @@
     background: rgba(255, 255, 255, 0.18);
     z-index: 15;
     pointer-events: none;
+    contain: strict;
 }
 
 .timeline-progress {

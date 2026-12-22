@@ -642,4 +642,69 @@ describe("node_helper.js", () => {
         assert.equal(msg.payload.activeAlert.severity, "severe");
         assert.equal(msg.payload.activeAlert.eventEn, "Flood Watch");
     });
+
+    it("skips Open-Meteo completely on dry alwaysVisible live-analysis radars (GeoSphere) and caches Open-Meteo 429 negatively", async () => {
+        const nowMs = Math.floor(Date.now() / (15 * 60000)) * (15 * 60000);
+        const t0 = new Date(nowMs).toISOString();
+        const t1 = new Date(nowMs + 15 * 60000).toISOString();
+        let openMeteoCalls = 0;
+
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("open-meteo")) {
+                openMeteoCalls++;
+                return { ok: false, status: 429, headers: new Headers() };
+            }
+            if (s.includes("hub.geosphere.at") && s.includes("/metadata")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ available_forecast_reftimes: [t0] })
+                };
+            }
+            if (s.includes("hub.geosphere.at")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        timestamps: [t0, t1],
+                        features: [{
+                            geometry: { type: "Point", coordinates: [16.37, 48.21] },
+                            properties: { parameters: { rr: { data: [0, 0] } } }
+                        }]
+                    })
+                };
+            }
+            if (s.includes("warnungen.zamg.at")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ properties: { warnings: [] } })
+                };
+            }
+            throw new Error(`Unexpected URL: ${s}`);
+        };
+
+        const state = helper.getOrCreateInstance("vienna_dry");
+        state.config = {
+            instanceId: "vienna_dry",
+            lat: 48.2082,
+            lon: 16.3738,
+            provider: "geosphere",
+            alwaysVisible: true,
+            timePast: 0,
+            timeFuture: 120,
+            showAlerts: false,
+            logLevel: "INFO"
+        };
+        await helper.checkWeather("vienna_dry");
+        assert.equal(openMeteoCalls, 0, "Dry alwaysVisible GeoSphere must skip Open-Meteo completely");
+        const msg = notifications.find(n => n.notification === "SHOW_RADAR" && n.payload.instanceId === "vienna_dry");
+        assert.ok(msg);
+        assert.equal(msg.payload.show, true);
+        assert.equal(msg.payload.providerMeta.usesOpenMeteo, false);
+
+        // Verify Open-Meteo 429 global negative cache prevents sibling instances from hammering 429
+        const { fetchOpenMeteoForecast } = require("../providers/openMeteo.js");
+        await assert.rejects(() => fetchOpenMeteoForecast(48.85, 2.35, nowMs, {}, () => {}, helper.metadataCache), (err) => err && err.httpStatus === 429);
+        await assert.rejects(() => fetchOpenMeteoForecast(40.41, -3.70, nowMs, {}, () => {}, helper.metadataCache), (err) => err && err.httpStatus === 429);
+        assert.equal(openMeteoCalls, 1, "Second sibling coordinate must hit 60s Open-Meteo 429 negative cache without upstream call");
+    });
 });

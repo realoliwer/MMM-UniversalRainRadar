@@ -110,8 +110,7 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
 
     const frames = await mapWithConcurrency(selectedTs, 3, async (ts) => {
         const entry = byTs.get(ts);
-        const frameTiles = [];
-        for (const tile of tiles) {
+        const settled = await Promise.all(tiles.map(async (tile) => {
             const tileUrl = `${JMA_TILE_BASE}/${entry.basetime}/none/${entry.validtime}/surf/hrpns/${tile.z}/${tile.x}/${tile.y}.png`;
             const cacheKey = `jma|${entry.basetime}|${entry.validtime}|${tile.z}/${tile.x}/${tile.y}`;
             try {
@@ -122,13 +121,13 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                     frameCache,
                     ttlMs: 60 * 60 * 1000
                 });
-                if (proxiedUrl) {
-                    frameTiles.push({ z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl });
-                }
+                return proxiedUrl ? { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl } : null;
             } catch (error) {
                 log("DEBUG", `[JMA] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
+                return null;
             }
-        }
+        }));
+        const frameTiles = settled.filter(Boolean);
         return frameTiles.length > 0
             ? {
                 timestamp: new Date(ts).toISOString(),

@@ -301,9 +301,12 @@ function buildRadarGridPayload(radarData, nowMs, timePast, timeFuture) {
 }
 
 async function fetchBrightSkyRadar(lat, lon, query, startIso, endIso, log, metadataCache = null, baseNowMs = 0) {
+    const distMeters = Math.max(0, Math.min(Math.round(query.distanceMeters || 0), MAX_DISTANCE_PARAM_METERS));
+    const keyLat = distMeters >= 10000 ? (Math.round(Number(lat) * 50) / 50).toFixed(2) : Number(lat).toFixed(3);
+    const keyLon = distMeters >= 10000 ? (Math.round(Number(lon) * 50) / 50).toFixed(2) : Number(lon).toFixed(3);
     const queryKey = query.mode === "bbox"
         ? `bbox:${query.bbox.join(",")}`
-        : `dist:${(Math.round(Number(lat) * 50) / 50).toFixed(2)},${(Math.round(Number(lon) * 50) / 50).toFixed(2)}:${Math.max(0, Math.min(Math.round(query.distanceMeters), MAX_DISTANCE_PARAM_METERS))}`;
+        : `dist:${keyLat},${keyLon}:${distMeters}`;
     const cacheKey = `dwd:radar:${baseNowMs}:${startIso}:${endIso}:${queryKey}`;
 
     const fetcher = async () => {
@@ -483,7 +486,7 @@ async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchF
     const wantsAlerts = shouldShow && config.showAlerts !== false && !skipNativeAlerts;
     const [precipType, activeAlert] = await Promise.all([
         analysis.hasPrecipitation
-            ? fetchPrecipitationType(lat, lon, analysis.rainSummary.firstTimestampMs, log, metadataCache)
+            ? fetchPrecipitationType(lat, lon, analysis.rainSummary?.firstTimestampMs || nowMs, log, metadataCache)
             : Promise.resolve(null),
         wantsAlerts
             ? fetchActiveAlert(lat, lon, nowMs, log, metadataCache)

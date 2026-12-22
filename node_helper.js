@@ -559,47 +559,42 @@ module.exports = NodeHelper.create({
         logFn
     }) {
         const alwaysVisible = Boolean(config.alwaysVisible);
-        let analysis;
-        let openMeteoFailed = false;
-        // When alwaysVisible=true and the radar provider extracts 1:1 live mm/h rates (GeoSphere, MET Norway, LibreWXR),
-        // Open-Meteo mainly supplies precipitation type (rain/snow/sleet) -> cache for 25 min instead of 12 min.
+        const clampedShowWithin = parseFiniteNumber(config.showIfRainWithin, 120, 5, 120);
         const openMeteoTtlMs = (alwaysVisible && !isChartOnly && Boolean(provider?.hasRadarAnalysis))
             ? 25 * 60 * 1000
             : undefined;
+        let openMeteoFailed = false;
+        let usesOpenMeteo = !provider.nativePrecipitationData;
 
-        try {
-            analysis = await fetchOpenMeteoForecast(lat, lon, nowMs, config, logFn, this.metadataCache, openMeteoTtlMs);
-        } catch (error) {
-            openMeteoFailed = true;
-            if (!alwaysVisible || isChartOnly) {
-                throw error;
+        const loadOpenMeteo = async (allowDryFallback) => {
+            try {
+                return await fetchOpenMeteoForecast(lat, lon, nowMs, config, logFn, this.metadataCache, openMeteoTtlMs);
+            } catch (error) {
+                openMeteoFailed = true;
+                if (!allowDryFallback) throw error;
+                const lastGoodAgeMs = state?.lastGoodAnalysisAtMs ? (nowMs - state.lastGoodAnalysisAtMs) : 0;
+                const hasFreshLastGood = Boolean(
+                    state?.lastGoodAnalysis
+                    && lastGoodAgeMs >= 0
+                    && lastGoodAgeMs < STALE_HIDE_AFTER_MS
+                );
+                logFn(
+                    "INFO",
+                    `[Open-Meteo] Point forecast temporarily unavailable (${error.message}); continuing with radar map because alwaysVisible=true${hasFreshLastGood ? " (keeping last valid sparkline)" : ""}.`
+                );
+                return hasFreshLastGood
+                    ? state.lastGoodAnalysis
+                    : {
+                        hasPrecipitation: false,
+                        rainSummary: null,
+                        rainTimeline: [],
+                        precipType: null,
+                        stats: { centerPeakMmH: 0, areaPeakMmH: 0 }
+                    };
             }
-            const lastGoodAgeMs = state?.lastGoodAnalysisAtMs ? (nowMs - state.lastGoodAnalysisAtMs) : 0;
-            const hasFreshLastGood = Boolean(
-                state?.lastGoodAnalysis
-                && lastGoodAgeMs >= 0
-                && lastGoodAgeMs < STALE_HIDE_AFTER_MS
-            );
-            logFn(
-                "INFO",
-                `[Open-Meteo] Point forecast temporarily unavailable (${error.message}); continuing with radar map because alwaysVisible=true${hasFreshLastGood ? " (keeping last valid sparkline)" : ""}.`
-            );
-            analysis = hasFreshLastGood
-                ? state.lastGoodAnalysis
-                : {
-                    hasPrecipitation: false,
-                    rainSummary: null,
-                    rainTimeline: [],
-                    precipType: null,
-                    stats: { centerPeakMmH: 0, areaPeakMmH: 0 }
-                };
-        }
+        };
 
-        const shouldShow = alwaysVisible || analysis.hasPrecipitation;
-        let activeProvider = provider;
-        let radarPayload = null;
-
-        if (shouldShow && !isChartOnly) {
+        const fetchRadarWithFallback = async (precipTypeHint) => {
             const viewport = computeViewportSpec(config);
             const fetchArgs = {
                 lat,
@@ -607,25 +602,21 @@ module.exports = NodeHelper.create({
                 config,
                 nowMs,
                 viewport,
-                precipType: analysis.precipType,
+                precipType: precipTypeHint,
                 frameCache: this.frameCache,
                 metadataCache: this.metadataCache,
                 log: logFn
             };
-
             try {
-                radarPayload = await provider.fetchData(fetchArgs);
+                return { activeProvider: provider, radarPayload: await provider.fetchData(fetchArgs), nativeResult: null };
             } catch (primaryErr) {
-                if (!fallbackProvider) {
-                    throw primaryErr;
-                }
+                if (!fallbackProvider) throw primaryErr;
                 const errInfo = classifyError(primaryErr);
                 const statusPart = errInfo.status !== null ? ` HTTP ${errInfo.status}` : "";
                 logFn(
                     "INFO",
                     `[${provider.id}] Primary radar provider failed (${errInfo.code}${statusPart}: ${primaryErr.message}). Falling back to '${fallbackProvider.id}' (${fallbackProvider.name}).`
                 );
-                activeProvider = fallbackProvider;
                 if (fallbackProvider.nativePrecipitationData) {
                     const hasExternalAlerts = Boolean(resolveAlertSource(lat, lon));
                     const fbRes = await fallbackProvider.fetchData({
@@ -640,15 +631,78 @@ module.exports = NodeHelper.create({
                         log: logFn
                     });
                     return {
-                        activeProvider,
-                        shouldShow: alwaysVisible || fbRes.analysis.hasPrecipitation,
-                        analysis: fbRes.analysis,
-                        precipType: fbRes.precipType,
-                        activeAlert: fbRes.activeAlert,
-                        radarPayload: fbRes.radarGrid ? Object.assign({ renderMode: "grid" }, fbRes.radarGrid) : null
+                        activeProvider: fallbackProvider,
+                        radarPayload: null,
+                        nativeResult: {
+                            activeProvider: fallbackProvider,
+                            shouldShow: alwaysVisible || fbRes.analysis.hasPrecipitation,
+                            analysis: fbRes.analysis,
+                            precipType: fbRes.precipType,
+                            activeAlert: fbRes.activeAlert,
+                            radarPayload: fbRes.radarGrid ? Object.assign({ renderMode: "grid" }, fbRes.radarGrid) : null,
+                            usesOpenMeteo: false
+                        }
                     };
                 }
-                radarPayload = await fallbackProvider.fetchData(fetchArgs);
+                return { activeProvider: fallbackProvider, radarPayload: await fallbackProvider.fetchData(fetchArgs), nativeResult: null };
+            }
+        };
+
+        // Fast path: when alwaysVisible=true and the radar provider natively extracts 1:1 mm/h rates covering
+        // the full forecast horizon (GeoSphere, MET Norway, or LibreWXR with showIfRainWithin <= 60m),
+        // fetch radar first and skip Open-Meteo completely when dry (~85% fewer Open-Meteo requests).
+        const radarFirstEligible = alwaysVisible
+            && !isChartOnly
+            && Boolean(provider?.hasRadarAnalysis)
+            && (Number(provider.maxFutureMin) || 0) >= clampedShowWithin - 5;
+
+        let analysis;
+        let activeProvider = provider;
+        let radarPayload = null;
+
+        if (radarFirstEligible) {
+            const fetched = await fetchRadarWithFallback(null);
+            if (fetched.nativeResult) return fetched.nativeResult;
+            activeProvider = fetched.activeProvider;
+            radarPayload = fetched.radarPayload;
+
+            if (radarPayload && radarPayload.radarAnalysis && Array.isArray(radarPayload.radarAnalysis.rainTimeline) && radarPayload.radarAnalysis.rainTimeline.length > 0) {
+                const { radarAnalysis: ra, ...payloadWithoutAnalysis } = radarPayload;
+                let precipType = null;
+                if (ra.hasPrecipitation) {
+                    const om = await loadOpenMeteo(true);
+                    precipType = om?.precipType || "rain";
+                    usesOpenMeteo = !openMeteoFailed;
+                } else {
+                    usesOpenMeteo = false;
+                }
+                return {
+                    activeProvider,
+                    shouldShow: true,
+                    analysis: {
+                        hasPrecipitation: ra.hasPrecipitation,
+                        rainSummary: ra.rainSummary,
+                        rainTimeline: ra.rainTimeline,
+                        precipType,
+                        stats: ra.stats
+                    },
+                    precipType,
+                    activeAlert: null,
+                    radarPayload: payloadWithoutAnalysis,
+                    openMeteoFailed,
+                    usesOpenMeteo
+                };
+            }
+            analysis = await loadOpenMeteo(true);
+            usesOpenMeteo = !openMeteoFailed;
+        } else {
+            analysis = await loadOpenMeteo(alwaysVisible && !isChartOnly);
+            const shouldShow = alwaysVisible || analysis.hasPrecipitation;
+            if (shouldShow && !isChartOnly) {
+                const fetched = await fetchRadarWithFallback(analysis.precipType);
+                if (fetched.nativeResult) return fetched.nativeResult;
+                activeProvider = fetched.activeProvider;
+                radarPayload = fetched.radarPayload;
             }
         }
 
@@ -715,7 +769,8 @@ module.exports = NodeHelper.create({
             precipType: effectiveAnalysis.precipType,
             activeAlert: null,
             radarPayload: cleanRadarPayload,
-            openMeteoFailed
+            openMeteoFailed,
+            usesOpenMeteo
         };
     },
 
@@ -873,6 +928,9 @@ module.exports = NodeHelper.create({
             }
 
             const { activeProvider, shouldShow, analysis, precipType, radarPayload, openMeteoFailed } = result;
+            const usesOpenMeteo = typeof result.usesOpenMeteo === "boolean"
+                ? result.usesOpenMeteo
+                : !activeProvider.nativePrecipitationData;
             let activeAlert = result.activeAlert || null;
             if (!activeAlert && shouldShow && config.showAlerts !== false && alertSource) {
                 activeAlert = await fetchExternalAlert(parsedLat, parsedLon, nowMs, {
@@ -973,7 +1031,7 @@ module.exports = NodeHelper.create({
             this.sendSocketNotification("SHOW_RADAR", {
                 instanceId: state.instanceId,
                 show: shouldShow,
-                providerMeta: getProviderPublicMeta(activeProvider, !activeProvider.nativePrecipitationData, Boolean(alertSource)),
+                providerMeta: getProviderPublicMeta(activeProvider, usesOpenMeteo, Boolean(alertSource)),
                 forecastHorizonMin,
                 precipType,
                 activeAlert,

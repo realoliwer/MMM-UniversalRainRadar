@@ -39,7 +39,9 @@ async function fetchMetadata(metadataCache, log) {
             }
         }
         entries.sort((a, b) => a.ts - b.ts);
-        const maxZoom = Number.isInteger(data?.maxzoom) ? data.maxzoom : METNO_GLOBAL_MAX_ZOOM;
+        const maxZoom = Number.isInteger(data?.maxzoom)
+            ? Math.max(1, Math.min(METNO_GLOBAL_MAX_ZOOM, data.maxzoom))
+            : METNO_GLOBAL_MAX_ZOOM;
         return { entries, maxZoom };
     };
 
@@ -69,9 +71,8 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     const baseHourMs = Math.floor(nowMs / 3600000) * 3600000;
     const { tileZoom, tiles } = computeVisibleTiles(viewport, meta.maxZoom, 0);
 
-    const frames = await mapWithConcurrency(selected, 4, async (entry) => {
-        const frameTiles = [];
-        for (const tile of tiles) {
+    const frames = await mapWithConcurrency(selected, 3, async (entry) => {
+        const settled = await Promise.all(tiles.map(async (tile) => {
             const tileUrl = entry.template
                 .replaceAll("{z}", String(tile.z))
                 .replaceAll("{x}", String(tile.x))
@@ -85,13 +86,13 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                     frameCache,
                     ttlMs: 60 * 60 * 1000
                 });
-                if (proxiedUrl) {
-                    frameTiles.push({ z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl });
-                }
+                return proxiedUrl ? { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl } : null;
             } catch (error) {
                 log("DEBUG", `[MET Norway Global] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
+                return null;
             }
-        }
+        }));
+        const frameTiles = settled.filter(Boolean);
         return frameTiles.length > 0
             ? {
                 timestamp: new Date(entry.ts).toISOString(),

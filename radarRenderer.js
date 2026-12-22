@@ -281,6 +281,14 @@
     function smoothGridInValueSpace(grid, rows, cols, cloudBlur) {
         const blurVal = Math.max(0, Number(cloudBlur) || 0);
         if (blurVal === 0 || rows < 3 || cols < 3) return grid;
+        let hasSignal = false;
+        for (let i = 0; i < grid.length; i++) {
+            if (grid[i] > 0) {
+                hasSignal = true;
+                break;
+            }
+        }
+        if (!hasSignal) return grid;
         const sigma = Math.min(3.5, Math.sqrt(blurVal) * 0.48);
         const radius = Math.max(1, Math.ceil(sigma * 2));
         const kernelSize = radius * 2 + 1;
@@ -1244,7 +1252,8 @@
             this.ingestSeq = 0;
             this.motionRecomputeTimer = null;
             this.onFrameReady = null;
-            this.lastDrawnKey = null;
+            this.scratchCanvas = null;
+            this.scratchCtx = null;
             this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
         }
 
@@ -1275,7 +1284,6 @@
                 this.imageData32 = buffers.imageData32;
                 this.hasRenderedPixels = false;
             }
-            this.lastDrawnKey = null;
             return true;
         }
 
@@ -1330,7 +1338,6 @@
                 this.motionRecomputeTimer = null;
                 if (seq !== this.ingestSeq) return;
                 this.recomputeMotionVectors();
-                this.lastDrawnKey = null;
             }, 100);
         }
 
@@ -1360,11 +1367,24 @@
             if (typeof document === "undefined" || this.canvasWidth <= 0 || this.canvasHeight <= 0) {
                 return;
             }
-            const off = document.createElement("canvas");
-            off.width = this.canvasWidth;
-            off.height = this.canvasHeight;
-            const ctx = typeof off.getContext === "function" ? off.getContext("2d") : null;
-            if (!ctx || typeof ctx.drawImage !== "function") return;
+            // Reuse a single CPU-backed offscreen canvas across frames to avoid 24x DOM allocations & GPU readback stalls
+            let off = this.scratchCanvas;
+            let ctx = this.scratchCtx;
+            if (!off || !ctx) {
+                off = document.createElement("canvas");
+                ctx = typeof off.getContext === "function"
+                    ? (off.getContext("2d", { willReadFrequently: true }) || off.getContext("2d"))
+                    : null;
+                if (!ctx || typeof ctx.drawImage !== "function") return;
+                this.scratchCanvas = off;
+                this.scratchCtx = ctx;
+            }
+            if (off.width !== this.canvasWidth || off.height !== this.canvasHeight) {
+                off.width = this.canvasWidth;
+                off.height = this.canvasHeight;
+            } else if (typeof ctx.clearRect === "function") {
+                ctx.clearRect(0, 0, off.width, off.height);
+            }
 
             const isYr = this.tilePixelMode === "yr-chroma";
             const isDbzRaw = this.tilePixelMode === "dbz-raw";
@@ -1397,9 +1417,8 @@
                 }
             }
 
-            frame.composite = off;
-
             if (typeof ctx.getImageData !== "function") {
+                frame.composite = off;
                 frame.ready = true;
                 return;
             }
@@ -1455,17 +1474,20 @@
                 this.motionVectors = [];
                 return;
             }
+            const isNumeric = this.tilePixelMode === "yr-chroma" || this.tilePixelMode === "dbz-raw";
             const scaleX = this.canvasWidth / MOTION_GRID_DIM;
             const scaleY = this.canvasHeight / MOTION_GRID_DIM;
             const half = Math.floor(MOTION_GRID_DIM / 2);
             const rawGlobal = [];
-            const rawQuads = [[], [], [], []];
-            const quadRegions = [
-                [0, half, 0, half],
-                [0, half, half, MOTION_GRID_DIM],
-                [half, MOTION_GRID_DIM, 0, half],
-                [half, MOTION_GRID_DIM, half, MOTION_GRID_DIM]
-            ];
+            const rawQuads = isNumeric ? null : [[], [], [], []];
+            const quadRegions = isNumeric
+                ? null
+                : [
+                    [0, half, 0, half],
+                    [0, half, half, MOTION_GRID_DIM],
+                    [half, MOTION_GRID_DIM, 0, half],
+                    [half, MOTION_GRID_DIM, half, MOTION_GRID_DIM]
+                ];
 
             for (let i = 0; i < this.radarFrames.length - 1; i++) {
                 const fA = this.radarFrames[i];
@@ -1475,7 +1497,9 @@
                 if (!fA.motionGrid || !fB.motionGrid) {
                     const zero = { dx: 0, dy: 0, confidence: 0, dtScale };
                     rawGlobal.push(zero);
-                    for (let q = 0; q < 4; q++) rawQuads[q].push(zero);
+                    if (rawQuads) {
+                        for (let q = 0; q < 4; q++) rawQuads[q].push(zero);
+                    }
                     continue;
                 }
                 const gmv = estimateMotionVector(fA.motionGrid, fB.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, 10);
@@ -1484,28 +1508,34 @@
                 gmv.dtScale = dtScale;
                 rawGlobal.push(gmv);
 
-                for (let q = 0; q < 4; q++) {
-                    const [r0, r1, c0, c1] = quadRegions[q];
-                    const qmv = estimateMotionVectorRegion(fA.motionGrid, fB.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, r0, r1, c0, c1, 10);
-                    if (qmv.confidence > 0.25) {
-                        // Blend quadrant flow gently with global flow and clamp divergence to prevent edge shear
-                        const w = Math.min(0.55, qmv.confidence);
-                        const rawDx = (qmv.dx * scaleX) * w + gmv.dx * (1 - w);
-                        const rawDy = (qmv.dy * scaleY) * w + gmv.dy * (1 - w);
-                        const maxDelta = 3.0;
-                        rawQuads[q].push({
-                            dx: gmv.dx + Math.max(-maxDelta, Math.min(maxDelta, rawDx - gmv.dx)),
-                            dy: gmv.dy + Math.max(-maxDelta, Math.min(maxDelta, rawDy - gmv.dy)),
-                            confidence: qmv.confidence,
-                            dtScale
-                        });
-                    } else {
-                        rawQuads[q].push({ dx: gmv.dx, dy: gmv.dy, confidence: gmv.confidence * 0.5, dtScale });
+                if (rawQuads) {
+                    for (let q = 0; q < 4; q++) {
+                        const [r0, r1, c0, c1] = quadRegions[q];
+                        const qmv = estimateMotionVectorRegion(fA.motionGrid, fB.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, r0, r1, c0, c1, 10);
+                        if (qmv.confidence > 0.25) {
+                            // Blend quadrant flow gently with global flow and clamp divergence to prevent edge shear
+                            const w = Math.min(0.55, qmv.confidence);
+                            const rawDx = (qmv.dx * scaleX) * w + gmv.dx * (1 - w);
+                            const rawDy = (qmv.dy * scaleY) * w + gmv.dy * (1 - w);
+                            const maxDelta = 3.0;
+                            rawQuads[q].push({
+                                dx: gmv.dx + Math.max(-maxDelta, Math.min(maxDelta, rawDx - gmv.dx)),
+                                dy: gmv.dy + Math.max(-maxDelta, Math.min(maxDelta, rawDy - gmv.dy)),
+                                confidence: qmv.confidence,
+                                dtScale
+                            });
+                        } else {
+                            rawQuads[q].push({ dx: gmv.dx, dy: gmv.dy, confidence: gmv.confidence * 0.5, dtScale });
+                        }
                     }
                 }
             }
 
             const smGlobal = smoothMotionVectors(rawGlobal);
+            if (isNumeric) {
+                this.motionVectors = smGlobal;
+                return;
+            }
             const smQuads = rawQuads.map(smoothMotionVectors);
             this.motionVectors = smGlobal.map((g, i) => ({
                 dx: g.dx,
@@ -1570,7 +1600,6 @@
                             entry.img = img;
                             this.processFramePixels(entry);
                             this.scheduleMotionRecompute(seq);
-                            this.lastDrawnKey = null;
                             if (typeof this.onFrameReady === "function") this.onFrameReady();
                         },
                         () => {
@@ -1590,7 +1619,6 @@
                                 entry.ready = true;
                             }
                             this.scheduleMotionRecompute(seq);
-                            this.lastDrawnKey = null;
                             if (typeof this.onFrameReady === "function") this.onFrameReady();
                         }
                     };
@@ -1611,7 +1639,6 @@
                 return entry;
             });
 
-            this.lastDrawnKey = null;
             return this.radarFrames.length > 0;
         }
 
@@ -1840,7 +1867,8 @@
             this.imageData = null;
             this.imageData32 = null;
             this.hasRenderedPixels = false;
-            this.lastDrawnKey = null;
+            this.scratchCanvas = null;
+            this.scratchCtx = null;
             this.onFrameReady = null;
             this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
         }
