@@ -447,7 +447,7 @@ async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchF
     const minPrecipitation = config.minPrecipitation ?? 0.1;
     const viewportQuery = isChartOnly ? null : computeViewportQuery(config, lat, lon);
     const forecastHorizon = Math.max(clampedShowWithin, SPARKLINE_HORIZON_MINUTES, clampedFuture);
-    const fullStartMs = Math.min(baseNowMs - clampedPast * 60000, nowMs - RADAR_SLOT_MINUTES * 60000);
+    const fullStartMs = baseNowMs - Math.max(clampedPast, RADAR_SLOT_MINUTES) * 60000;
 
     const fetchFull = async () => {
         const startIso = new Date(fullStartMs).toISOString();

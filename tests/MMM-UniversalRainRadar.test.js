@@ -719,5 +719,27 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
             ]
         };
         assert.equal(h2.mod.getAlertItems().length, 1);
+
+        // 4) RadarGridRenderer.buildProjectionLut clears canvas even when pixel dimensions stay identical (no ghost pixels on bbox shift)
+        let gridClears = 0;
+        const gridCanvas = {
+            width: 4,
+            height: 4,
+            getContext: () => ({
+                createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+                putImageData: () => {},
+                clearRect: () => { gridClears++; }
+            })
+        };
+        const gr = new h2.context.MMMUniversalRainRadar.RadarGridRenderer({
+            lat: 53.55, lon: 9.99, zoomLevel: 9, width: "4px", height: "4px",
+            radarOpacity: 0.75, darkMode: true, smoothAnimation: true
+        });
+        gr.radarBbox = [100, 100, 110, 110];
+        gr.gridRows = 11;
+        gr.gridCols = 11;
+        gr.hasRenderedPixels = true;
+        gr.buildProjectionLut(gridCanvas, { clientWidth: 4, clientHeight: 4 });
+        assert.equal(gridClears, 1, "Re-allocating buffers at identical canvas size must clearRect so stale pixels cannot linger");
     });
 });

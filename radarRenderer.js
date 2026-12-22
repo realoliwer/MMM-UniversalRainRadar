@@ -741,13 +741,17 @@
         return motionGrid;
     }
 
-    function allocateCanvasBuffers(canvasEl, w, h) {
-        if (canvasEl && (canvasEl.width !== w || canvasEl.height !== h)) {
-            canvasEl.width = w;
-            canvasEl.height = h;
+    function allocateCanvasBuffers(canvasEl, w, h, clearExisting = false) {
+        const ctx = canvasEl && typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
+        if (canvasEl) {
+            if (canvasEl.width !== w || canvasEl.height !== h) {
+                canvasEl.width = w;
+                canvasEl.height = h;
+            } else if (clearExisting && ctx && typeof ctx.clearRect === "function") {
+                ctx.clearRect(0, 0, w, h);
+            }
         }
         const totalPixels = w * h;
-        const ctx = canvasEl && typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
         const imageData = ctx && typeof ctx.createImageData === "function"
             ? ctx.createImageData(w, h)
             : { width: w, height: h, data: new Uint8ClampedArray(totalPixels * 4) };
@@ -1029,7 +1033,7 @@
             const scale = Math.min(1, MAX_CANVAS_DIM / Math.max(cssW, cssH));
             const canvasW = Math.max(1, Math.round(cssW * scale));
             const canvasH = Math.max(1, Math.round(cssH * scale));
-            const buffers = allocateCanvasBuffers(canvasEl, canvasW, canvasH);
+            const buffers = allocateCanvasBuffers(canvasEl, canvasW, canvasH, Boolean(this.hasRenderedPixels));
 
             this.canvasWidth = canvasW;
             this.canvasHeight = canvasH;
@@ -1266,7 +1270,7 @@
             this.viewportBbox3857 = computeViewportMercatorBbox(this.config, cssW, cssH);
 
             if (!sameCanvasDims) {
-                const buffers = allocateCanvasBuffers(canvasEl, canvasW, canvasH);
+                const buffers = allocateCanvasBuffers(canvasEl, canvasW, canvasH, Boolean(this.hasRenderedPixels));
                 this.imageData = buffers.imageData;
                 this.imageData32 = buffers.imageData32;
                 this.hasRenderedPixels = false;

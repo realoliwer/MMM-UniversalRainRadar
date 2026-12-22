@@ -351,7 +351,10 @@ async function fetchData({ lat, lon, config, nowMs, viewport, metadataCache, log
         };
     });
     const radarAnalysis = futurePoints.length >= 2
-        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120)
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120, {
+            nowMs,
+            slotMinutes: SLOT_MINUTES
+        })
         : null;
 
     return Object.assign({}, bundle.basePayload, { radarAnalysis });

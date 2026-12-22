@@ -189,7 +189,7 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
         .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
     const radarAnalysis = futurePoints.length >= 2
-        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120)
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120, { nowMs })
         : null;
 
     return {

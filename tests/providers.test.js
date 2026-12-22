@@ -828,4 +828,42 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.equal(later.eventEn, "Wind Advisory");
         assert.equal(later.count, 1);
     });
+
+    it("avoids misrouting neighboring capitals (Zagreb, Bucharest, Chisinau, Trieste, Lublin) and handles edge cases in analysis/cache", () => {
+        // Border capitals must fall through to meteoalarm-geo (Nominatim ISO country) instead of Ukraine/Slovenia/Latvia rectangles
+        assert.equal(alerts.resolveAlertSource(45.8150, 15.9819)?.id, "meteoalarm-geo", "Zagreb (Croatia) must not route to Slovenia");
+        assert.equal(alerts.resolveAlertSource(45.6495, 13.7768)?.id, "meteoalarm-geo", "Trieste (Italy) must not route to Slovenia");
+        assert.equal(alerts.resolveAlertSource(44.4268, 26.1025)?.id, "meteoalarm-geo", "Bucharest (Romania) must not route to Ukraine");
+        assert.equal(alerts.resolveAlertSource(47.0105, 28.8638)?.id, "meteoalarm-geo", "Chisinau (Moldova) must not route to Ukraine");
+        assert.equal(alerts.resolveAlertSource(51.2465, 22.5684)?.id, "meteoalarm-geo", "Lublin (Poland) must not route to Ukraine");
+        assert.equal(alerts.resolveAlertSource(55.9349, 23.3137)?.id, "meteoalarm-geo", "Siauliai (Lithuania) must not route to Latvia");
+
+        // rankAndDedupeAlerts skips empty/control-char top candidates so source/onset/expires always match items[0]
+        const ranked = base.rankAndDedupeAlerts([
+            { severity: "extreme", rank: 4, onsetMs: 1000, eventEn: "\u0000  ", eventDe: "", source: "Broken", onset: "2026-01-01T00:00:00Z" },
+            { severity: "moderate", rank: 2, onsetMs: 2000, eventEn: "Heavy Rain", eventDe: "Starkregen", source: "RealFeed", onset: "2026-01-01T01:00:00Z", expires: "2026-01-01T03:00:00Z" }
+        ]);
+        assert.equal(ranked.eventEn, "Heavy Rain");
+        assert.equal(ranked.source, "RealFeed");
+        assert.equal(ranked.onset, "2026-01-01T01:00:00Z");
+
+        // buildRadarAnalysisFromTimeline must not throw when timestampMs is omitted
+        const noTs = base.buildRadarAnalysisFromTimeline([
+            { mins: 0, rateMmH: 0 },
+            { mins: 10, rateMmH: 1.5 },
+            { mins: 20, rateMmH: 0 }
+        ], 0.1, 120);
+        assert.equal(noTs.hasPrecipitation, true);
+        assert.equal(noTs.rainSummary.firstTimestamp, null);
+
+        // MetadataCache promotes hot keys (true LRU) and sweeps expired entries before evicting live ones
+        const mc = new base.MetadataCache(60000);
+        mc.set("hot", { v: 1 }, 60000, 1000);
+        for (let i = 0; i < 255; i++) {
+            mc.set(`old-${i}`, { i }, 100, 1000);
+        }
+        assert.deepEqual(mc.get("hot", 1500), { v: 1 });
+        mc.set("new", { v: 2 }, 60000, 1500);
+        assert.deepEqual(mc.get("hot", 1600), { v: 1 }, "Recently read key must survive eviction via LRU + expired sweep");
+    });
 });

@@ -81,7 +81,12 @@ async function fetchMetadata(metadataCache, log) {
             n0qMeta = await fetchSafeJson(IEM_NEXRAD_META_URL, 64 * 1024, "IEM NEXRAD Meta", 8000);
         } catch (error) {
             if (metadataCache) {
-                metadataCache.set(n0qKey, { unavailable: true, message: error.message }, 90 * 1000);
+                metadataCache.set(n0qKey, {
+                    unavailable: true,
+                    message: error.message,
+                    errorCode: error.errorCode || (error.httpStatus === 429 ? "RATE_LIMIT" : (error.httpStatus ? "API_HTTP" : "TIMEOUT")),
+                    httpStatus: Number.isInteger(error.httpStatus) ? error.httpStatus : null
+                }, 90 * 1000);
             }
             throw error;
         }
@@ -112,7 +117,8 @@ async function fetchMetadata(metadataCache, log) {
 
     if (n0qRes?.unavailable) {
         const err = new Error(n0qRes.message || "IEM temporarily unavailable");
-        err.errorCode = "TIMEOUT";
+        err.errorCode = n0qRes.errorCode || "TIMEOUT";
+        if (Number.isInteger(n0qRes.httpStatus)) err.httpStatus = n0qRes.httpStatus;
         throw err;
     }
 

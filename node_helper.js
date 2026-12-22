@@ -95,6 +95,7 @@ function resetInstanceCounters(state) {
     state.pollDeferred = false;
     state.lastProviderId = null;
     state.lastGoodAnalysis = null;
+    state.lastGoodAnalysisAtMs = 0;
     state.loggedNotices = new Set();
 }
 
@@ -185,6 +186,7 @@ module.exports = NodeHelper.create({
                 pollDeferred: false,
                 lastProviderId: null,
                 lastGoodAnalysis: null,
+                lastGoodAnalysisAtMs: 0,
                 loggedNotices: new Set()
             });
         }
@@ -572,18 +574,25 @@ module.exports = NodeHelper.create({
             if (!alwaysVisible || isChartOnly) {
                 throw error;
             }
-            const reused = Boolean(state?.lastGoodAnalysis);
+            const lastGoodAgeMs = state?.lastGoodAnalysisAtMs ? (nowMs - state.lastGoodAnalysisAtMs) : 0;
+            const hasFreshLastGood = Boolean(
+                state?.lastGoodAnalysis
+                && lastGoodAgeMs >= 0
+                && lastGoodAgeMs < STALE_HIDE_AFTER_MS
+            );
             logFn(
                 "INFO",
-                `[Open-Meteo] Point forecast temporarily unavailable (${error.message}); continuing with radar map because alwaysVisible=true${reused ? " (keeping last valid sparkline)" : ""}.`
+                `[Open-Meteo] Point forecast temporarily unavailable (${error.message}); continuing with radar map because alwaysVisible=true${hasFreshLastGood ? " (keeping last valid sparkline)" : ""}.`
             );
-            analysis = state?.lastGoodAnalysis || {
-                hasPrecipitation: false,
-                rainSummary: null,
-                rainTimeline: [],
-                precipType: null,
-                stats: { centerPeakMmH: 0, areaPeakMmH: 0 }
-            };
+            analysis = hasFreshLastGood
+                ? state.lastGoodAnalysis
+                : {
+                    hasPrecipitation: false,
+                    rainSummary: null,
+                    rainTimeline: [],
+                    precipType: null,
+                    stats: { centerPeakMmH: 0, areaPeakMmH: 0 }
+                };
         }
 
         const shouldShow = alwaysVisible || analysis.hasPrecipitation;
@@ -877,6 +886,7 @@ module.exports = NodeHelper.create({
             }
             if (!openMeteoFailed && analysis && Array.isArray(analysis.rainTimeline)) {
                 state.lastGoodAnalysis = analysis;
+                state.lastGoodAnalysisAtMs = nowMs;
             }
             if (state.lastProviderId && state.lastProviderId !== activeProvider.id && activeProvider.id === provider.id) {
                 logFn("INFO", `[${activeProvider.id}] Primary radar provider recovered; switching back from fallback '${state.lastProviderId}'.`);
@@ -969,7 +979,7 @@ module.exports = NodeHelper.create({
                 activeAlert,
                 rainSummary: analysis.rainSummary,
                 rainTimeline: alignedTimeline,
-                radarPayload
+                radarPayload: shouldShow ? radarPayload : null
             });
         } catch (error) {
             if (!isCurrentRun()) {
