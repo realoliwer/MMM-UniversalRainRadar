@@ -85,6 +85,8 @@ function resetInstanceCounters(state) {
     state.lastSuccessMs = 0;
     state.lastSuccessMonotonicMs = 0;
     state.lastShown = false;
+    state.lastHasPrecipitation = false;
+    state.activeProviderMinPollMs = VISIBLE_POLL_INTERVAL_MS;
     state.hasCheckedOnce = false;
     state.isOutOfCoverage = false;
     state.isSuspended = false;
@@ -176,6 +178,8 @@ module.exports = NodeHelper.create({
                 isCheckingWeather: false,
                 configVersion: 0,
                 lastShown: false,
+                lastHasPrecipitation: false,
+                activeProviderMinPollMs: VISIBLE_POLL_INTERVAL_MS,
                 hasCheckedOnce: false,
                 isOutOfCoverage: false,
                 isSuspended: false,
@@ -229,8 +233,13 @@ module.exports = NodeHelper.create({
 
     getRefreshThresholdMs: function(state) {
         const configuredInterval = parseFiniteNumber(state?.config?.updateInterval, 600000, 60000, MAX_UPDATE_INTERVAL_MS);
+        const providerMinMs = parseFiniteNumber(state?.activeProviderMinPollMs, VISIBLE_POLL_INTERVAL_MS, 60000, MAX_UPDATE_INTERVAL_MS);
         const isVisible = Boolean(state?.lastShown || state?.config?.alwaysVisible);
-        return isVisible ? Math.min(configuredInterval, VISIBLE_POLL_INTERVAL_MS) : configuredInterval;
+        const hasPrecip = Boolean(state?.lastHasPrecipitation);
+        if (isVisible && hasPrecip) {
+            return Math.max(providerMinMs, Math.min(configuredInterval, VISIBLE_POLL_INTERVAL_MS));
+        }
+        return isVisible ? Math.max(providerMinMs, configuredInterval) : configuredInterval;
     },
 
     formatInstanceTag: function(instanceId) {
@@ -437,10 +446,15 @@ module.exports = NodeHelper.create({
         }
     },
 
-    scheduleRegularUpdates: function(state, isVisible) {
+    scheduleRegularUpdates: function(state, isVisible, hasPrecipitation = state?.lastHasPrecipitation, providerMinPollMs = state?.activeProviderMinPollMs) {
         if (!this.isInstanceActive(state) || state.isOutOfCoverage) return;
         const configuredInterval = parseFiniteNumber(state.config?.updateInterval, 600000, 60000, MAX_UPDATE_INTERVAL_MS);
-        const interval = isVisible ? Math.min(configuredInterval, VISIBLE_POLL_INTERVAL_MS) : configuredInterval;
+        const providerMinMs = parseFiniteNumber(providerMinPollMs, VISIBLE_POLL_INTERVAL_MS, 60000, MAX_UPDATE_INTERVAL_MS);
+        const interval = isVisible
+            ? (hasPrecipitation
+                ? Math.max(providerMinMs, Math.min(configuredInterval, VISIBLE_POLL_INTERVAL_MS))
+                : Math.max(providerMinMs, configuredInterval))
+            : configuredInterval;
         if ((state.updateTimer || state.staggerTimer) && state.updateIntervalMs === interval) {
             return;
         }
@@ -487,7 +501,7 @@ module.exports = NodeHelper.create({
         };
         this.log(
             "DEBUG",
-            `${this.formatInstanceTag(state.instanceId)}Polling interval set to ${Math.round(interval / 1000)}s (visible=${isVisible}${staggerMs > 0 ? `, stagger=+${Math.round(staggerMs / 1000)}s` : ""}).`,
+            `${this.formatInstanceTag(state.instanceId)}Polling interval set to ${Math.round(interval / 1000)}s (visible=${isVisible}, precip=${Boolean(hasPrecipitation)}${staggerMs > 0 ? `, stagger=+${Math.round(staggerMs / 1000)}s` : ""}).`,
             state.config
         );
         if (staggerMs > 0) {
@@ -618,9 +632,14 @@ module.exports = NodeHelper.create({
         const alwaysVisible = Boolean(config.alwaysVisible);
         let analysis;
         let openMeteoFailed = false;
+        // When alwaysVisible=true and the radar provider extracts 1:1 live mm/h rates (GeoSphere, MET Norway, LibreWXR),
+        // Open-Meteo mainly supplies precipitation type (rain/snow/sleet) -> cache for 25 min instead of 12 min.
+        const openMeteoTtlMs = (alwaysVisible && !isChartOnly && Boolean(provider?.hasRadarAnalysis))
+            ? 25 * 60 * 1000
+            : undefined;
 
         try {
-            analysis = await fetchOpenMeteoForecast(lat, lon, nowMs, config, logFn, this.metadataCache);
+            analysis = await fetchOpenMeteoForecast(lat, lon, nowMs, config, logFn, this.metadataCache, openMeteoTtlMs);
         } catch (error) {
             openMeteoFailed = true;
             if (!alwaysVisible || isChartOnly) {
@@ -679,6 +698,7 @@ module.exports = NodeHelper.create({
                         nowMs,
                         isChartOnly: false,
                         shouldPrefetchFull: true,
+                        metadataCache: this.metadataCache,
                         log: logFn
                     });
                     return {
@@ -850,6 +870,7 @@ module.exports = NodeHelper.create({
                         nowMs,
                         isChartOnly,
                         shouldPrefetchFull: alwaysVisible || state.lastShown,
+                        metadataCache: this.metadataCache,
                         log: logFn
                     });
                     result = {
@@ -988,9 +1009,22 @@ module.exports = NodeHelper.create({
 
             state.hasCheckedOnce = true;
             state.lastProviderId = activeProvider.id;
-            if (shouldShow !== state.lastShown) {
+            const nextHasPrecip = Boolean(analysis.hasPrecipitation);
+            const nextProviderMinPollMs = parseFiniteNumber(
+                activeProvider.minVisiblePollIntervalMs,
+                VISIBLE_POLL_INTERVAL_MS,
+                60000,
+                MAX_UPDATE_INTERVAL_MS
+            );
+            if (
+                shouldShow !== state.lastShown
+                || nextHasPrecip !== state.lastHasPrecipitation
+                || nextProviderMinPollMs !== state.activeProviderMinPollMs
+            ) {
                 state.lastShown = shouldShow;
-                this.scheduleRegularUpdates(state, shouldShow);
+                state.lastHasPrecipitation = nextHasPrecip;
+                state.activeProviderMinPollMs = nextProviderMinPollMs;
+                this.scheduleRegularUpdates(state, shouldShow, nextHasPrecip, nextProviderMinPollMs);
             }
 
             state.retryAttempts = 0;

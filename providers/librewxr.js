@@ -47,56 +47,63 @@ function sampleDbzPngMmH(buf, px, py) {
 
 async function fetchMetadata(apiUrl, metadataCache, log) {
     const cacheKey = `librewxr:meta:${apiUrl}`;
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
-
-    log("DEBUG", `[LibreWXR] Fetching index: ${apiUrl}`);
-    const data = await fetchSafeJson(apiUrl, 256 * 1024, "LibreWXR API");
-    const isDefaultApi = apiUrl === DEFAULT_LIBREWXR_URL;
-    let host = sanitizeHttpsUrl(data?.host, { allowPrivateLan: false })?.replace(/\/$/, "") || null;
-    if (!host && !isDefaultApi) {
-        // For self-hosted customApiUrl, allow a private-LAN tile host ONLY if it shares the exact configured origin
-        const candidate = sanitizeHttpsUrl(data?.host, { allowPrivateLan: true });
-        if (candidate) {
-            try {
-                if (new URL(candidate).origin === new URL(apiUrl).origin) {
-                    host = candidate.replace(/\/$/, "");
+    const fetcher = async () => {
+        log("DEBUG", `[LibreWXR] Fetching index: ${apiUrl}`);
+        const data = await fetchSafeJson(apiUrl, 256 * 1024, "LibreWXR API");
+        const isDefaultApi = apiUrl === DEFAULT_LIBREWXR_URL;
+        let host = sanitizeHttpsUrl(data?.host, { allowPrivateLan: false })?.replace(/\/$/, "") || null;
+        if (!host && !isDefaultApi) {
+            // For self-hosted customApiUrl, allow a private-LAN tile host ONLY if it shares the exact configured origin
+            const candidate = sanitizeHttpsUrl(data?.host, { allowPrivateLan: true });
+            if (candidate) {
+                try {
+                    if (new URL(candidate).origin === new URL(apiUrl).origin) {
+                        host = candidate.replace(/\/$/, "");
+                    }
+                } catch {
+                    host = null;
                 }
-            } catch {
-                host = null;
             }
         }
-    }
-    if (!host) {
-        const err = new Error("LibreWXR response missing valid public HTTPS host");
-        err.errorCode = "INVALID_RESPONSE";
-        throw err;
-    }
-
-    const past = Array.isArray(data?.radar?.past) ? data.radar.past : [];
-    const nowcast = Array.isArray(data?.radar?.nowcast) ? data.radar.nowcast : [];
-    const byTs = new Map();
-    let latestPastMs = 0;
-
-    const isSafePath = (p) => typeof p === "string" && /^\/[a-zA-Z0-9/_.-]+$/.test(p) && !p.startsWith("//") && !p.includes("..");
-
-    for (const item of past) {
-        const ts = Number(item?.time) * 1000;
-        if (Number.isFinite(ts) && isSafePath(item?.path)) {
-            if (ts > latestPastMs) latestPastMs = ts;
-            byTs.set(ts, { ts, path: item.path, isForecast: false });
+        if (!host) {
+            const err = new Error("LibreWXR response missing valid public HTTPS host");
+            err.errorCode = "INVALID_RESPONSE";
+            throw err;
         }
-    }
-    for (const item of nowcast) {
-        const ts = Number(item?.time) * 1000;
-        if (Number.isFinite(ts) && isSafePath(item?.path) && !byTs.has(ts)) {
-            byTs.set(ts, { ts, path: item.path, isForecast: true });
-        }
-    }
 
-    const entries = [...byTs.values()].sort((a, b) => a.ts - b.ts);
-    const result = { host, entries, latestPastMs };
-    metadataCache.set(cacheKey, result, 4 * 60 * 1000);
+        const past = Array.isArray(data?.radar?.past) ? data.radar.past : [];
+        const nowcast = Array.isArray(data?.radar?.nowcast) ? data.radar.nowcast : [];
+        const byTs = new Map();
+        let latestPastMs = 0;
+
+        const isSafePath = (p) => typeof p === "string" && /^\/[a-zA-Z0-9/_.-]+$/.test(p) && !p.startsWith("//") && !p.includes("..");
+
+        for (const item of past) {
+            const ts = Number(item?.time) * 1000;
+            if (Number.isFinite(ts) && isSafePath(item?.path)) {
+                if (ts > latestPastMs) latestPastMs = ts;
+                byTs.set(ts, { ts, path: item.path, isForecast: false });
+            }
+        }
+        for (const item of nowcast) {
+            const ts = Number(item?.time) * 1000;
+            if (Number.isFinite(ts) && isSafePath(item?.path) && !byTs.has(ts)) {
+                byTs.set(ts, { ts, path: item.path, isForecast: true });
+            }
+        }
+
+        const entries = [...byTs.values()].sort((a, b) => a.ts - b.ts);
+        return { host, entries, latestPastMs };
+    };
+
+    // LibreWXR publishes new composites every 10 min -> 9-min metadata cache with in-flight deduplication
+    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+        return metadataCache.getOrFetch(cacheKey, 9 * 60 * 1000, fetcher);
+    }
+    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
+    if (cached) return cached;
+    const result = await fetcher();
+    if (metadataCache) metadataCache.set(cacheKey, result, 9 * 60 * 1000);
     return result;
 }
 
@@ -155,7 +162,7 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                     label: "LibreWXR Tile",
                     frameCache,
                     rateLimiter: librewxrLimiter,
-                    ttlMs: 30 * 60 * 1000
+                    ttlMs: entry.isForecast ? 30 * 60 * 1000 : 60 * 60 * 1000
                 });
                 if (proxiedUrl) {
                     if (tile.x === centerTileX && tile.y === centerTileY) {
@@ -226,6 +233,8 @@ module.exports = {
     maxPastMin: LIBREWXR_MAX_PAST_MIN,
     maxFutureMin: LIBREWXR_MAX_FUTURE_MIN,
     nativeStepMin: 10,
+    minVisiblePollIntervalMs: 10 * 60 * 1000,
+    hasRadarAnalysis: true,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
         light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"

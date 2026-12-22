@@ -196,18 +196,23 @@ function rasterizeGeoJsonFrames(responses, bbox) {
 
 async function fetchMetadata(metadataCache, log) {
     const cacheKey = "geosphere:nowcast:meta";
-    const cached = metadataCache.get(cacheKey);
+    const fetcher = async () => {
+        log("DEBUG", `[GeoSphere] Fetching nowcast metadata: ${GEOSPHERE_META_URL}`);
+        const data = await rateLimit(() => fetchSafeJson(GEOSPHERE_META_URL, 512 * 1024, "GeoSphere Metadata"));
+        const reftimes = Array.isArray(data.available_forecast_reftimes)
+            ? data.available_forecast_reftimes
+                .filter(s => typeof s === "string" && Number.isFinite(Date.parse(s)))
+                .sort((a, b) => Date.parse(b) - Date.parse(a))
+            : [];
+        return { reftimes };
+    };
+    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+        return metadataCache.getOrFetch(cacheKey, 14 * 60 * 1000, fetcher);
+    }
+    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
     if (cached) return cached;
-
-    log("DEBUG", `[GeoSphere] Fetching nowcast metadata: ${GEOSPHERE_META_URL}`);
-    const data = await rateLimit(() => fetchSafeJson(GEOSPHERE_META_URL, 512 * 1024, "GeoSphere Metadata"));
-    const reftimes = Array.isArray(data.available_forecast_reftimes)
-        ? data.available_forecast_reftimes
-            .filter(s => typeof s === "string" && Number.isFinite(Date.parse(s)))
-            .sort((a, b) => Date.parse(b) - Date.parse(a))
-        : [];
-    const result = { reftimes };
-    metadataCache.set(cacheKey, result, 5 * 60 * 1000);
+    const result = await fetcher();
+    if (metadataCache) metadataCache.set(cacheKey, result, 14 * 60 * 1000);
     return result;
 }
 
@@ -270,102 +275,109 @@ async function fetchData({ lat, lon, config, nowMs, viewport, metadataCache, log
     const targetLat = Number.isFinite(Number(lat)) ? Number(lat) : viewport.lat;
     const targetLon = Number.isFinite(Number(lon)) ? Number(lon) : viewport.lon;
 
-    const payloadCacheKey = `geosphere:grid:${bboxStr}:${baseNowMs}:${clampedPast}:${clampedFuture}:${targetLat.toFixed(3)}:${targetLon.toFixed(3)}:${searchRadiusKm}`;
-    const cachedEntry = metadataCache.get(payloadCacheKey);
-    if (cachedEntry) {
-        log("DEBUG", `[GeoSphere] Serving cached INCA nowcast grid (${bboxStr})`);
-        const radarAnalysis = cachedEntry.futurePoints.length >= 2
-            ? buildRadarAnalysisFromTimeline(cachedEntry.futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120)
-            : null;
-        return Object.assign({}, cachedEntry.basePayload, { radarAnalysis });
-    }
-
-    const meta = await fetchMetadata(metadataCache, log);
-    if (meta.reftimes.length === 0) {
-        const err = new Error("GeoSphere Austria returned no available forecast reftimes");
-        err.errorCode = "NO_DATA";
-        throw err;
-    }
-
-    const latestRef = meta.reftimes[0];
-    const latestRefMs = Date.parse(latestRef);
-    const futureEndMs = Math.max(latestRefMs, baseNowMs + clampedFuture * 60000);
-    const futureEndIso = new Date(futureEndMs).toISOString().replace(/\.\d{3}Z$/, "Z");
-    const latestUrl = `${GEOSPHERE_BASE_URL}?parameters=rr&bbox=${encodeURIComponent(bboxStr)}&start=${encodeURIComponent(latestRef)}&end=${encodeURIComponent(futureEndIso)}&output_format=geojson`;
-
-    const requests = [];
-    if (clampedPast >= SLOT_MINUTES && meta.reftimes.length > 1) {
-        const targetPastStartMs = baseNowMs - clampedPast * 60000;
-        let offsetIdx = 1;
-        for (let i = 1; i < meta.reftimes.length; i++) {
-            offsetIdx = i;
-            if (Date.parse(meta.reftimes[i]) <= targetPastStartMs) break;
+    // Cache rasterized INCA grid by bbox + 15-min slot (independent of exact lat/lon/searchRadiusKm)
+    // so nearby instances share 1 download and 5-min/resume checks reuse the current 15-min run.
+    const payloadCacheKey = `geosphere:grid:${bboxStr}:${baseNowMs}:${clampedPast}:${clampedFuture}`;
+    const loadGridBundle = async () => {
+        const meta = await fetchMetadata(metadataCache, log);
+        if (meta.reftimes.length === 0) {
+            const err = new Error("GeoSphere Austria returned no available forecast reftimes");
+            err.errorCode = "NO_DATA";
+            throw err;
         }
-        const olderRef = meta.reftimes[offsetIdx];
-        const pastStartIso = new Date(Math.max(Date.parse(olderRef), targetPastStartMs)).toISOString().replace(/\.\d{3}Z$/, "Z");
-        const pastEndIso = new Date(latestRefMs - SLOT_MINUTES * 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
-        if (Date.parse(pastStartIso) <= Date.parse(pastEndIso)) {
-            const pastUrl = `${GEOSPHERE_BASE_URL}?parameters=rr&bbox=${encodeURIComponent(bboxStr)}&forecast_offset=${offsetIdx}&start=${encodeURIComponent(pastStartIso)}&end=${encodeURIComponent(pastEndIso)}&output_format=geojson`;
-            log("DEBUG", `[GeoSphere] Past URL (offset=${offsetIdx}): ${pastUrl}`);
-            requests.push(fetchGeoJsonSafe(pastUrl, "GeoSphere Past Grid").catch(err => {
-                log("INFO", `[GeoSphere] Past offset fetch failed (${err.message}); continuing with live+forecast frames.`);
-                return null;
-            }));
+
+        const latestRef = meta.reftimes[0];
+        const latestRefMs = Date.parse(latestRef);
+        const futureEndMs = Math.max(latestRefMs, baseNowMs + clampedFuture * 60000);
+        const futureEndIso = new Date(futureEndMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+        const latestUrl = `${GEOSPHERE_BASE_URL}?parameters=rr&bbox=${encodeURIComponent(bboxStr)}&start=${encodeURIComponent(latestRef)}&end=${encodeURIComponent(futureEndIso)}&output_format=geojson`;
+
+        const requests = [];
+        if (clampedPast >= SLOT_MINUTES && meta.reftimes.length > 1) {
+            const targetPastStartMs = baseNowMs - clampedPast * 60000;
+            let offsetIdx = 1;
+            for (let i = 1; i < meta.reftimes.length; i++) {
+                offsetIdx = i;
+                if (Date.parse(meta.reftimes[i]) <= targetPastStartMs) break;
+            }
+            const olderRef = meta.reftimes[offsetIdx];
+            const pastStartIso = new Date(Math.max(Date.parse(olderRef), targetPastStartMs)).toISOString().replace(/\.\d{3}Z$/, "Z");
+            const pastEndIso = new Date(latestRefMs - SLOT_MINUTES * 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
+            if (Date.parse(pastStartIso) <= Date.parse(pastEndIso)) {
+                const pastUrl = `${GEOSPHERE_BASE_URL}?parameters=rr&bbox=${encodeURIComponent(bboxStr)}&forecast_offset=${offsetIdx}&start=${encodeURIComponent(pastStartIso)}&end=${encodeURIComponent(pastEndIso)}&output_format=geojson`;
+                log("DEBUG", `[GeoSphere] Past URL (offset=${offsetIdx}): ${pastUrl}`);
+                requests.push(fetchGeoJsonSafe(pastUrl, "GeoSphere Past Grid").catch(err => {
+                    log("INFO", `[GeoSphere] Past offset fetch failed (${err.message}); continuing with live+forecast frames.`);
+                    return null;
+                }));
+            }
         }
-    }
 
-    log("DEBUG", `[GeoSphere] Forecast URL: ${latestUrl}`);
-    requests.push(fetchGeoJsonSafe(latestUrl, "GeoSphere Forecast Grid"));
+        log("DEBUG", `[GeoSphere] Forecast URL: ${latestUrl}`);
+        requests.push(fetchGeoJsonSafe(latestUrl, "GeoSphere Forecast Grid"));
 
-    const responses = (await Promise.all(requests)).filter(Boolean);
-    const { rows, cols, framesByTs } = rasterizeGeoJsonFrames(responses, bbox);
-    const minKeepMs = baseNowMs - clampedPast * 60000;
-    const maxKeepMs = baseNowMs + clampedFuture * 60000;
-    const sortedTs = [...framesByTs.keys()]
-        .filter(ts => ts >= minKeepMs && ts <= maxKeepMs)
-        .sort((a, b) => a - b);
+        const responses = (await Promise.all(requests)).filter(Boolean);
+        const { rows, cols, framesByTs } = rasterizeGeoJsonFrames(responses, bbox);
+        const minKeepMs = baseNowMs - clampedPast * 60000;
+        const maxKeepMs = baseNowMs + clampedFuture * 60000;
+        const sortedTs = [...framesByTs.keys()]
+            .filter(ts => ts >= minKeepMs && ts <= maxKeepMs)
+            .sort((a, b) => a - b);
 
-    if (sortedTs.length === 0) {
-        const err = new Error("GeoSphere Austria returned no valid radar grid frames");
-        err.errorCode = "NO_DATA";
-        throw err;
-    }
+        if (sortedTs.length === 0) {
+            const err = new Error("GeoSphere Austria returned no valid radar grid frames");
+            err.errorCode = "NO_DATA";
+            throw err;
+        }
 
-    const futurePoints = [];
-    const frames = sortedTs.map(ts => {
-        const grid = framesByTs.get(ts);
-        const mins = Math.round((ts - baseNowMs) / 60000);
-        if (mins >= 0) {
-            const sampled = sampleIncaGridAtLocation(grid, rows, cols, bbox, targetLat, targetLon, searchRadiusKm);
-            futurePoints.push({
+        const futureGrids = [];
+        const frames = sortedTs.map(ts => {
+            const grid = framesByTs.get(ts);
+            const mins = Math.round((ts - baseNowMs) / 60000);
+            if (mins >= 0) {
+                futureGrids.push({ mins, timestampMs: ts, grid });
+            }
+            return {
+                timestamp: new Date(ts).toISOString(),
                 mins,
-                timestampMs: ts,
-                rateMmH: sampled.centerRateMmH,
-                areaRateMmH: sampled.areaRateMmH
-            });
-        }
+                b64: quantizeMmHAndRleEncode(grid)
+            };
+        });
+
+        const basePayload = {
+            renderMode: "grid",
+            projection: "latlon",
+            bbox,
+            rows,
+            cols,
+            scale: 1,
+            frames
+        };
+        return { basePayload, rows, cols, futureGrids };
+    };
+
+    const wasCached = metadataCache ? metadataCache.get(payloadCacheKey) !== null : false;
+    const bundle = metadataCache && typeof metadataCache.getOrFetch === "function"
+        ? await metadataCache.getOrFetch(payloadCacheKey, 15 * 60 * 1000, loadGridBundle)
+        : await loadGridBundle();
+    if (wasCached) {
+        log("DEBUG", `[GeoSphere] Serving cached INCA nowcast grid (${bboxStr})`);
+    }
+
+    const futurePoints = bundle.futureGrids.map(item => {
+        const sampled = sampleIncaGridAtLocation(item.grid, bundle.rows, bundle.cols, bbox, targetLat, targetLon, searchRadiusKm);
         return {
-            timestamp: new Date(ts).toISOString(),
-            mins,
-            b64: quantizeMmHAndRleEncode(grid)
+            mins: item.mins,
+            timestampMs: item.timestampMs,
+            rateMmH: sampled.centerRateMmH,
+            areaRateMmH: sampled.areaRateMmH
         };
     });
-
     const radarAnalysis = futurePoints.length >= 2
         ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120)
         : null;
 
-    const basePayload = {
-        renderMode: "grid",
-        projection: "latlon",
-        bbox,
-        rows,
-        cols,
-        scale: 1,
-        frames
-    };
-    metadataCache.set(payloadCacheKey, { basePayload, futurePoints }, 4 * 60 * 1000);
-    return Object.assign({}, basePayload, { radarAnalysis });
+    return Object.assign({}, bundle.basePayload, { radarAnalysis });
 }
 
 module.exports = {
@@ -381,6 +393,8 @@ module.exports = {
     maxPastMin: 75,
     maxFutureMin: 180,
     nativeStepMin: 15,
+    minVisiblePollIntervalMs: 15 * 60 * 1000,
+    hasRadarAnalysis: true,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
         light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"

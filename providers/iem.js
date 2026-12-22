@@ -70,47 +70,59 @@ function computeHrrrOffsetMinutes(targetMs, modelInitMs) {
 }
 
 async function fetchMetadata(metadataCache, log) {
-    const cacheKey = "iem:meta";
-    const cached = metadataCache.get(cacheKey);
-    if (cached) {
-        if (cached.unavailable) {
-            const err = new Error(cached.message || "IEM temporarily unavailable");
-            err.errorCode = "TIMEOUT";
+    const n0qKey = "iem:meta:n0q";
+    const hrrrKey = "iem:meta:hrrr";
+
+    const loadN0q = async () => {
+        log("DEBUG", `[IEM] Fetching NEXRAD metadata`);
+        let n0qMeta;
+        try {
+            n0qMeta = await fetchSafeJson(IEM_NEXRAD_META_URL, 64 * 1024, "IEM NEXRAD Meta", 8000);
+        } catch (error) {
+            if (metadataCache) {
+                metadataCache.set(n0qKey, { unavailable: true, message: error.message }, 90 * 1000);
+            }
+            throw error;
+        }
+        const validMs = Date.parse(n0qMeta?.meta?.valid);
+        if (!Number.isFinite(validMs)) {
+            const err = new Error("IEM NEXRAD metadata missing valid timestamp");
+            err.errorCode = "INVALID_RESPONSE";
             throw err;
         }
-        return cached;
-    }
+        return { validMs };
+    };
 
-    log("DEBUG", `[IEM] Fetching NEXRAD & HRRR metadata`);
-    let n0qMeta;
-    let hrrrMeta;
-    try {
-        [n0qMeta, hrrrMeta] = await Promise.all([
-            fetchSafeJson(IEM_NEXRAD_META_URL, 64 * 1024, "IEM NEXRAD Meta", 8000),
-            fetchSafeJson(IEM_HRRR_META_URL, 64 * 1024, "IEM HRRR Meta", 8000).catch(() => null)
-        ]);
-    } catch (error) {
-        metadataCache.set(cacheKey, { unavailable: true, message: error.message }, 90 * 1000);
-        throw error;
-    }
+    const loadHrrr = async () => {
+        log("DEBUG", `[IEM] Fetching HRRR metadata`);
+        const hrrrMeta = await fetchSafeJson(IEM_HRRR_META_URL, 64 * 1024, "IEM HRRR Meta", 8000).catch(() => null);
+        const hrrrInitMs = Date.parse(hrrrMeta?.model_init_utc);
+        const valid = Number.isFinite(hrrrInitMs) ? hrrrInitMs : null;
+        if (!valid) {
+            log("INFO", "[iem] HRRR forecast metadata temporarily unavailable; showing NEXRAD observations only (retrying in 30s).");
+        }
+        return { hrrrInitMs: valid };
+    };
 
-    const validMs = Date.parse(n0qMeta?.meta?.valid);
-    const hrrrInitMs = Date.parse(hrrrMeta?.model_init_utc);
-    if (!Number.isFinite(validMs)) {
-        const err = new Error("IEM NEXRAD metadata missing valid timestamp");
-        err.errorCode = "INVALID_RESPONSE";
+    const [n0qRes, hrrrRes] = await Promise.all([
+        metadataCache && typeof metadataCache.getOrFetch === "function"
+            ? metadataCache.getOrFetch(n0qKey, 4.5 * 60 * 1000, loadN0q)
+            : loadN0q(),
+        metadataCache && typeof metadataCache.getOrFetch === "function"
+            ? metadataCache.getOrFetch(hrrrKey, (val) => (val?.hrrrInitMs ? 15 * 60 * 1000 : 30 * 1000), loadHrrr)
+            : loadHrrr()
+    ]);
+
+    if (n0qRes?.unavailable) {
+        const err = new Error(n0qRes.message || "IEM temporarily unavailable");
+        err.errorCode = "TIMEOUT";
         throw err;
     }
 
-    const result = {
-        validMs,
-        hrrrInitMs: Number.isFinite(hrrrInitMs) ? hrrrInitMs : null
+    return {
+        validMs: n0qRes.validMs,
+        hrrrInitMs: hrrrRes?.hrrrInitMs ?? null
     };
-    if (!result.hrrrInitMs) {
-        log("INFO", "[iem] HRRR forecast metadata temporarily unavailable; showing NEXRAD observations only (retrying in 30s).");
-    }
-    metadataCache.set(cacheKey, result, result.hrrrInitMs ? 3 * 60 * 1000 : 30 * 1000);
-    return result;
 }
 
 async function fetchData({ config, viewport, frameCache, metadataCache, log = () => {} }) {
@@ -167,7 +179,7 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
                     url,
                     label: "IEM NEXRAD WMS",
                     frameCache,
-                    ttlMs: 45 * 60 * 1000
+                    ttlMs: 60 * 60 * 1000
                 });
                 return frameUrl ? { timestamp: timeIso, mins: Math.round((job.ts - anchorMs) / 60000), frameUrl } : null;
             } catch (error) {
@@ -184,7 +196,7 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
                 url,
                 label: "IEM HRRR WMS",
                 frameCache,
-                ttlMs: 30 * 60 * 1000
+                ttlMs: 75 * 60 * 1000
             });
             return frameUrl ? { timestamp: timeIso, mins: Math.round((job.ts - anchorMs) / 60000), frameUrl } : null;
         } catch (error) {
@@ -220,6 +232,7 @@ module.exports = {
     maxPastMin: 120,
     maxFutureMin: 120,
     nativeStepMin: 15,
+    minVisiblePollIntervalMs: 5 * 60 * 1000,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #d500f9)",
         light: "linear-gradient(to right, #0284c7, #16a34a, #ca8a04, #ea580c, #dc2626, #9333ea)"

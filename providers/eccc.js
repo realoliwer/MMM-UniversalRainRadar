@@ -41,17 +41,23 @@ function buildEcccGetMapUrl({ layer, timeIso, referenceTimeIso, viewport }) {
 
 async function fetchLayerCaps(layer, metadataCache, log) {
     const cacheKey = `eccc:caps:${layer}`;
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
-
-    const url = `${ECCC_WMS_BASE}?service=WMS&version=1.3.0&request=GetCapabilities&layer=${encodeURIComponent(layer)}`;
-    log("DEBUG", `[ECCC] Fetching capabilities for ${layer}`);
-    const xml = await fetchSafeText(url, 512 * 1024, `ECCC ${layer} Capabilities`);
-    const dims = parseWmsLayerDimensions(xml, layer);
-    if (!dims || dims.timestampsMs.length === 0) {
-        return null;
+    const fetcher = async () => {
+        const url = `${ECCC_WMS_BASE}?service=WMS&version=1.3.0&request=GetCapabilities&layer=${encodeURIComponent(layer)}`;
+        log("DEBUG", `[ECCC] Fetching capabilities for ${layer}`);
+        const xml = await fetchSafeText(url, 512 * 1024, `ECCC ${layer} Capabilities`);
+        const dims = parseWmsLayerDimensions(xml, layer);
+        if (!dims || dims.timestampsMs.length === 0) {
+            return null;
+        }
+        return dims;
+    };
+    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+        return metadataCache.getOrFetch(cacheKey, 5.5 * 60 * 1000, fetcher);
     }
-    metadataCache.set(cacheKey, dims, 4 * 60 * 1000);
+    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
+    if (cached) return cached;
+    const dims = await fetcher();
+    if (dims && metadataCache) metadataCache.set(cacheKey, dims, 5.5 * 60 * 1000);
     return dims;
 }
 
@@ -94,7 +100,8 @@ async function fetchData({ config, nowMs, viewport, precipType, frameCache, meta
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 72, 0, 120);
     const configuredStep = parseFiniteNumber(config.frameStep, 12, 6, 60);
-    const effectiveStep = config.smoothAnimation === false ? configuredStep : 6;
+    // Align configured frameStep to native 6-min ECCC scan multiples (default 10 -> 12 min cuts WMS requests ~44%)
+    const effectiveStep = Math.max(6, Math.round(configuredStep / 6) * 6);
 
     // Combine past observations (<= latestObsMs) and future extrapolation (> latestObsMs).
     // If extrapolation GetCapabilities timed out, synthesize the standard 6-min +6..+72m grid directly.
@@ -187,6 +194,7 @@ module.exports = {
     maxPastMin: 120,
     maxFutureMin: 72,
     nativeStepMin: 6,
+    minVisiblePollIntervalMs: 6 * 60 * 1000,
     legendGradient: {
         dark: "linear-gradient(to right, #38bdf8, #22c55e, #facc15, #f97316, #ef4444, #d946ef)",
         light: "linear-gradient(to right, #0284c7, #16a34a, #ca8a04, #ea580c, #dc2626, #a21caf)"

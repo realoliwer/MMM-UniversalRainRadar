@@ -48,39 +48,45 @@ function parseJmaTimestampMs(str) {
 
 async function fetchMetadata(metadataCache, log) {
     const cacheKey = "jma:nowc:meta";
-    const cached = metadataCache.get(cacheKey);
+    const fetcher = async () => {
+        log("DEBUG", `[JMA] Fetching N1 (observed) & N2 (forecast) timestamps`);
+        const [n1, n2] = await Promise.all([
+            fetchSafeJson(JMA_N1_URL, 256 * 1024, "JMA N1 Metadata"),
+            fetchSafeJson(JMA_N2_URL, 256 * 1024, "JMA N2 Metadata").catch(() => [])
+        ]);
+
+        const byTs = new Map();
+        let latestObsMs = 0;
+
+        if (Array.isArray(n1)) {
+            for (const item of n1) {
+                const ts = parseJmaTimestampMs(item?.validtime);
+                if (Number.isFinite(ts) && typeof item?.basetime === "string" && /^\d{14}$/.test(item.basetime)) {
+                    if (ts > latestObsMs) latestObsMs = ts;
+                    byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: false });
+                }
+            }
+        }
+        if (Array.isArray(n2)) {
+            for (const item of n2) {
+                const ts = parseJmaTimestampMs(item?.validtime);
+                if (Number.isFinite(ts) && typeof item?.basetime === "string" && /^\d{14}$/.test(item.basetime) && !byTs.has(ts)) {
+                    byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: true });
+                }
+            }
+        }
+
+        const entries = [...byTs.values()].sort((a, b) => a.ts - b.ts);
+        return { entries, latestObsMs: latestObsMs || (entries[0]?.ts ?? 0) };
+    };
+
+    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+        return metadataCache.getOrFetch(cacheKey, 4.5 * 60 * 1000, fetcher);
+    }
+    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
     if (cached) return cached;
-
-    log("DEBUG", `[JMA] Fetching N1 (observed) & N2 (forecast) timestamps`);
-    const [n1, n2] = await Promise.all([
-        fetchSafeJson(JMA_N1_URL, 256 * 1024, "JMA N1 Metadata"),
-        fetchSafeJson(JMA_N2_URL, 256 * 1024, "JMA N2 Metadata").catch(() => [])
-    ]);
-
-    const byTs = new Map();
-    let latestObsMs = 0;
-
-    if (Array.isArray(n1)) {
-        for (const item of n1) {
-            const ts = parseJmaTimestampMs(item?.validtime);
-            if (Number.isFinite(ts) && typeof item?.basetime === "string" && /^\d{14}$/.test(item.basetime)) {
-                if (ts > latestObsMs) latestObsMs = ts;
-                byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: false });
-            }
-        }
-    }
-    if (Array.isArray(n2)) {
-        for (const item of n2) {
-            const ts = parseJmaTimestampMs(item?.validtime);
-            if (Number.isFinite(ts) && typeof item?.basetime === "string" && /^\d{14}$/.test(item.basetime) && !byTs.has(ts)) {
-                byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: true });
-            }
-        }
-    }
-
-    const entries = [...byTs.values()].sort((a, b) => a.ts - b.ts);
-    const result = { entries, latestObsMs: latestObsMs || (entries[0]?.ts ?? 0) };
-    metadataCache.set(cacheKey, result, 3 * 60 * 1000);
+    const result = await fetcher();
+    if (metadataCache) metadataCache.set(cacheKey, result, 4.5 * 60 * 1000);
     return result;
 }
 
@@ -96,7 +102,8 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, JMA_MAX_PAST_MIN);
     const clampedFuture = parseFiniteNumber(config.timeFuture, JMA_MAX_FUTURE_MIN, 0, JMA_MAX_FUTURE_MIN);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 5, 60);
-    const effectiveStep = config.smoothAnimation === false ? configuredStep : 5;
+    // Respect configured frameStep (default 10 min; smooth advection interpolates cleanly while cutting tile requests ~47%)
+    const effectiveStep = configuredStep;
 
     const byTs = new Map(meta.entries.map(e => [e.ts, e]));
     const selectedTs = selectFrameTimestamps({
@@ -176,6 +183,7 @@ module.exports = {
     maxPastMin: JMA_MAX_PAST_MIN,
     maxFutureMin: JMA_MAX_FUTURE_MIN,
     nativeStepMin: 5,
+    minVisiblePollIntervalMs: 5 * 60 * 1000,
     legendGradient: {
         dark: "linear-gradient(to right, #a0d2ff, #218cff, #0041ff, #faf500, #ff9900, #ff2800, #b40068)",
         light: "linear-gradient(to right, #60a5fa, #218cff, #0041ff, #eab308, #f97316, #dc2626, #9d174d)"

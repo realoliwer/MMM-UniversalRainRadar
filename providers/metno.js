@@ -77,45 +77,51 @@ function isAutoRouteNordics(lat, lon) {
 
 async function fetchMetadata(metadataCache, log) {
     const cacheKey = "metno:nordics:meta";
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
+    const fetcher = async () => {
+        log("DEBUG", `[MET Norway] Fetching observations & nowcast metadata`);
+        const [obs, nowcast] = await Promise.all([
+            fetchSafeJson(YR_OBS_META_URL, 512 * 1024, "MET Norway Observations").catch(() => null),
+            fetchSafeJson(YR_NOWCAST_META_URL, 512 * 1024, "MET Norway Nowcast")
+        ]);
 
-    log("DEBUG", `[MET Norway] Fetching observations & nowcast metadata`);
-    const [obs, nowcast] = await Promise.all([
-        fetchSafeJson(YR_OBS_META_URL, 512 * 1024, "MET Norway Observations").catch(() => null),
-        fetchSafeJson(YR_NOWCAST_META_URL, 512 * 1024, "MET Norway Nowcast")
-    ]);
+        const isSafeYrTemplate = (u) => {
+            if (typeof u !== "string") return false;
+            const probe = sanitizeHttpsUrl(u.replaceAll("{z}", "1").replaceAll("{x}", "0").replaceAll("{y}", "0"));
+            return Boolean(probe && probe.startsWith("https://tiles.yr.no/"));
+        };
 
-    const isSafeYrTemplate = (u) => {
-        if (typeof u !== "string") return false;
-        const probe = sanitizeHttpsUrl(u.replaceAll("{z}", "1").replaceAll("{x}", "0").replaceAll("{y}", "0"));
-        return Boolean(probe && probe.startsWith("https://tiles.yr.no/"));
+        const byTime = new Map();
+        if (obs && Array.isArray(obs.times)) {
+            for (const item of obs.times) {
+                const ts = Date.parse(item?.time);
+                const pngUrl = item?.tiles?.png;
+                if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
+                    byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: false });
+                }
+            }
+        }
+        if (nowcast && Array.isArray(nowcast.times)) {
+            for (const item of nowcast.times) {
+                const ts = Date.parse(item?.time);
+                const pngUrl = item?.tiles?.png;
+                if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
+                    byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: true });
+                }
+            }
+        }
+
+        const entries = [...byTime.values()].sort((a, b) => a.ts - b.ts);
+        const maxZoom = Number.isInteger(nowcast?.maxzoom) ? nowcast.maxzoom : METNO_MAX_ZOOM;
+        return { entries, maxZoom };
     };
 
-    const byTime = new Map();
-    if (obs && Array.isArray(obs.times)) {
-        for (const item of obs.times) {
-            const ts = Date.parse(item?.time);
-            const pngUrl = item?.tiles?.png;
-            if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
-                byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: false });
-            }
-        }
+    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+        return metadataCache.getOrFetch(cacheKey, 4.5 * 60 * 1000, fetcher);
     }
-    if (nowcast && Array.isArray(nowcast.times)) {
-        for (const item of nowcast.times) {
-            const ts = Date.parse(item?.time);
-            const pngUrl = item?.tiles?.png;
-            if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
-                byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: true });
-            }
-        }
-    }
-
-    const entries = [...byTime.values()].sort((a, b) => a.ts - b.ts);
-    const maxZoom = Number.isInteger(nowcast?.maxzoom) ? nowcast.maxzoom : METNO_MAX_ZOOM;
-    const result = { entries, maxZoom };
-    metadataCache.set(cacheKey, result, 3 * 60 * 1000);
+    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
+    if (cached) return cached;
+    const result = await fetcher();
+    if (metadataCache) metadataCache.set(cacheKey, result, 4.5 * 60 * 1000);
     return result;
 }
 
@@ -130,8 +136,8 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 90);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 115, 0, 120);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 5, 60);
-    // When smoothAnimation is enabled, use native 5-min frames (just like DWD) for fluid advection
-    const effectiveStep = config.smoothAnimation === false ? configuredStep : 5;
+    // Respect configured frameStep (default 10 min; smooth advection interpolates cleanly while cutting tile requests ~47%)
+    const effectiveStep = configuredStep;
 
     const byTs = new Map(meta.entries.map(e => [e.ts, e]));
     const selectedTs = selectFrameTimestamps({
@@ -247,6 +253,8 @@ module.exports = {
     maxPastMin: 90,
     maxFutureMin: 115,
     nativeStepMin: 5,
+    minVisiblePollIntervalMs: 5 * 60 * 1000,
+    hasRadarAnalysis: true,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
         light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"

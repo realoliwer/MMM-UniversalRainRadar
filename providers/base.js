@@ -10,7 +10,8 @@ const MERCATOR_HALF_WORLD = 20037508.342789244;
 const MERCATOR_RES_Z0 = 156543.03392804097;
 const EARTH_RADIUS = 6378137.0;
 const TILE_SIZE = 256;
-const MAX_WMS_DIM = 480;
+const MAX_WMS_DIM = 300;
+const MAX_RADAR_TILE_CANVAS_DIM = 220;
 const MAX_TILES_PER_FRAME = 16;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_XML_BYTES = 2 * 1024 * 1024;
@@ -103,9 +104,16 @@ function computeViewportSpec(config) {
 
 /**
  * Computes visible Web Mercator XYZ tiles for a given viewport and provider maxZoom.
+ * Automatically aligns tileZoom with the client radar canvas resolution (220px) so large
+ * viewports never fetch 4-9x more tile pixels than the canvas can actually display.
  */
 function computeVisibleTiles(viewport, maxZoom = 18, minZoom = 0) {
-    const tileZoom = Math.max(minZoom, Math.min(maxZoom, Math.round(viewport.zoom)));
+    const maxCssDim = Math.max(viewport.cssW || 350, viewport.cssH || 350);
+    const zoomOffset = maxCssDim > MAX_RADAR_TILE_CANVAS_DIM
+        ? Math.log2(maxCssDim / MAX_RADAR_TILE_CANVAS_DIM)
+        : 0;
+    const targetZoom = Math.round(viewport.zoom - zoomOffset);
+    const tileZoom = Math.max(minZoom, Math.min(maxZoom, targetZoom));
     const scale = 2 ** (viewport.zoom - tileZoom);
     const scaledTileSize = TILE_SIZE * scale;
     const numTiles = 2 ** tileZoom;
@@ -802,6 +810,7 @@ class MetadataCache {
     constructor(defaultTtlMs = 4 * 60 * 1000) {
         this.defaultTtlMs = defaultTtlMs;
         this.entries = new Map();
+        this.inFlight = new Map();
     }
 
     get(key, nowMs = Date.now()) {
@@ -824,8 +833,35 @@ class MetadataCache {
         this.entries.set(key, { value, createdAt: nowMs, expiresAt: nowMs + ttlMs });
     }
 
+    async getOrFetch(key, ttlMs, fetcher, nowMs = Date.now()) {
+        const cached = this.get(key, nowMs);
+        if (cached !== null) return cached;
+        if (this.inFlight.has(key)) {
+            return this.inFlight.get(key);
+        }
+        const task = (async () => {
+            const value = await fetcher();
+            if (value !== null && value !== undefined) {
+                const resolvedTtl = typeof ttlMs === "function" ? ttlMs(value) : ttlMs;
+                if (Number.isFinite(resolvedTtl) && resolvedTtl > 0) {
+                    this.set(key, value, resolvedTtl, Date.now());
+                }
+            }
+            return value;
+        })();
+        this.inFlight.set(key, task);
+        try {
+            return await task;
+        } finally {
+            if (this.inFlight.get(key) === task) {
+                this.inFlight.delete(key);
+            }
+        }
+    }
+
     clear() {
         this.entries.clear();
+        this.inFlight.clear();
     }
 }
 
@@ -1089,6 +1125,7 @@ module.exports = {
     EARTH_RADIUS,
     TILE_SIZE,
     MAX_WMS_DIM,
+    MAX_RADAR_TILE_CANVAS_DIM,
     MAX_TILES_PER_FRAME,
     MAX_JSON_BYTES,
     MAX_XML_BYTES,

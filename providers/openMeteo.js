@@ -6,7 +6,7 @@ const OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast";
 const MAX_OPEN_METEO_BYTES = 512 * 1024;
 const SLOT_MINUTES = 15;
 const SPARKLINE_HORIZON_MINUTES = 120;
-const OPEN_METEO_CACHE_TTL_MS = 4 * 60 * 1000;
+const OPEN_METEO_CACHE_TTL_MS = 12 * 60 * 1000;
 
 // Pace upstream Open-Meteo calls (~2.8 req/s max) to prevent burst HTTP 429 in multi-instance setups
 const openMeteoLimiter = createRateLimiter(350);
@@ -174,13 +174,14 @@ function analyzeOpenMeteoData(data, nowMs, showIfRainWithin = 120, minPrecipitat
     };
 }
 
-async function fetchOpenMeteoForecast(lat, lon, nowMs, config, log = () => {}, metadataCache = null) {
-    const cacheKey = `openmeteo:${Number(lat).toFixed(3)},${Number(lon).toFixed(3)}`;
-    let data = metadataCache ? metadataCache.get(cacheKey, nowMs) : null;
+async function fetchOpenMeteoForecast(lat, lon, nowMs, config, log = () => {}, metadataCache = null, cacheTtlMs = OPEN_METEO_CACHE_TTL_MS) {
+    // Round cache key to 0.02 deg (~2 km, finer than NWP grid cells) so nearby instances share one upstream request
+    const rLat = (Math.round(Number(lat) * 50) / 50).toFixed(2);
+    const rLon = (Math.round(Number(lon) * 50) / 50).toFixed(2);
+    const cacheKey = `openmeteo:${rLat},${rLon}`;
+    const effectiveTtlMs = Number.isFinite(cacheTtlMs) && cacheTtlMs > 0 ? cacheTtlMs : OPEN_METEO_CACHE_TTL_MS;
 
-    if (data) {
-        log("DEBUG", `[Open-Meteo] Serving cached point forecast (${cacheKey})`);
-    } else {
+    const fetcher = async () => {
         const params = new URLSearchParams({
             latitude: String(lat),
             longitude: String(lon),
@@ -192,10 +193,26 @@ async function fetchOpenMeteoForecast(lat, lon, nowMs, config, log = () => {}, m
         });
         const url = `${OPEN_METEO_URL}?${params.toString()}`;
         log("DEBUG", `[Open-Meteo] URL: ${url}`);
-        data = await openMeteoLimiter(() => fetchSafeJson(url, MAX_OPEN_METEO_BYTES, "Open-Meteo API"));
-        if (metadataCache) {
-            metadataCache.set(cacheKey, data, OPEN_METEO_CACHE_TTL_MS, nowMs);
+        return openMeteoLimiter(() => fetchSafeJson(url, MAX_OPEN_METEO_BYTES, "Open-Meteo API"));
+    };
+
+    let data;
+    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+        const wasCached = metadataCache.get(cacheKey, nowMs) !== null;
+        data = await metadataCache.getOrFetch(cacheKey, effectiveTtlMs, fetcher, nowMs);
+        if (wasCached) {
+            log("DEBUG", `[Open-Meteo] Serving cached point forecast (${cacheKey})`);
         }
+    } else if (metadataCache) {
+        data = metadataCache.get(cacheKey, nowMs);
+        if (data) {
+            log("DEBUG", `[Open-Meteo] Serving cached point forecast (${cacheKey})`);
+        } else {
+            data = await fetcher();
+            metadataCache.set(cacheKey, data, effectiveTtlMs, nowMs);
+        }
+    } else {
+        data = await fetcher();
     }
 
     return analyzeOpenMeteoData(

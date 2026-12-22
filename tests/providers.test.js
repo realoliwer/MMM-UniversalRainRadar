@@ -491,4 +491,60 @@ describe("Provider-specific logic (IEM HRRR, JMA, ECCC Snow, KNMI, MET Norway, L
             (err) => err && err.errorCode === "INVALID_RESPONSE"
         );
     });
+
+    it("deduplicates concurrent MetadataCache.getOrFetch calls, aligns tileZoom to canvas resolution, and shares cached GeoSphere/Open-Meteo data", async () => {
+        // 1) MetadataCache.getOrFetch in-flight deduplication
+        const mc = new base.MetadataCache();
+        let metaCalls = 0;
+        const loader = async () => {
+            metaCalls++;
+            await new Promise(r => setTimeout(r, 20));
+            return { ok: true };
+        };
+        const [m1, m2] = await Promise.all([
+            mc.getOrFetch("shared-meta", 60000, loader),
+            mc.getOrFetch("shared-meta", 60000, loader)
+        ]);
+        assert.deepEqual(m1, { ok: true });
+        assert.deepEqual(m2, { ok: true });
+        assert.equal(metaCalls, 1, "Concurrent MetadataCache.getOrFetch calls must share 1 upstream request");
+
+        // 2) Canvas-aware tileZoom reduction (350px viewport @ zoom 9 -> tileZoom 8; 220px @ zoom 9 -> tileZoom 9)
+        const vp350 = base.computeViewportSpec({ lat: 35.6895, lon: 139.6917, zoomLevel: 9, width: "350px", height: "350px" });
+        const vis350 = base.computeVisibleTiles(vp350, 10, 4);
+        assert.equal(vis350.tileZoom, 8, "350px viewport rendered onto 220px canvas should step down 1 tile zoom level");
+        assert.ok(vis350.tiles.length <= 4, `Expected <= 4 tiles at canvas-aligned zoom 8, got ${vis350.tiles.length}`);
+
+        const vp220 = base.computeViewportSpec({ lat: 35.6895, lon: 139.6917, zoomLevel: 9, width: "220px", height: "220px" });
+        const vis220 = base.computeVisibleTiles(vp220, 10, 4);
+        assert.equal(vis220.tileZoom, 9, "220px viewport should preserve native zoom 9");
+        assert.ok(vp350.wmsW <= base.MAX_WMS_DIM && base.MAX_WMS_DIM <= 320, "WMS image dimensions must stay compact");
+
+        // 3) Open-Meteo rounds coordinates to 0.02 deg & deduplicates concurrent calls for nearby points
+        const nowMs = Date.parse("2026-12-22T06:00:00Z");
+        let omCalls = 0;
+        global.fetch = async () => {
+            omCalls++;
+            await new Promise(r => setTimeout(r, 15));
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ "content-type": "application/json" }),
+                json: async () => ({
+                    minutely_15: {
+                        time: [0, 15, 30, 45].map(m => new Date(nowMs + m * 60000).toISOString().slice(0, 16)),
+                        precipitation: [0, 0, 0, 0],
+                        rain: [0, 0, 0, 0],
+                        snowfall: [0, 0, 0, 0],
+                        weather_code: [1, 1, 1, 1]
+                    }
+                })
+            };
+        };
+        await Promise.all([
+            openMeteo.fetchOpenMeteoForecast(51.501, -0.121, nowMs, {}, () => {}, mc),
+            openMeteo.fetchOpenMeteoForecast(51.504, -0.124, nowMs, {}, () => {}, mc)
+        ]);
+        assert.equal(omCalls, 1, "Nearby Open-Meteo lookups within 0.02 deg must share 1 upstream request");
+    });
 });

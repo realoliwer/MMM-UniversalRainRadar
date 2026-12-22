@@ -512,4 +512,72 @@ describe("node_helper.js", () => {
         // Monotonic / backward clock jump safety in getDataAgeMs
         assert.equal(helper.getDataAgeMs({ lastSuccessMs: Date.now() + 600000, lastSuccessMonotonicMs: 0 }), Infinity);
     });
+
+    it("optimizes poll cadence per provider & precipitation state and caches DWD weather/alerts across consecutive polls", async () => {
+        // 1) Dry alwaysVisible map respects configured 10-min updateInterval instead of forcing 5-min polling
+        const dryState = helper.getOrCreateInstance("cadence_dry");
+        dryState.config = { instanceId: "cadence_dry", updateInterval: 600000, alwaysVisible: true };
+        dryState.lastShown = true;
+        dryState.lastHasPrecipitation = false;
+        dryState.activeProviderMinPollMs = 5 * 60 * 1000;
+        assert.equal(helper.getRefreshThresholdMs(dryState), 600000, "Dry alwaysVisible map should respect 10-min updateInterval");
+
+        // 2) Active precipitation switches DWD to 5-min fast tracking, while GeoSphere stays at its native 15-min cadence
+        dryState.lastHasPrecipitation = true;
+        assert.equal(helper.getRefreshThresholdMs(dryState), 300000, "Active rain on DWD should switch to 5-min fast updates");
+        dryState.activeProviderMinPollMs = 15 * 60 * 1000;
+        assert.equal(helper.getRefreshThresholdMs(dryState), 900000, "GeoSphere must never poll faster than its 15-min INCA cadence");
+        dryState.activeProviderMinPollMs = 10 * 60 * 1000;
+        assert.equal(helper.getRefreshThresholdMs(dryState), 600000, "KNMI/LibreWXR must honor 10-min minimum visible cadence");
+
+        // 3) DWD caches /weather and /alerts (including empty alert responses) across consecutive polls
+        const nowMs = Math.floor(Date.now() / (5 * 60000)) * (5 * 60000);
+        const grid = [[0, 0, 0], [0, 12, 0], [0, 0, 0]];
+        const b64 = encodeCompressedGrid(grid);
+        let radarCalls = 0;
+        let weatherCalls = 0;
+        let alertCalls = 0;
+
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("/radar")) {
+                radarCalls++;
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({
+                        bbox: [303, 542, 305, 544],
+                        latlon_position: { x: 1, y: 1 },
+                        radar: [
+                            { timestamp: new Date(nowMs).toISOString(), precipitation_5: b64 },
+                            { timestamp: new Date(nowMs + 5 * 60000).toISOString(), precipitation_5: b64 }
+                        ]
+                    })
+                };
+            }
+            if (s.includes("/weather")) {
+                weatherCalls++;
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ weather: [{ timestamp: new Date(nowMs).toISOString(), condition: "rain" }] })
+                };
+            }
+            if (s.includes("/alerts")) {
+                alertCalls++;
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ alerts: [] })
+                };
+            }
+            throw new Error(`Unexpected URL: ${s}`);
+        };
+
+        const dwdState = helper.getOrCreateInstance("dwd_cache");
+        dwdState.config = { instanceId: "dwd_cache", lat: 53.5511, lon: 9.9937, provider: "dwd", alwaysVisible: true, logLevel: "INFO" };
+        await helper.checkWeather("dwd_cache");
+        await helper.checkWeather("dwd_cache");
+
+        assert.equal(radarCalls, 1, "Identical 5-min DWD radar slot must reuse short radar cache");
+        assert.equal(weatherCalls, 1, "DWD /weather must be cached across consecutive polls");
+        assert.equal(alertCalls, 1, "DWD /alerts (even empty) must be cached across consecutive polls");
+    });
 });

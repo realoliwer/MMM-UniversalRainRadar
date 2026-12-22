@@ -25,6 +25,9 @@ const MAX_RADAR_FRAMES = 120;
 const MAX_RADAR_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_WEATHER_RESPONSE_BYTES = 1 * 1024 * 1024;
 const MAX_ALERTS_RESPONSE_BYTES = 2 * 1024 * 1024;
+const DWD_RADAR_CACHE_TTL_MS = 4 * 60 * 1000;
+const DWD_WEATHER_CACHE_TTL_MS = 20 * 60 * 1000;
+const DWD_ALERTS_CACHE_TTL_MS = 10 * 60 * 1000;
 const VALID_PRECIP_CONDITIONS = new Set(["rain", "snow", "sleet", "hail"]);
 const ALERT_SEVERITY_RANK = { minor: 1, moderate: 2, severe: 3, extreme: 4 };
 
@@ -357,58 +360,77 @@ function buildRadarGridPayload(radarData, nowMs, timePast, timeFuture) {
     return { bbox: radarData.bbox, rows: outRows, cols: outCols, scale, frames };
 }
 
-async function fetchBrightSkyRadar(lat, lon, query, startIso, endIso, log) {
-    const params = new URLSearchParams({ format: "compressed", date: startIso, last_date: endIso });
-    if (query.mode === "bbox") {
-        params.set("bbox", query.bbox.join(","));
-    } else {
-        params.set("lat", String(lat));
-        params.set("lon", String(lon));
-        params.set("distance", String(Math.max(0, Math.min(Math.round(query.distanceMeters), MAX_DISTANCE_PARAM_METERS))));
-    }
-    const url = `${BRIGHTSKY_RADAR_URL}?${params.toString()}`;
-    log("DEBUG", `[DWD] Radar URL: ${url}`);
+async function fetchBrightSkyRadar(lat, lon, query, startIso, endIso, log, metadataCache = null, baseNowMs = 0) {
+    const queryKey = query.mode === "bbox"
+        ? `bbox:${query.bbox.join(",")}`
+        : `dist:${(Math.round(Number(lat) * 50) / 50).toFixed(2)},${(Math.round(Number(lon) * 50) / 50).toFixed(2)}:${Math.max(0, Math.min(Math.round(query.distanceMeters), MAX_DISTANCE_PARAM_METERS))}`;
+    const cacheKey = `dwd:radar:${baseNowMs}:${startIso}:${endIso}:${queryKey}`;
 
-    const data = await fetchSafeJson(url, MAX_RADAR_RESPONSE_BYTES, "DWD Radar API");
-    const bbox = isValidDwdBbox(data.bbox)
-        ? data.bbox
-        : (query.mode === "bbox" && isValidDwdBbox(query.bbox) ? query.bbox : null);
-    const rawFrames = Array.isArray(data.radar)
-        ? data.radar.slice(0, MAX_RADAR_FRAMES).filter(f => f && typeof f === "object")
-        : [];
-    let rows = 1;
-    let cols = 1;
-    if (bbox) {
-        rows = Math.max(1, Math.min(Math.trunc(bbox[2] - bbox[0] + 1), MAX_DWD_ROWS));
-        cols = Math.max(1, Math.min(Math.trunc(bbox[3] - bbox[1] + 1), MAX_DWD_COLS));
-    } else if (rawFrames.length > 0 && Array.isArray(rawFrames[0].precipitation_5)) {
-        rows = Math.max(1, Math.min(rawFrames[0].precipitation_5.length, MAX_DWD_ROWS));
-        cols = Math.max(1, Math.min(Array.isArray(rawFrames[0].precipitation_5[0]) ? rawFrames[0].precipitation_5[0].length : 1, MAX_DWD_COLS));
-    }
+    const fetcher = async () => {
+        const params = new URLSearchParams({ format: "compressed", date: startIso, last_date: endIso });
+        if (query.mode === "bbox") {
+            params.set("bbox", query.bbox.join(","));
+        } else {
+            params.set("lat", String(lat));
+            params.set("lon", String(lon));
+            params.set("distance", String(Math.max(0, Math.min(Math.round(query.distanceMeters), MAX_DISTANCE_PARAM_METERS))));
+        }
+        const url = `${BRIGHTSKY_RADAR_URL}?${params.toString()}`;
+        log("DEBUG", `[DWD] Radar URL: ${url}`);
 
-    const frames = rawFrames.map(frame => ({
-        timestamp: frame.timestamp,
-        values: decodePrecipitationGrid(frame.precipitation_5, rows, cols)
-    }));
+        const data = await fetchSafeJson(url, MAX_RADAR_RESPONSE_BYTES, "DWD Radar API");
+        const bbox = isValidDwdBbox(data.bbox)
+            ? data.bbox
+            : (query.mode === "bbox" && isValidDwdBbox(query.bbox) ? query.bbox : null);
+        const rawFrames = Array.isArray(data.radar)
+            ? data.radar.slice(0, MAX_RADAR_FRAMES).filter(f => f && typeof f === "object")
+            : [];
+        let rows = 1;
+        let cols = 1;
+        if (bbox) {
+            rows = Math.max(1, Math.min(Math.trunc(bbox[2] - bbox[0] + 1), MAX_DWD_ROWS));
+            cols = Math.max(1, Math.min(Math.trunc(bbox[3] - bbox[1] + 1), MAX_DWD_COLS));
+        } else if (rawFrames.length > 0 && Array.isArray(rawFrames[0].precipitation_5)) {
+            rows = Math.max(1, Math.min(rawFrames[0].precipitation_5.length, MAX_DWD_ROWS));
+            cols = Math.max(1, Math.min(Array.isArray(rawFrames[0].precipitation_5[0]) ? rawFrames[0].precipitation_5[0].length : 1, MAX_DWD_COLS));
+        }
 
-    let latlonPosition = data.latlon_position || query.latlonPosition || null;
-    if (!latlonPosition && bbox) {
+        const frames = rawFrames.map(frame => ({
+            timestamp: frame.timestamp,
+            values: decodePrecipitationGrid(frame.precipitation_5, rows, cols)
+        }));
+        return { frames, bbox, rows, cols, rawLatlonPosition: data.latlon_position || null };
+    };
+
+    const cached = metadataCache && typeof metadataCache.getOrFetch === "function"
+        ? await metadataCache.getOrFetch(cacheKey, DWD_RADAR_CACHE_TTL_MS, fetcher)
+        : await fetcher();
+
+    let latlonPosition;
+    if (cached.bbox) {
         const center = lonLatToDwdPixel(lon, lat);
-        latlonPosition = { x: center.col - bbox[1], y: center.row - bbox[0] };
+        latlonPosition = { x: center.col - cached.bbox[1], y: center.row - cached.bbox[0] };
+    } else {
+        latlonPosition = cached.rawLatlonPosition || query.latlonPosition || null;
     }
-    return { frames, bbox, rows, cols, latlonPosition };
+    return { frames: cached.frames, bbox: cached.bbox, rows: cached.rows, cols: cached.cols, latlonPosition };
 }
 
-async function fetchPrecipitationType(lat, lon, targetTimestampMs, log) {
-    const params = new URLSearchParams({
-        lat: String(lat),
-        lon: String(lon),
-        date: new Date(targetTimestampMs - 60 * 60000).toISOString(),
-        last_date: new Date(targetTimestampMs + 60 * 60000).toISOString()
-    });
-    const url = `${BRIGHTSKY_WEATHER_URL}?${params.toString()}`;
-    log("DEBUG", `[DWD] Weather URL: ${url}`);
-    try {
+async function fetchPrecipitationType(lat, lon, targetTimestampMs, log, metadataCache = null) {
+    const rLat = (Math.round(Number(lat) * 50) / 50).toFixed(2);
+    const rLon = (Math.round(Number(lon) * 50) / 50).toFixed(2);
+    const hourBucket = Math.floor(targetTimestampMs / 3600000);
+    const cacheKey = `dwd:weather:${rLat},${rLon}:${hourBucket}`;
+
+    const fetcher = async () => {
+        const params = new URLSearchParams({
+            lat: String(lat),
+            lon: String(lon),
+            date: new Date(targetTimestampMs - 60 * 60000).toISOString(),
+            last_date: new Date(targetTimestampMs + 60 * 60000).toISOString()
+        });
+        const url = `${BRIGHTSKY_WEATHER_URL}?${params.toString()}`;
+        log("DEBUG", `[DWD] Weather URL: ${url}`);
         const data = await fetchSafeJson(url, MAX_WEATHER_RESPONSE_BYTES, "DWD Weather API");
         const records = Array.isArray(data.weather) ? data.weather : [];
         let bestMatch = null;
@@ -422,17 +444,28 @@ async function fetchPrecipitationType(lat, lon, targetTimestampMs, log) {
             }
         }
         return bestMatch || "rain";
+    };
+
+    try {
+        if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+            return await metadataCache.getOrFetch(cacheKey, DWD_WEATHER_CACHE_TTL_MS, fetcher);
+        }
+        return await fetcher();
     } catch (error) {
         log("INFO", `[DWD] Precipitation type lookup failed (${error.message}). Falling back to 'rain'.`);
         return "rain";
     }
 }
 
-async function fetchActiveAlert(lat, lon, nowMs, log) {
-    const params = new URLSearchParams({ lat: String(lat), lon: String(lon) });
-    const url = `${BRIGHTSKY_ALERTS_URL}?${params.toString()}`;
-    log("DEBUG", `[DWD] Alerts URL: ${url}`);
-    try {
+async function fetchActiveAlert(lat, lon, nowMs, log, metadataCache = null) {
+    const rLat = (Math.round(Number(lat) * 50) / 50).toFixed(2);
+    const rLon = (Math.round(Number(lon) * 50) / 50).toFixed(2);
+    const cacheKey = `dwd:alerts:${rLat},${rLon}`;
+
+    const fetcher = async () => {
+        const params = new URLSearchParams({ lat: String(lat), lon: String(lon) });
+        const url = `${BRIGHTSKY_ALERTS_URL}?${params.toString()}`;
+        log("DEBUG", `[DWD] Alerts URL: ${url}`);
         const data = await fetchSafeJson(url, MAX_ALERTS_RESPONSE_BYTES, "DWD Alerts API");
         const records = Array.isArray(data.alerts) ? data.alerts : [];
         const active = [];
@@ -457,17 +490,31 @@ async function fetchActiveAlert(lat, lon, nowMs, log) {
                 expires: typeof rec.expires === "string" ? rec.expires : null
             });
         }
-        if (active.length === 0) return null;
+        if (active.length === 0) return { alert: null };
         active.sort((a, b) => (b.rank - a.rank) || (a.onsetMs - b.onsetMs));
         const top = active[0];
         return {
-            severity: top.severity,
-            eventDe: top.eventDe,
-            eventEn: top.eventEn,
-            onset: top.onset,
-            expires: top.expires,
-            count: active.length
+            alert: {
+                severity: top.severity,
+                eventDe: top.eventDe,
+                eventEn: top.eventEn,
+                onset: top.onset,
+                expires: top.expires,
+                count: active.length
+            }
         };
+    };
+
+    try {
+        const res = metadataCache && typeof metadataCache.getOrFetch === "function"
+            ? await metadataCache.getOrFetch(cacheKey, DWD_ALERTS_CACHE_TTL_MS, fetcher, nowMs)
+            : await fetcher();
+        const alert = res?.alert || null;
+        if (alert?.expires) {
+            const expiresMs = new Date(alert.expires).getTime();
+            if (Number.isFinite(expiresMs) && expiresMs <= nowMs) return null;
+        }
+        return alert;
     } catch (error) {
         const level = typeof error?.message === "string" && error.message.includes("status 404") ? "DEBUG" : "INFO";
         log(level, `[DWD] Alert lookup failed (${error.message}).`);
@@ -475,7 +522,7 @@ async function fetchActiveAlert(lat, lon, nowMs, log) {
     }
 }
 
-async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchFull, log = () => {} }) {
+async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchFull, metadataCache = null, log = () => {} }) {
     const baseNowMs = Math.floor(nowMs / (RADAR_SLOT_MINUTES * 60000)) * (RADAR_SLOT_MINUTES * 60000);
     const clampedShowWithin = parseFiniteNumber(config.showIfRainWithin, 120, 5, 120);
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
@@ -488,8 +535,8 @@ async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchF
 
     const fetchFull = async () => {
         const startIso = new Date(fullStartMs).toISOString();
-        const endIso = new Date(nowMs + forecastHorizon * 60000).toISOString();
-        const data = await fetchBrightSkyRadar(lat, lon, viewportQuery, startIso, endIso, log);
+        const endIso = new Date(baseNowMs + forecastHorizon * 60000).toISOString();
+        const data = await fetchBrightSkyRadar(lat, lon, viewportQuery, startIso, endIso, log, metadataCache, baseNowMs);
         return { data, analysis: analyzeRadarFrames(data, nowMs, clampedShowWithin, minPrecipitation, clampedSearchRadius) };
     };
 
@@ -498,10 +545,10 @@ async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchF
     if (!isChartOnly && shouldPrefetchFull) {
         ({ data: radarData, analysis } = await fetchFull());
     } else {
-        const startIso = new Date(nowMs - RADAR_SLOT_MINUTES * 60000).toISOString();
-        const endIso = new Date(nowMs + Math.max(clampedShowWithin, SPARKLINE_HORIZON_MINUTES) * 60000).toISOString();
+        const startIso = new Date(baseNowMs - RADAR_SLOT_MINUTES * 60000).toISOString();
+        const endIso = new Date(baseNowMs + Math.max(clampedShowWithin, SPARKLINE_HORIZON_MINUTES) * 60000).toISOString();
         const probeQuery = { mode: "distance", distanceMeters: Math.round(clampedSearchRadius * 1000) };
-        const probeData = await fetchBrightSkyRadar(lat, lon, probeQuery, startIso, endIso, log);
+        const probeData = await fetchBrightSkyRadar(lat, lon, probeQuery, startIso, endIso, log, metadataCache, baseNowMs);
         analysis = analyzeRadarFrames(probeData, nowMs, clampedShowWithin, minPrecipitation, clampedSearchRadius);
         if (!isChartOnly && analysis.hasPrecipitation) {
             ({ data: radarData, analysis } = await fetchFull());
@@ -520,10 +567,10 @@ async function fetchData({ lat, lon, config, nowMs, isChartOnly, shouldPrefetchF
     const wantsAlerts = shouldShow && config.showAlerts !== false;
     const [precipType, activeAlert] = await Promise.all([
         analysis.hasPrecipitation
-            ? fetchPrecipitationType(lat, lon, analysis.rainSummary.firstTimestampMs, log)
+            ? fetchPrecipitationType(lat, lon, analysis.rainSummary.firstTimestampMs, log, metadataCache)
             : Promise.resolve(null),
         wantsAlerts
-            ? fetchActiveAlert(lat, lon, nowMs, log)
+            ? fetchActiveAlert(lat, lon, nowMs, log, metadataCache)
             : Promise.resolve(null)
     ]);
 
@@ -565,6 +612,7 @@ module.exports = {
     maxPastMin: 120,
     maxFutureMin: 120,
     nativeStepMin: 5,
+    minVisiblePollIntervalMs: 5 * 60 * 1000,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
         light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"

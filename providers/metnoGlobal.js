@@ -19,30 +19,36 @@ function isAvailable(lat, lon) {
 
 async function fetchMetadata(metadataCache, log) {
     const cacheKey = "metno:global:meta";
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
-
-    log("DEBUG", `[MET Norway Global] Fetching global precipitation-amount metadata`);
-    const data = await fetchSafeJson(YR_GLOBAL_PRECIP_URL, 512 * 1024, "MET Norway Global");
-    const isSafeYrTemplate = (u) => {
-        if (typeof u !== "string") return false;
-        const probe = sanitizeHttpsUrl(u.replaceAll("{z}", "1").replaceAll("{x}", "0").replaceAll("{y}", "0"));
-        return Boolean(probe && probe.startsWith("https://tiles.yr.no/"));
-    };
-    const entries = [];
-    if (data && Array.isArray(data.times)) {
-        for (const item of data.times) {
-            const ts = Date.parse(item?.time);
-            const pngUrl = item?.tiles?.png;
-            if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
-                entries.push({ ts, timeIso: item.time, template: pngUrl });
+    const fetcher = async () => {
+        log("DEBUG", `[MET Norway Global] Fetching global precipitation-amount metadata`);
+        const data = await fetchSafeJson(YR_GLOBAL_PRECIP_URL, 512 * 1024, "MET Norway Global");
+        const isSafeYrTemplate = (u) => {
+            if (typeof u !== "string") return false;
+            const probe = sanitizeHttpsUrl(u.replaceAll("{z}", "1").replaceAll("{x}", "0").replaceAll("{y}", "0"));
+            return Boolean(probe && probe.startsWith("https://tiles.yr.no/"));
+        };
+        const entries = [];
+        if (data && Array.isArray(data.times)) {
+            for (const item of data.times) {
+                const ts = Date.parse(item?.time);
+                const pngUrl = item?.tiles?.png;
+                if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
+                    entries.push({ ts, timeIso: item.time, template: pngUrl });
+                }
             }
         }
+        entries.sort((a, b) => a.ts - b.ts);
+        const maxZoom = Number.isInteger(data?.maxzoom) ? data.maxzoom : METNO_GLOBAL_MAX_ZOOM;
+        return { entries, maxZoom };
+    };
+
+    if (metadataCache && typeof metadataCache.getOrFetch === "function") {
+        return metadataCache.getOrFetch(cacheKey, 25 * 60 * 1000, fetcher);
     }
-    entries.sort((a, b) => a.ts - b.ts);
-    const maxZoom = Number.isInteger(data?.maxzoom) ? data.maxzoom : METNO_GLOBAL_MAX_ZOOM;
-    const result = { entries, maxZoom };
-    metadataCache.set(cacheKey, result, 15 * 60 * 1000);
+    const cached = metadataCache ? metadataCache.get(cacheKey) : null;
+    if (cached) return cached;
+    const result = await fetcher();
+    if (metadataCache) metadataCache.set(cacheKey, result, 25 * 60 * 1000);
     return result;
 }
 
@@ -131,6 +137,7 @@ module.exports = {
     maxPastMin: 60,
     maxFutureMin: 360,
     nativeStepMin: 60,
+    minVisiblePollIntervalMs: 30 * 60 * 1000,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
         light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"
