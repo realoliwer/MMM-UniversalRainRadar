@@ -878,5 +878,35 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.equal(r1, null);
         assert.equal(r2, null);
         assert.equal(failingCalls, 1, "Failing alert endpoint must be negatively cached for 2 minutes");
+
+        // JMA HTTP 404 dry tiles are cached as 1x1 transparent PNGs so dry polls never re-request 404s or drop frames
+        let jmaTileCalls = 0;
+        const jmaNow = Date.parse("2026-12-22T14:00:00Z");
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("targetTimes_N1.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => [{ basetime: "20261222140000", validtime: "20261222140000" }]
+                };
+            }
+            if (s.includes("targetTimes_N2.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => [{ basetime: "20261222140000", validtime: "20261222141000" }]
+                };
+            }
+            jmaTileCalls++;
+            return { ok: false, status: 404, headers: new Headers() };
+        };
+        const jmaFrameCache = new base.FrameCache();
+        const jmaMetaCache = new base.MetadataCache();
+        const jmaVp = base.computeViewportSpec({ lat: 35.6895, lon: 139.6917, zoomLevel: 8, width: "200px", height: "200px" });
+        const jmaRes1 = await jma.fetchData({ config: { timePast: 0, timeFuture: 10, frameStep: 10 }, nowMs: jmaNow, viewport: jmaVp, frameCache: jmaFrameCache, metadataCache: jmaMetaCache });
+        const callsAfterFirst = jmaTileCalls;
+        const jmaRes2 = await jma.fetchData({ config: { timePast: 0, timeFuture: 10, frameStep: 10 }, nowMs: jmaNow, viewport: jmaVp, frameCache: jmaFrameCache, metadataCache: jmaMetaCache });
+        assert.equal(jmaRes1.frames.length, 2, "Dry JMA 404 frames must be preserved via transparent placeholders");
+        assert.equal(jmaRes2.frames.length, 2);
+        assert.equal(jmaTileCalls, callsAfterFirst, "Second poll must serve cached dry JMA tiles without re-fetching 404s");
     });
 });

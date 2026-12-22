@@ -94,6 +94,7 @@ function resetInstanceCounters(state) {
     state.isScreenOff = false;
     state.pollDeferred = false;
     state.lastProviderId = null;
+    state.lastAlertKey = null;
     state.lastGoodAnalysis = null;
     state.lastGoodAnalysisAtMs = 0;
     state.loggedNotices = new Set();
@@ -185,6 +186,7 @@ module.exports = NodeHelper.create({
                 isScreenOff: false,
                 pollDeferred: false,
                 lastProviderId: null,
+                lastAlertKey: null,
                 lastGoodAnalysis: null,
                 lastGoodAnalysisAtMs: 0,
                 loggedNotices: new Set()
@@ -379,12 +381,13 @@ module.exports = NodeHelper.create({
                     }
                 } else {
                     const ageSec = Number.isFinite(ageMs) ? Math.round(ageMs / 1000) : 0;
+                    const nextDelayMs = Math.max(1000, thresholdMs - ageMs);
                     this.log(
                         "DEBUG",
-                        `${tag}[Lifecycle] Client active again -> reusing cached data (age=${ageSec}s < ${Math.round(thresholdMs / 1000)}s).`,
+                        `${tag}[Lifecycle] Client active again -> reusing cached data (age=${ageSec}s < ${Math.round(thresholdMs / 1000)}s, next poll in ${Math.round(nextDelayMs / 1000)}s).`,
                         state.config
                     );
-                    this.scheduleNextPoll(state, "regular", Math.max(1000, thresholdMs - ageMs));
+                    this.scheduleNextPoll(state, "regular", nextDelayMs, { silentLog: true });
                 }
             }
             return;
@@ -437,7 +440,7 @@ module.exports = NodeHelper.create({
         return baseInterval + staggerMs;
     },
 
-    scheduleNextPoll: function(state, mode = "regular", overrideDelayMs = null) {
+    scheduleNextPoll: function(state, mode = "regular", overrideDelayMs = null, { silentLog = false } = {}) {
         if (!this.isInstanceActive(state) || state.isOutOfCoverage) return;
         this.clearInstanceTimers(state);
         if (this.isClientInactive(state)) {
@@ -460,7 +463,7 @@ module.exports = NodeHelper.create({
                 `${this.formatInstanceTag(state.instanceId)}Network not ready or API unreachable. Scheduling automatic retry in ${Math.round(delayMs / 1000)} seconds...`,
                 state.config
             );
-        } else if (mode === "regular") {
+        } else if (mode === "regular" && !silentLog) {
             this.log(
                 "DEBUG",
                 `${this.formatInstanceTag(state.instanceId)}Next poll scheduled in ${Math.round(delayMs / 1000)}s (visible=${Boolean(state.lastShown)}, precip=${Boolean(state.lastHasPrecipitation)}).`,
@@ -675,6 +678,7 @@ module.exports = NodeHelper.create({
                     usesOpenMeteo = !openMeteoFailed;
                 } else {
                     usesOpenMeteo = false;
+                    logFn("DEBUG", `[${activeProvider.id}] Radar-first dry -> skipped Open-Meteo request.`);
                 }
                 return {
                     activeProvider,
@@ -941,6 +945,26 @@ module.exports = NodeHelper.create({
                 if (!isCurrentRun()) {
                     return;
                 }
+            }
+            const alertKey = activeAlert ? `${activeAlert.source || "Alert"}|${activeAlert.severity}|${activeAlert.eventEn}|${activeAlert.count || 1}` : null;
+            if (alertKey !== state.lastAlertKey) {
+                state.lastAlertKey = alertKey;
+                if (activeAlert) {
+                    const extra = (activeAlert.count || 1) > 1 ? ` (${activeAlert.count} active)` : "";
+                    this.log(
+                        "INFO",
+                        `${tag}[Alerts/${activeAlert.source || activeProvider.id}] Active weather warning: ${activeAlert.severity} '${activeAlert.eventEn}'${extra}.`,
+                        config
+                    );
+                } else if (state.hasCheckedOnce) {
+                    this.log("INFO", `${tag}[Alerts] All active weather warnings cleared.`, config);
+                }
+            } else if (activeAlert) {
+                this.log(
+                    "DEBUG",
+                    `${tag}[Alerts/${activeAlert.source || activeProvider.id}] Active warning unchanged: ${activeAlert.severity} '${activeAlert.eventEn}' (${activeAlert.count || 1} active).`,
+                    config
+                );
             }
             if (!openMeteoFailed && analysis && Array.isArray(analysis.rainTimeline)) {
                 state.lastGoodAnalysis = analysis;

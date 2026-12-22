@@ -1522,8 +1522,9 @@
             if (this.isSuspended) return;
             this.isSuspended = true;
             this.notifyVisibilityState();
-            this.debugClient(
-                `[Lifecycle] Module suspended (page hidden) -> pausing animation (0% GPU) and deferring background polls (showRadar=${this.showRadar}).`
+            this.log(
+                "DEBUG",
+                `[Lifecycle] Module suspended (page hidden) -> pausing animation (0% GPU) (showRadar=${this.showRadar}).`
             );
             this.pauseVisuals("suspend");
         },
@@ -1533,7 +1534,8 @@
             this.isSuspended = false;
             this.notifyVisibilityState();
             const frameCount = this.renderer ? this.renderer.radarFrames.length : 0;
-            this.debugClient(
+            this.log(
+                "DEBUG",
                 `[Lifecycle] Module resumed (page visible) -> showRadar=${this.showRadar}, pendingPayload=${Boolean(this.pendingRadarPayload)}, cachedFrames=${frameCount}, paused=${this.isAnimationPaused()}.`
             );
             this.resumeVisuals();

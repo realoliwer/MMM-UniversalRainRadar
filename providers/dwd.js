@@ -345,7 +345,11 @@ async function fetchBrightSkyRadar(lat, lon, query, startIso, endIso, log, metad
         return { frames, bbox, rows, cols, rawLatlonPosition: data.latlon_position || null };
     };
 
+    const wasCached = metadataCache ? metadataCache.get(cacheKey) !== null : false;
     const cached = await fetchWithMetaCache(metadataCache, cacheKey, DWD_RADAR_CACHE_TTL_MS, fetcher);
+    if (wasCached) {
+        log("DEBUG", `[DWD] Serving cached radar grid (${queryKey}).`);
+    }
 
     let latlonPosition;
     if (cached.bbox) {

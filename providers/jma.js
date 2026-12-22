@@ -18,6 +18,11 @@ const JMA_MAX_ZOOM = 10;
 const JMA_MAX_FRAMES = 25;
 const JMA_MAX_PAST_MIN = 60;
 const JMA_MAX_FUTURE_MIN = 60;
+// Minimal valid 1x1 transparent PNG (67 bytes) cached when JMA returns HTTP 404 for completely dry tiles
+const EMPTY_PNG_1X1 = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=",
+    "base64"
+);
 
 function isAvailable(lat, lon) {
     return lat >= 20.0 && lat <= 48.0 && lon >= 120.0 && lon <= 154.0;
@@ -108,6 +113,7 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
 
     const { tileZoom, tiles } = computeVisibleTiles(viewport, JMA_MAX_ZOOM, 4);
 
+    let dry404Tiles = 0;
     const frames = await mapWithConcurrency(selectedTs, 3, async (ts) => {
         const entry = byTs.get(ts);
         const settled = await Promise.all(tiles.map(async (tile) => {
@@ -123,6 +129,12 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                 });
                 return proxiedUrl ? { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl } : null;
             } catch (error) {
+                // JMA intentionally serves HTTP 404 for empty/dry radar tiles; cache a 1x1 transparent PNG to avoid repeated 404 refetches
+                if (error?.httpStatus === 404) {
+                    dry404Tiles++;
+                    const emptyUrl = frameCache.put(cacheKey, EMPTY_PNG_1X1, "image/png", 60 * 60 * 1000);
+                    return emptyUrl ? { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: emptyUrl } : null;
+                }
                 log("DEBUG", `[JMA] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
                 return null;
             }
@@ -136,6 +148,10 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
             }
             : null;
     });
+
+    if (dry404Tiles > 0) {
+        log("DEBUG", `[JMA] Cached ${dry404Tiles} dry/empty tile(s) (HTTP 404 -> transparent placeholder).`);
+    }
 
     const validFrames = frames.filter(Boolean);
     if (validFrames.length === 0) {
