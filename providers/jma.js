@@ -5,9 +5,13 @@ const {
     fetchWithMetaCache,
     fetchCachedImageUrl,
     computeVisibleTiles,
+    computeCenterTilePixel,
     isAutoRouteJapan,
     selectFrameTimestamps,
     parseFiniteNumber,
+    samplePngCenter3x3,
+    decodeJmaHrpnsRgbToMmH,
+    buildRadarAnalysisFromTimeline,
     mapWithConcurrency
 } = require("./base.js");
 
@@ -15,6 +19,7 @@ const JMA_N1_URL = "https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N1
 const JMA_N2_URL = "https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N2.json";
 const JMA_TILE_BASE = "https://www.jma.go.jp/bosai/jmatile/data/nowc";
 const JMA_MAX_ZOOM = 10;
+const JMA_ALLOWED_ZOOMS = [4, 6, 8, 10]; // JMA hrpns only populates even zoom levels (odd zooms serve blank 334-byte PNGs)
 const JMA_MAX_FRAMES = 25;
 const JMA_MAX_PAST_MIN = 60;
 const JMA_MAX_FUTURE_MIN = 60;
@@ -26,6 +31,11 @@ const EMPTY_PNG_1X1 = Buffer.from(
 
 function isAvailable(lat, lon) {
     return lat >= 20.0 && lat <= 48.0 && lon >= 120.0 && lon <= 154.0;
+}
+
+function sampleJmaPngMmH(buf, px, py) {
+    if (!buf || buf.length <= EMPTY_PNG_1X1.length) return 0;
+    return samplePngCenter3x3(buf, px, py, decodeJmaHrpnsRgbToMmH);
 }
 
 function parseJmaTimestampMs(str) {
@@ -111,14 +121,17 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         throw err;
     }
 
-    const { tileZoom, tiles } = computeVisibleTiles(viewport, JMA_MAX_ZOOM, 4);
+    const { tileZoom, tiles } = computeVisibleTiles(viewport, JMA_MAX_ZOOM, 4, JMA_ALLOWED_ZOOMS);
+    const { centerTileX, centerTileY, centerPx, centerPy } = computeCenterTilePixel(viewport, tileZoom);
 
     let dry404Tiles = 0;
     const frames = await mapWithConcurrency(selectedTs, 3, async (ts) => {
         const entry = byTs.get(ts);
+        let centerRateMmH = null;
         const settled = await Promise.all(tiles.map(async (tile) => {
             const tileUrl = `${JMA_TILE_BASE}/${entry.basetime}/none/${entry.validtime}/surf/hrpns/${tile.z}/${tile.x}/${tile.y}.png`;
             const cacheKey = `jma|${entry.basetime}|${entry.validtime}|${tile.z}/${tile.x}/${tile.y}`;
+            const isCenter = tile.x === centerTileX && tile.y === centerTileY;
             try {
                 const proxiedUrl = await fetchCachedImageUrl({
                     cacheKey,
@@ -127,11 +140,19 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                     frameCache,
                     ttlMs: 60 * 60 * 1000
                 });
+                if (proxiedUrl && isCenter) {
+                    const token = proxiedUrl.split("/").pop();
+                    const cachedEntry = frameCache?.getByToken ? frameCache.getByToken(token) : null;
+                    if (cachedEntry?.buffer) {
+                        centerRateMmH = sampleJmaPngMmH(cachedEntry.buffer, centerPx, centerPy);
+                    }
+                }
                 return proxiedUrl ? { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl } : null;
             } catch (error) {
                 // JMA intentionally serves HTTP 404 for empty/dry radar tiles; cache a 1x1 transparent PNG to avoid repeated 404 refetches
                 if (error?.httpStatus === 404) {
                     dry404Tiles++;
+                    if (isCenter) centerRateMmH = 0;
                     const emptyUrl = frameCache.put(cacheKey, EMPTY_PNG_1X1, "image/png", 60 * 60 * 1000);
                     return emptyUrl ? { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: emptyUrl } : null;
                 }
@@ -143,7 +164,9 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         return frameTiles.length > 0
             ? {
                 timestamp: new Date(ts).toISOString(),
+                timestampMs: ts,
                 mins: Math.round((ts - anchorMs) / 60000),
+                centerRateMmH,
                 tiles: frameTiles
             }
             : null;
@@ -160,12 +183,20 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         throw err;
     }
 
+    const futurePoints = validFrames
+        .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
+        .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
+    const radarAnalysis = futurePoints.length >= 2
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120, { nowMs })
+        : null;
+
     return {
         renderMode: "tiles",
-        tilePixelMode: "rgba",
+        tilePixelMode: "jma-hrpns",
         tileZoom,
         maxZoom: JMA_MAX_ZOOM,
-        frames: validFrames
+        radarAnalysis,
+        frames: validFrames.map(({ timestamp, mins, tiles: frameTiles }) => ({ timestamp, mins, tiles: frameTiles }))
     };
 }
 
@@ -175,7 +206,7 @@ module.exports = {
     attribution: "JMA",
     attributionUrl: "https://www.jma.go.jp/",
     renderMode: "tiles",
-    tilePixelMode: "rgba",
+    tilePixelMode: "jma-hrpns",
     supportsForecast: true,
     supportsAlerts: false,
     nativePrecipitationData: false,
@@ -184,12 +215,14 @@ module.exports = {
     maxFutureMin: JMA_MAX_FUTURE_MIN,
     nativeStepMin: 5,
     minVisiblePollIntervalMs: 5 * 60 * 1000,
+    hasRadarAnalysis: true,
     legendGradient: {
-        dark: "linear-gradient(to right, #a0d2ff, #218cff, #0041ff, #faf500, #ff9900, #ff2800, #b40068)",
-        light: "linear-gradient(to right, #60a5fa, #218cff, #0041ff, #eab308, #f97316, #dc2626, #9d174d)"
+        dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
+        light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"
     },
     isAvailable,
     isAutoRouteJapan,
     parseJmaTimestampMs,
+    sampleJmaPngMmH,
     fetchData
 };

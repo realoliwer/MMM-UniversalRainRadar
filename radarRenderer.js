@@ -63,8 +63,20 @@
         ].map(([r, g, b, dbz]) => ({ r, g, b, mmh: Math.pow(10, (dbz - 23.0103) / 16) }))
     ];
 
+    // Official JMA Bosai High-Resolution Precipitation Nowcast (hrpns) 8-color discrete RGB palette -> mm/h midpoints
+    const JMA_HRPNS_PALETTE = [
+        { r: 242, g: 242, b: 255, mmh: 0.45 },
+        { r: 160, g: 210, b: 255, mmh: 2.2 },
+        { r: 33, g: 140, b: 255, mmh: 7.0 },
+        { r: 0, g: 65, b: 255, mmh: 14.0 },
+        { r: 250, g: 245, b: 0, mmh: 24.0 },
+        { r: 255, g: 153, b: 0, mmh: 38.0 },
+        { r: 255, g: 40, b: 0, mmh: 60.0 },
+        { r: 180, g: 0, b: 104, mmh: 85.0 }
+    ];
+
     function isNumericPixelMode(mode) {
-        return mode === "yr-chroma" || mode === "dbz-raw" || mode === "iem-n0q";
+        return mode === "yr-chroma" || mode === "dbz-raw" || mode === "iem-n0q" || mode === "jma-hrpns";
     }
 
     function calcStereoT(phi) {
@@ -677,6 +689,41 @@
             let bestMmh = 0;
             for (let k = 0; k < IEM_N0Q_PALETTE.length; k++) {
                 const c = IEM_N0Q_PALETTE[k];
+                const dr = r - c.r;
+                const dg = g - c.g;
+                const db = b - c.b;
+                const dist = dr * dr + dg * dg + db * db;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestMmh = c.mmh;
+                    if (dist === 0) break;
+                }
+            }
+            if (bestDist <= 2200) grid[i] = bestMmh;
+        }
+        return grid;
+    }
+
+    /**
+     * Decodes JMA Bosai High-Resolution Precipitation Nowcast (hrpns) 8-color PNG tiles
+     * into numeric Float32Array (mm/h) for unified DWD-grade smoothing, advection morphing, & Dark/Light LUT.
+     */
+    function decodeJmaHrpnsImageDataToMmH(imageData) {
+        const w = imageData.width;
+        const h = imageData.height;
+        const d = imageData.data;
+        const grid = new Float32Array(w * h);
+
+        for (let i = 0, p = 0; i < grid.length; i++, p += 4) {
+            const a = d[p + 3];
+            if (a < 16) continue;
+            const r = d[p];
+            const g = d[p + 1];
+            const b = d[p + 2];
+            let bestDist = Infinity;
+            let bestMmh = 0;
+            for (let k = 0; k < JMA_HRPNS_PALETTE.length; k++) {
+                const c = JMA_HRPNS_PALETTE[k];
                 const dr = r - c.r;
                 const dg = g - c.g;
                 const db = b - c.b;
@@ -1475,7 +1522,8 @@
             const isYr = pixelMode === "yr-chroma";
             const isDbzRaw = pixelMode === "dbz-raw";
             const isIemN0q = pixelMode === "iem-n0q";
-            const isNumeric = isYr || isDbzRaw || isIemN0q;
+            const isJmaHrpns = pixelMode === "jma-hrpns";
+            const isNumeric = isYr || isDbzRaw || isIemN0q || isJmaHrpns;
             // CRITICAL for palette/dBZ tiles: disable smoothing before decoding exact pixel values so no edge halos appear
             ctx.imageSmoothingEnabled = !isNumeric;
 
@@ -1518,7 +1566,9 @@
                 if (isNumeric) {
                     const rawGrid = isYr
                         ? decodeYrImageDataToMmH(imgData)
-                        : (isDbzRaw ? decodeDbzRawImageDataToMmH(imgData) : decodeIemN0qImageDataToMmH(imgData));
+                        : (isDbzRaw
+                            ? decodeDbzRawImageDataToMmH(imgData)
+                            : (isJmaHrpns ? decodeJmaHrpnsImageDataToMmH(imgData) : decodeIemN0qImageDataToMmH(imgData)));
                     const zoomDiff = frameKind === "tiles"
                         ? Math.max(0, parseFiniteNumber(this.config.zoomLevel, 8, 1, 18) - this.tileZoom)
                         : 0;
@@ -1527,6 +1577,9 @@
                     let numBlur;
                     if (isYr) {
                         numBlur = Math.max(safeBlur, 10 + zoomDiff * 6);
+                    } else if (isJmaHrpns) {
+                        // Soften JMA's discrete 8-tier quantized contours into organic smooth clouds
+                        numBlur = safeBlur > 0 ? Math.max(safeBlur, 10 + zoomDiff * 4) : 0;
                     } else if (isIemN0q) {
                         // Smooth 3 km HRRR model grid & sharp NEXRAD pixels in value space into organic contours
                         numBlur = safeBlur > 0 ? Math.max(safeBlur, frame.isModelForecast ? 14 : 8) : 0;
@@ -2320,6 +2373,7 @@
         decodeYrImageDataToMmH,
         decodeDbzRawImageDataToMmH,
         decodeIemN0qImageDataToMmH,
+        decodeJmaHrpnsImageDataToMmH,
         extractPremultipliedFrameData,
         renderOsmBasemap,
         RadarGridRenderer,

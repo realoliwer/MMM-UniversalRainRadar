@@ -83,7 +83,8 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 ### `jma` — JMA Bosai Nowcast (Japan)
 - **Agency / Source:** Japan Meteorological Agency ([JMA Bosai](https://www.jma.go.jp/bosai/nowc/)).
 - **License / Attribution:** JMA Public Data · Displayed as `JMA`.
-- **Protocol:** XYZ PNG tiles (`z ≤ 10`, high-resolution precipitation nowcast `hrpns`) discovered via `targetTimes_N1.json` (observed) and `targetTimes_N2.json` (forecast).
+- **Protocol:** XYZ PNG tiles (high-resolution precipitation nowcast `hrpns`, automatically snapped to JMA's populated even zoom levels `4, 6, 8, 10`) discovered via `targetTimes_N1.json` (observed) and `targetTimes_N2.json` (forecast).
+- **Numeric Decoding & Unified Visuals:** Decodes JMA's official 8-color `hrpns` palette into numeric `mm/h` (`tilePixelMode: "jma-hrpns"`) for DWD-grade value-space cloud smoothing (`cloudBlur`), advection morphing, unified Dark/Light color palette, and 1:1 radar-to-sparkline synchronization.
 - **Time Window:** Up to `-60 .. +60 min` in native 5-minute steps (default `timePast: 30` keeps the loop snappy and forecast-focused).
 
 ### `librewxr` — LibreWXR (Global Forecast Fallback & US CONUS 2h Hybrid)

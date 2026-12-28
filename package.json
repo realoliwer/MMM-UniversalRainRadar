@@ -1,6 +1,6 @@
 {
   "name": "mmm-universalrainradar",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "commonjs",
   "description": "Zero-config worldwide Rain & Snow Radar with forecast nowcasting for MagicMirror² using free, keyless meteorological APIs.",
   "main": "MMM-UniversalRainRadar.js",

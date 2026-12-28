@@ -948,5 +948,19 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         });
         assert.ok(h.mod.domRefs.countdown.textContent.includes("25"), "Countdown must update on refresh even while suspended");
         assert.equal(h.mod.activeSparklineIdx, 1, "updateRainChart must immediately re-highlight active sparkline bar");
+
+        // 4) JMA hrpns client-side decoder converts discrete 8-color tiles into numeric mm/h
+        const jmaGrid = h.context.MMMUniversalRainRadar.decodeJmaHrpnsImageDataToMmH({
+            width: 3,
+            height: 1,
+            data: new Uint8ClampedArray([
+                242, 242, 255, 0,   // transparent dry -> 0
+                242, 242, 255, 255, // <1 mm/h -> 0.45
+                250, 245, 0, 255    // 20-30 mm/h -> 24.0
+            ])
+        });
+        assert.equal(jmaGrid[0], 0);
+        assert.ok(Math.abs(jmaGrid[1] - 0.45) < 0.01);
+        assert.ok(Math.abs(jmaGrid[2] - 24.0) < 0.01);
     });
 });

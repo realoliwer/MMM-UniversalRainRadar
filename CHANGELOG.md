@@ -2,6 +2,14 @@
 
 All notable changes to `MMM-UniversalRainRadar` are documented in this file.
 
+## [1.0.1] - 2026-12-28
+
+### Improved & Fixed
+- **JMA Bosai Nowcast (`jma`) — Unified Numeric Clouds & Even-Zoom Fix:**
+  - Added the official 8-color JMA `hrpns` palette decoder (`tilePixelMode: "jma-hrpns"`) in `lib/analysis.js`, `providers/jma.js`, and `radarRenderer.js`, decoding Japanese radar tiles into numeric `mm/h` for DWD-grade value-space cloud smoothing (`cloudBlur`), optical-flow advection morphing, unified Dark/Light LUT colors, and 1:1 radar-to-sparkline synchronization (plus dry radar-first Open-Meteo skipping).
+  - Fixed JMA tile zoom selection by snapping `tileZoom` to JMA's populated even zoom levels (`4, 6, 8, 10`), preventing blank 334-byte PNG responses at odd zooms (`zoomLevel: 7` / `9`).
+  - Updated the Japan preview GIF (`assets/demo-minimal-headerless.gif`) to showcase the new unified smooth JMA clouds.
+
 ## [1.0.0] - 2026-12-28
 
 ### Added

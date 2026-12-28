@@ -906,8 +906,24 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         const callsAfterFirst = jmaTileCalls;
         const jmaRes2 = await jma.fetchData({ config: { timePast: 0, timeFuture: 10, frameStep: 10 }, nowMs: jmaNow, viewport: jmaVp, frameCache: jmaFrameCache, metadataCache: jmaMetaCache });
         assert.equal(jmaRes1.frames.length, 2, "Dry JMA 404 frames must be preserved via transparent placeholders");
+        assert.equal(jmaRes1.tilePixelMode, "jma-hrpns", "JMA must use numeric jma-hrpns decoding for unified clouds & LUT");
+        assert.equal(jmaRes1.radarAnalysis?.hasPrecipitation, false, "Dry 404 JMA frames must produce dry radarAnalysis");
         assert.equal(jmaRes2.frames.length, 2);
         assert.equal(jmaTileCalls, callsAfterFirst, "Second poll must serve cached dry JMA tiles without re-fetching 404s");
+
+        // JMA only populates even zoom levels (4, 6, 8, 10); odd viewports (z=7, z=9) must snap to even tileZoom
+        const jmaVp7 = base.computeViewportSpec({ lat: 33.59, lon: 130.40, zoomLevel: 7, width: "300px", height: "210px" });
+        const jmaVp9 = base.computeViewportSpec({ lat: 35.68, lon: 139.65, zoomLevel: 9, width: "260px", height: "220px" });
+        assert.equal(base.computeVisibleTiles(jmaVp7, 10, 4, [4, 6, 8, 10]).tileZoom % 2, 0, "JMA z=7 must snap to even tileZoom");
+        assert.equal(base.computeVisibleTiles(jmaVp9, 10, 4, [4, 6, 8, 10]).tileZoom % 2, 0, "JMA z=9 must snap to even tileZoom");
+
+        // Verify JMA 8-color hrpns palette decoding
+        assert.equal(base.decodeJmaHrpnsRgbToMmH(242, 242, 255, 0), 0, "Transparent JMA pixel must decode to 0");
+        assert.equal(base.decodeJmaHrpnsRgbToMmH(242, 242, 255, 255), 0.45, "JMA <1 mm/h pale blue must decode to 0.45 mm/h");
+        assert.equal(base.decodeJmaHrpnsRgbToMmH(160, 210, 255, 255), 2.2, "JMA 1-5 mm/h light blue must decode to 2.2 mm/h");
+        assert.equal(base.decodeJmaHrpnsRgbToMmH(33, 140, 255, 255), 7.0, "JMA 5-10 mm/h blue must decode to 7.0 mm/h");
+        assert.equal(base.decodeJmaHrpnsRgbToMmH(255, 40, 0, 255), 60.0, "JMA 50-80 mm/h red must decode to 60.0 mm/h");
+        assert.equal(base.decodeJmaHrpnsRgbToMmH(180, 0, 104, 255), 85.0, "JMA >=80 mm/h magenta must decode to 85.0 mm/h");
     });
 
     it("decodes IEM N0Q palette, upgrades standalone IEM to numeric mode, and extends US CONUS LibreWXR to +120m with HRRR (with soft fallback)", async () => {
