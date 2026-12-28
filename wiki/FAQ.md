@@ -60,6 +60,23 @@ KNMI's anonymous WMS gateway enforces a strict **1 request per second per IP** l
 
 ---
 
+### 7. Why is a local weather warning missing or showing a neighboring zone (`alertRegion`)?
+Most alert feeds (Germany/DWD, USA/NOAA-NWS, Canada/ECCC, Austria/GeoSphere, Norway/MET Norway, Sweden/SMHI, Hong Kong/HKO, and polygon-based MeteoAlarm countries) match your exact `lat`/`lon` coordinates directly.
+
+However, several European MeteoAlarm countries publish warnings by **EMMA/NUTS geocode** instead of exact polygons (including France, Spain, Italy, Poland, Belgium, Finland, and Denmark). In those countries, `MMM-UniversalRainRadar` resolves your administrative region automatically once every 24 hours via OpenStreetMap Nominatim. If your national weather service uses a meteorological sub-zone whose name differs from your city or province (for example `"Sierra norte de Sevilla"` / `"ES096"` in Spain, or `"FR522"` in France), set `alertRegion` in `config.js` to either the exact zone name or its EMMA/NUTS geocode for 100% precision:
+
+```js
+config: {
+    lat: 48.8566,
+    lon: 2.3522,
+    alertRegion: "Paris" // or an EMMA/NUTS geocode such as "FR522" or "ES096"
+}
+```
+
+See [Providers & Coverage — Official Severe Weather Warning Badges](Providers-and-Coverage.md#3-official-severe-weather-warning-badges-showalerts) for the full list of 40 supported countries and matching methods.
+
+---
+
 ## Troubleshooting
 
 ### Module stays hidden
