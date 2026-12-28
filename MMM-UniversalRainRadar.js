@@ -643,7 +643,7 @@
             const effectiveFps = Math.round(parseConfigNumber(this.config.animationFps, DEFAULT_ANIMATION_FPS, 1, 30));
             this.log(
                 "INFO",
-                `Module version 0.1.0 started (provider=${this.config.provider}, mode=${this.isChartOnlyMode() ? "chartOnly" : "map"}, zoom=${this.config.zoomLevel}, darkMode=${this.config.darkMode !== false}, smoothAnimation=${this.config.smoothAnimation}, fps=${effectiveFps}, language=${this.config.language}).`
+                `Module version 1.0.0 started (provider=${this.config.provider}, mode=${this.isChartOnlyMode() ? "chartOnly" : "map"}, zoom=${this.config.zoomLevel}, darkMode=${this.config.darkMode !== false}, smoothAnimation=${this.config.smoothAnimation}, fps=${effectiveFps}, language=${this.config.language}).`
             );
             this.loadCustomTranslations();
             this.sendSocketNotification("CONFIG", Object.assign({}, this.config, {

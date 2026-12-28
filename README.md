@@ -26,7 +26,7 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 
 ---
 
-## Supported Providers (v0.1.0)
+## Supported Providers (v1.0.0)
 
 | Provider ID | Agency / Service | Auto-Routed Region | Map Forecast Horizon | Notes |
 |---|---|---|---|---|

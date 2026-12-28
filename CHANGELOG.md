@@ -2,7 +2,7 @@
 
 All notable changes to `MMM-UniversalRainRadar` are documented in this file.
 
-## [0.1.0] - 2026-12-28
+## [1.0.0] - 2026-12-28
 
 ### Added
 - Initial standalone release of **MMM-UniversalRainRadar** with zero runtime dependencies, zero CDN scripts, and zero API keys required.
