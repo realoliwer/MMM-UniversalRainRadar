@@ -383,6 +383,14 @@ describe("node_helper.js", () => {
         helper.socketNotificationReceived("VISIBILITY_STATE", { instanceId: "page2_inst", suspended: false, screenOff: false });
         assert.equal(fetchCount, 1, "Fresh data must be reused without refetching on rapid page rotation");
 
+        // Regular poll scheduled while already suspended (e.g., checkWeather finishing after page switched away)
+        // must NOT mark pollDeferred=true and trigger an unnecessary refetch on quick resume
+        helper.socketNotificationReceived("VISIBILITY_STATE", { instanceId: "page2_inst", suspended: true, screenOff: false });
+        helper.scheduleNextPoll(state, "regular");
+        assert.equal(state.pollDeferred, false, "Scheduling a future regular poll while suspended must not force immediate refetch on resume");
+        helper.socketNotificationReceived("VISIBILITY_STATE", { instanceId: "page2_inst", suspended: false, screenOff: false });
+        assert.equal(fetchCount, 1, "Quick resume after deferred regular scheduling must reuse fresh data");
+
         // Suspend again, simulate deferred poll while hidden (and expired metadata cache), then resume -> must refresh immediately
         helper.socketNotificationReceived("VISIBILITY_STATE", { instanceId: "page2_inst", suspended: true, screenOff: false });
         state.pollDeferred = true;

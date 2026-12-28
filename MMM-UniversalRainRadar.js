@@ -1075,8 +1075,12 @@
                         nextIdx = i;
                     }
                 }
-                // Tolerate 15-min Open-Meteo slot spacing
-                if (bestDiff > 8) nextIdx = -1;
+                // Derive tolerance from actual sparkline bar spacing (10m, 15m, 20m, 30m, or 60m hourly fallback)
+                const slotSpacing = this.sparklineBars.length >= 2
+                    ? Math.abs(this.sparklineBars[1].mins - this.sparklineBars[0].mins)
+                    : 15;
+                const maxDiff = Math.max(8, Math.ceil((slotSpacing || 15) / 2) + 1);
+                if (bestDiff > maxDiff) nextIdx = -1;
             }
             if (nextIdx === this.activeSparklineIdx) return;
             if (this.activeSparklineIdx >= 0 && this.sparklineBars[this.activeSparklineIdx]) {
@@ -1099,6 +1103,11 @@
 
             if (this.domRefs.sparkline) {
                 this.populateRainChart(this.domRefs.sparkline);
+                const frames = this.renderer ? this.renderer.radarFrames : [];
+                if (frames.length > 0) {
+                    const idx = Math.min(Math.max(0, Math.round(this.animProgress)), frames.length - 1);
+                    if (frames[idx]) this.updateSparklineCursor(frames[idx].mins);
+                }
             }
             if (this.domRefs.footer) {
                 this.domRefs.footer.style.display = (hasChart || hasDockedLegend) ? "flex" : "none";
@@ -1302,7 +1311,7 @@
                         this.waitForMapContainer();
                     }
                 } else {
-                    this.syncUiState({ updateHeader: this.isChartOnlyMode() });
+                    this.syncUiState({ updateHeader: true });
                     this.startAlertCycle();
                     if (!this.isChartOnlyMode() && !this.isAnimationPaused()) {
                         this.applyRadarUpdate();
@@ -1435,7 +1444,6 @@
             const frames = this.renderer ? this.renderer.radarFrames : [];
             if (frames.length > 0) {
                 if (didRefreshLayout && this.domRefs.canvas) {
-                    this.renderer.onResize(this.domRefs.canvas, this.domRefs.map);
                     this.lastDisplayedFrameIdx = -1;
                     this.renderFrameAt(this.animProgress);
                 }

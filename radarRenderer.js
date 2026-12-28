@@ -2053,7 +2053,8 @@
         }
 
         renderNumericAdvected(ctx, frameA, frameB, idxA, idxB, frac) {
-            const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.numericGrid);
+            const sameDims = frameA.gridW === frameB.gridW && frameA.gridH === frameB.gridH;
+            const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.numericGrid) && sameDims;
             const gw = frameA.gridW || this.canvasWidth;
             const gh = frameA.gridH || this.canvasHeight;
             const pad = Number.isFinite(frameA.gridPad) ? frameA.gridPad : 0;
@@ -2079,7 +2080,8 @@
             const gw = frameA.gridW || w;
             const gh = frameA.gridH || h;
             const pad = Number.isFinite(frameA.gridPad) ? frameA.gridPad : 0;
-            const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.premul);
+            const sameDims = frameA.gridW === frameB.gridW && frameA.gridH === frameB.gridH;
+            const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.premul) && sameDims;
             const bA = frameA.pixelBounds;
             const bB = isMorphed ? frameB.pixelBounds : null;
 

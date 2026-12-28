@@ -445,10 +445,12 @@ module.exports = NodeHelper.create({
         if (!this.isInstanceActive(state) || state.isOutOfCoverage) return;
         this.clearInstanceTimers(state);
         if (this.isClientInactive(state)) {
-            state.pollDeferred = true;
+            if (mode === "init" || mode === "retry" || Number.isFinite(overrideDelayMs)) {
+                state.pollDeferred = true;
+            }
             this.log(
                 "DEBUG",
-                `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Deferring ${mode} poll while module is inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}).`,
+                `${this.formatInstanceTag(state.instanceId)}[Lifecycle] Deferring ${mode} poll while module is inactive (suspended=${state.isSuspended}, screenOff=${state.isScreenOff}, urgent=${Boolean(state.pollDeferred)}).`,
                 state.config
             );
             return;

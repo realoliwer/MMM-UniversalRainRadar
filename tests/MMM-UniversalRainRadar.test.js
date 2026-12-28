@@ -889,4 +889,64 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         assert.ok(alphaAt(edgeW - 1, 0) > 100, "Top-right corner must remain wet during diagonal advection");
         assert.ok(alphaAt(0, 0) > 100 && alphaAt(edgeW - 1, edgeH - 1) > 100, "All four corners must stay artifact-free");
     });
+
+    it("docks left/right legends outside map stage and preserves sparkline cursor across wide cadences and refreshes", () => {
+        // 1) Docked right legend rail sits inside .rainradar-stage-row beside .rainradar-map-stage (zero map overlay)
+        const h = createModuleHarness("en");
+        h.mod.config = { alwaysVisible: true, showLegend: true, legendPosition: "right", showRainChart: true };
+        h.mod.start();
+        h.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: h.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "librewxr", attribution: "LibreWXR", usesOpenMeteo: true },
+            forecastHorizonMin: 120,
+            rainSummary: { isOngoing: true, durationMin: 60, continuesBeyondForecast: false, peakRateMmH: 2.0 },
+            rainTimeline: [
+                { mins: 0, rateMmH: 2.0 },
+                { mins: 30, rateMmH: 1.5 },
+                { mins: 60, rateMmH: 0.8 },
+                { mins: 90, rateMmH: 0 },
+                { mins: 120, rateMmH: 0 }
+            ]
+        });
+        const findNodeByClass = (root, cls) => {
+            if (!root) return null;
+            if ((root.classList && root.classList.contains(cls)) || String(root.className || "").split(/\s+/).includes(cls)) return root;
+            for (const ch of (root.children || [])) {
+                const found = findNodeByClass(ch, cls);
+                if (found) return found;
+            }
+            return null;
+        };
+        const stageRow = findNodeByClass(h.mod.lastDom, "rainradar-stage-row");
+        assert.ok(stageRow, "Right legend must create .rainradar-stage-row");
+        assert.equal(stageRow.children[0].className.includes("rainradar-map-stage"), true);
+        assert.equal(stageRow.children[1].className.includes("legend-vertical"), true);
+        assert.equal(findNodeByClass(h.mod.domRefs.mapStage, "legend-vertical"), null, "Side legend must not overlay inside .rainradar-map-stage");
+
+        // 2) Dynamic sparkline cursor tolerance handles 30-min bar spacing (frame at +20m matches +30m bar within half-slot)
+        h.mod.updateSparklineCursor(20);
+        assert.equal(h.mod.activeSparklineIdx, 1, "30-min sparkline must highlight nearest bar at +20m");
+
+        // 3) Live refresh updates header countdown even while suspended and preserves active bar highlight
+        h.mod.renderer = { radarFrames: [{ mins: 30, time: new Date() }] };
+        h.mod.animProgress = 0;
+        h.mod.suspend();
+        h.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: h.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "librewxr", attribution: "LibreWXR", usesOpenMeteo: true },
+            forecastHorizonMin: 120,
+            rainSummary: { isOngoing: false, startsInMin: 25, durationMin: 40, continuesBeyondForecast: false, peakRateMmH: 3.0 },
+            rainTimeline: [
+                { mins: 0, rateMmH: 0 },
+                { mins: 30, rateMmH: 3.0 },
+                { mins: 60, rateMmH: 1.0 },
+                { mins: 90, rateMmH: 0 },
+                { mins: 120, rateMmH: 0 }
+            ]
+        });
+        assert.ok(h.mod.domRefs.countdown.textContent.includes("25"), "Countdown must update on refresh even while suspended");
+        assert.equal(h.mod.activeSparklineIdx, 1, "updateRainChart must immediately re-highlight active sparkline bar");
+    });
 });
