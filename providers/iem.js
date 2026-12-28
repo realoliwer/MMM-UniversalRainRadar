@@ -1,6 +1,7 @@
 "use strict";
 
 const {
+    createRateLimiter,
     fetchSafeJson,
     fetchWithMetaCache,
     fetchCachedImageUrl,
@@ -19,6 +20,9 @@ const IEM_HRRR_WMS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/wms/hrrr/ref
 const IEM_MAX_PAST_FRAMES = 9;
 const IEM_MAX_FUTURE_FRAMES = 8;
 const HRRR_MAX_SUBHOURLY_MIN = 1080;
+
+// Gentle global pacing prevents multi-instance cold starts from saturating IEM's CGI WMS backend
+const iemLimiter = createRateLimiter(250);
 
 function isAvailable(lat, lon) {
     return lat >= 24.0 && lat <= 50.0 && lon >= -126.0 && lon <= -66.0;
@@ -140,7 +144,7 @@ async function fetchHrrrExtensionFrames({
     const centerPx = Math.max(0, Math.min(viewport.wmsW - 1, Math.floor(viewport.wmsW / 2)));
     const centerPy = Math.max(0, Math.min(viewport.wmsH - 1, Math.floor(viewport.wmsH / 2)));
 
-    const frames = await mapWithConcurrency(targets, 4, async (item) => {
+    const frames = await mapWithConcurrency(targets, 2, async (item) => {
         const timeIso = formatWmsTimeIso(item.validMs);
         const { layer, url } = buildHrrrWmsUrl(item.offsetMin, viewport);
         const cacheKey = `iem|hrrr|${hrrrInitMs}|${layer}|${viewport.bboxStr}|${viewport.wmsW}x${viewport.wmsH}`;
@@ -150,6 +154,7 @@ async function fetchHrrrExtensionFrames({
                 url,
                 label: "IEM HRRR WMS",
                 frameCache,
+                rateLimiter: iemLimiter,
                 ttlMs: 75 * 60 * 1000
             });
             if (!frameUrl) return null;
@@ -267,7 +272,7 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
         ...futureTargets.map(item => ({ kind: "hrrr", ts: item.validMs, offsetMin: item.offsetMin }))
     ];
 
-    const frames = await mapWithConcurrency(jobs, 4, async (job) => {
+    const frames = await mapWithConcurrency(jobs, 2, async (job) => {
         const timeIso = formatWmsTimeIso(job.ts);
         if (job.kind === "nexrad") {
             const url = buildNexradWmstUrl(timeIso, viewport);
@@ -278,6 +283,7 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
                     url,
                     label: "IEM NEXRAD WMS",
                     frameCache,
+                    rateLimiter: iemLimiter,
                     ttlMs: 60 * 60 * 1000
                 });
                 return frameUrl
@@ -304,6 +310,7 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
                 url,
                 label: "IEM HRRR WMS",
                 frameCache,
+                rateLimiter: iemLimiter,
                 ttlMs: 75 * 60 * 1000
             });
             return frameUrl
