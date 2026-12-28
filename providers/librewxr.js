@@ -104,15 +104,16 @@ async function fetchMetadata(apiUrl, metadataCache, log) {
 }
 
 /**
- * Resamples a mixed-cadence timeline (10-min LibreWXR + 15-min HRRR) onto uniform 15-min slots
- * so the footer sparkline's +1h midpoint label aligns precisely with +60 min.
+ * Resamples a mixed-cadence timeline (e.g. 10-min LibreWXR + 15-min HRRR) onto uniform slots
+ * matching the radar animation step so each forecast frame aligns 1:1 with a sparkline bar.
  */
-function resampleTimelineTo15Min(points, maxHorizonMin, anchorMs) {
+function resampleTimelineToStep(points, maxHorizonMin, anchorMs, stepMin = 10) {
     if (!Array.isArray(points) || points.length === 0) return [];
+    const step = Math.max(5, Math.min(60, Math.round(stepMin)));
     const sorted = [...points].sort((a, b) => a.mins - b.mins);
-    const maxSlot = Math.min(120, Math.max(15, Math.ceil(maxHorizonMin / 15) * 15));
+    const maxSlot = Math.min(120, Math.max(step, Math.floor(maxHorizonMin / step) * step));
     const resampled = [];
-    for (let m = 0; m <= maxSlot; m += 15) {
+    for (let m = 0; m <= maxSlot; m += step) {
         let rate = null;
         for (let i = 0; i < sorted.length; i++) {
             const p = sorted[i];
@@ -126,7 +127,7 @@ function resampleTimelineTo15Min(points, maxHorizonMin, anchorMs) {
                     const span = Math.max(1, p.mins - prev.mins);
                     const t = (m - prev.mins) / span;
                     rate = Number((prev.rateMmH + t * (p.rateMmH - prev.rateMmH)).toFixed(2));
-                } else if (p.mins - m <= 10) {
+                } else if (p.mins - m <= step) {
                     rate = p.rateMmH;
                 }
                 break;
@@ -134,7 +135,7 @@ function resampleTimelineTo15Min(points, maxHorizonMin, anchorMs) {
         }
         if (rate === null) {
             const last = sorted[sorted.length - 1];
-            if (Math.abs(m - last.mins) <= 10) rate = last.rateMmH;
+            if (Math.abs(m - last.mins) <= step) rate = last.rateMmH;
         }
         if (rate !== null) {
             resampled.push({ mins: m, rateMmH: rate, timestampMs: anchorMs + m * 60000 });
@@ -272,15 +273,30 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     const rawFuturePoints = combinedFrames
         .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
         .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
+    let sparklineStepMin = configuredStep;
+    if (validLibreFrames.length >= 2) {
+        const deltas = [];
+        for (let i = 1; i < validLibreFrames.length; i++) {
+            const d = Math.round(validLibreFrames[i].mins - validLibreFrames[i - 1].mins);
+            if (d > 0) deltas.push(d);
+        }
+        if (deltas.length > 0) {
+            deltas.sort((a, b) => a - b);
+            sparklineStepMin = Math.max(5, Math.min(60, deltas[Math.floor(deltas.length / 2)]));
+        }
+    }
+    const maxSparklineHorizon = extendedByHrrr
+        ? Math.min(requestedFuture, hrrrFrames[hrrrFrames.length - 1].mins)
+        : lastLibreMin;
     const timelinePoints = extendedByHrrr && rawFuturePoints.length >= 2
-        ? resampleTimelineTo15Min(rawFuturePoints, hrrrFrames[hrrrFrames.length - 1].mins, anchorMs)
+        ? resampleTimelineToStep(rawFuturePoints, maxSparklineHorizon, anchorMs, sparklineStepMin)
         : rawFuturePoints;
     const radarAnalysis = timelinePoints.length >= 2
         ? buildRadarAnalysisFromTimeline(
             timelinePoints,
             config.minPrecipitation ?? 0.1,
             config.showIfRainWithin ?? 120,
-            extendedByHrrr ? { nowMs, slotMinutes: 15 } : { nowMs }
+            extendedByHrrr ? { nowMs, slotMinutes: sparklineStepMin } : { nowMs }
         )
         : null;
 
@@ -340,7 +356,7 @@ module.exports = {
     isAvailable,
     getEffectiveApiUrl,
     sampleDbzPngMmH,
-    resampleTimelineTo15Min,
+    resampleTimelineToStep,
     buildRadarAnalysisFromTimeline,
     fetchData
 };

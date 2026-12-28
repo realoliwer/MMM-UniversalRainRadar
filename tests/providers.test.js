@@ -1003,8 +1003,8 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.ok(modelExtFrames.every(f => f.sourceKind === "wms" && f.pixelMode === "iem-n0q"));
         assert.deepEqual(
             hybridRes.radarAnalysis.rainTimeline.map(p => p.mins),
-            [0, 15, 30, 45, 60, 75, 90, 105, 120],
-            "Extended 2h sparkline must use uniform 15-min slots so +1h aligns with +60m"
+            [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+            "Extended 2h sparkline must match the 10-min radar cadence 1:1 through +120m"
         );
 
         // 4) Soft fallback: if IEM HRRR fails, LibreWXR still returns its full -20..+60m timeline
