@@ -1070,7 +1070,19 @@ module.exports = NodeHelper.create({
                 MAX_UPDATE_INTERVAL_MS
             );
             state.retryAttempts = 0;
-            this.scheduleNextPoll(state, "regular");
+            const wantsUsHrrrRecovery = !isChartOnly
+                && activeProvider.id === "librewxr"
+                && !result.extendedByHrrr
+                && !sanitizeHttpsUrl(config.customApiUrl)
+                && isInsideUsConus(parsedLat, parsedLon)
+                && parseFiniteNumber(config.timeFuture, 120, 0, 120) > 60;
+            const recoveryDelayMs = wantsUsHrrrRecovery
+                ? 90 * 1000 + ((state.instanceIndex || 0) % 12) * 1500
+                : null;
+            if (wantsUsHrrrRecovery) {
+                this.log("DEBUG", `${tag}[librewxr] US 2h HRRR extension temporarily unavailable; scheduling fast recovery check in ${Math.round(recoveryDelayMs / 1000)}s.`, config);
+            }
+            this.scheduleNextPoll(state, "regular", recoveryDelayMs);
             this.sendSocketNotification("SHOW_RADAR", {
                 instanceId: state.instanceId,
                 show: shouldShow,

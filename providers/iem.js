@@ -85,15 +85,34 @@ function sampleIemPngMmH(buf, px, py) {
 
 async function fetchHrrrMetadata(metadataCache, log = () => {}) {
     const hrrrKey = "iem:meta:hrrr";
+    const lastGoodKey = "iem:meta:hrrr:lastGood";
     const loadHrrr = async () => {
         log("DEBUG", `[IEM] Fetching HRRR metadata`);
-        const hrrrMeta = await fetchSafeJson(IEM_HRRR_META_URL, 64 * 1024, "IEM HRRR Meta", 8000).catch(() => null);
-        const hrrrInitMs = Date.parse(hrrrMeta?.model_init_utc);
-        const valid = Number.isFinite(hrrrInitMs) ? hrrrInitMs : null;
-        if (!valid) {
-            log("INFO", "[iem] HRRR forecast metadata temporarily unavailable; showing live radar only (retrying in 30s).");
+        let hrrrMeta = null;
+        let lastErr = null;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                hrrrMeta = await fetchSafeJson(IEM_HRRR_META_URL, 64 * 1024, "IEM HRRR Meta", 10000);
+                break;
+            } catch (err) {
+                lastErr = err;
+                if (attempt === 1) {
+                    await new Promise(resolve => setTimeout(resolve, 400));
+                }
+            }
         }
-        return { hrrrInitMs: valid };
+        const hrrrInitMs = Date.parse(hrrrMeta?.model_init_utc);
+        if (Number.isFinite(hrrrInitMs)) {
+            if (metadataCache) metadataCache.set(lastGoodKey, hrrrInitMs, 3 * 60 * 60 * 1000);
+            return { hrrrInitMs };
+        }
+        const fallbackInitMs = metadataCache ? metadataCache.get(lastGoodKey) : null;
+        if (Number.isFinite(fallbackInitMs)) {
+            log("DEBUG", `[iem] HRRR metadata fetch failed (${lastErr?.message || "invalid response"}); reusing previous model_init_utc.`);
+            return { hrrrInitMs: fallbackInitMs };
+        }
+        log("INFO", `[iem] HRRR forecast metadata temporarily unavailable (${lastErr?.message || "invalid response"}); showing live radar only (retrying in 30s).`);
+        return { hrrrInitMs: null };
     };
     const hrrrRes = await fetchWithMetaCache(
         metadataCache,
