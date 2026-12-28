@@ -2,8 +2,10 @@
 
 const {
     fetchSafeJson,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     computeVisibleTiles,
+    isAutoRouteJapan,
     selectFrameTimestamps,
     parseFiniteNumber,
     mapWithConcurrency
@@ -16,13 +18,14 @@ const JMA_MAX_ZOOM = 10;
 const JMA_MAX_FRAMES = 25;
 const JMA_MAX_PAST_MIN = 60;
 const JMA_MAX_FUTURE_MIN = 60;
+// Minimal valid 1x1 transparent PNG (67 bytes) cached when JMA returns HTTP 404 for completely dry tiles
+const EMPTY_PNG_1X1 = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=",
+    "base64"
+);
 
 function isAvailable(lat, lon) {
     return lat >= 20.0 && lat <= 48.0 && lon >= 120.0 && lon <= 154.0;
-}
-
-function isAutoRouteJapan(lat, lon) {
-    return lat >= 24.0 && lat <= 46.0 && lon >= 122.0 && lon <= 149.0;
 }
 
 function parseJmaTimestampMs(str) {
@@ -38,40 +41,43 @@ function parseJmaTimestampMs(str) {
 
 async function fetchMetadata(metadataCache, log) {
     const cacheKey = "jma:nowc:meta";
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
+    const fetcher = async () => {
+        log("DEBUG", `[JMA] Fetching N1 (observed) & N2 (forecast) timestamps`);
+        const [n1, n2] = await Promise.all([
+            fetchSafeJson(JMA_N1_URL, 256 * 1024, "JMA N1 Metadata"),
+            fetchSafeJson(JMA_N2_URL, 256 * 1024, "JMA N2 Metadata").catch(() => [])
+        ]);
 
-    log("DEBUG", `[JMA] Fetching N1 (observed) & N2 (forecast) timestamps`);
-    const [n1, n2] = await Promise.all([
-        fetchSafeJson(JMA_N1_URL, 256 * 1024, "JMA N1 Metadata"),
-        fetchSafeJson(JMA_N2_URL, 256 * 1024, "JMA N2 Metadata").catch(() => [])
-    ]);
+        const byTs = new Map();
+        let latestObsMs = 0;
 
-    const byTs = new Map();
-    let latestObsMs = 0;
-
-    if (Array.isArray(n1)) {
-        for (const item of n1) {
-            const ts = parseJmaTimestampMs(item?.validtime);
-            if (Number.isFinite(ts) && typeof item?.basetime === "string") {
-                if (ts > latestObsMs) latestObsMs = ts;
-                byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: false });
+        if (Array.isArray(n1)) {
+            for (const item of n1) {
+                const ts = parseJmaTimestampMs(item?.validtime);
+                if (Number.isFinite(ts) && typeof item?.basetime === "string" && /^\d{14}$/.test(item.basetime)) {
+                    if (ts > latestObsMs) latestObsMs = ts;
+                    byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: false });
+                }
             }
         }
-    }
-    if (Array.isArray(n2)) {
-        for (const item of n2) {
-            const ts = parseJmaTimestampMs(item?.validtime);
-            if (Number.isFinite(ts) && typeof item?.basetime === "string" && !byTs.has(ts)) {
-                byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: true });
+        if (Array.isArray(n2)) {
+            for (const item of n2) {
+                const ts = parseJmaTimestampMs(item?.validtime);
+                if (Number.isFinite(ts) && typeof item?.basetime === "string" && /^\d{14}$/.test(item.basetime) && !byTs.has(ts)) {
+                    byTs.set(ts, { ts, basetime: item.basetime, validtime: item.validtime, isForecast: true });
+                }
             }
         }
-    }
 
-    const entries = [...byTs.values()].sort((a, b) => a.ts - b.ts);
-    const result = { entries, latestObsMs: latestObsMs || (entries[0]?.ts ?? 0) };
-    metadataCache.set(cacheKey, result, 3 * 60 * 1000);
-    return result;
+        const entries = [...byTs.values()].sort((a, b) => a.ts - b.ts);
+        const hasForecast = entries.some(e => e.isForecast);
+        if (!hasForecast) {
+            log("INFO", "[jma] N2 forecast metadata temporarily empty; retrying in 30s.");
+        }
+        return { entries, latestObsMs: latestObsMs || (entries[0]?.ts ?? 0), hasForecast };
+    };
+
+    return fetchWithMetaCache(metadataCache, cacheKey, (val) => (val?.hasForecast ? 4.5 * 60 * 1000 : 30 * 1000), fetcher);
 }
 
 async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, log = () => {} }) {
@@ -86,7 +92,8 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, JMA_MAX_PAST_MIN);
     const clampedFuture = parseFiniteNumber(config.timeFuture, JMA_MAX_FUTURE_MIN, 0, JMA_MAX_FUTURE_MIN);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 5, 60);
-    const effectiveStep = config.smoothAnimation === false ? configuredStep : 5;
+    // Respect configured frameStep (default 10 min; smooth advection interpolates cleanly while cutting tile requests ~47%)
+    const effectiveStep = configuredStep;
 
     const byTs = new Map(meta.entries.map(e => [e.ts, e]));
     const selectedTs = selectFrameTimestamps({
@@ -106,10 +113,10 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
 
     const { tileZoom, tiles } = computeVisibleTiles(viewport, JMA_MAX_ZOOM, 4);
 
+    let dry404Tiles = 0;
     const frames = await mapWithConcurrency(selectedTs, 3, async (ts) => {
         const entry = byTs.get(ts);
-        const frameTiles = [];
-        for (const tile of tiles) {
+        const settled = await Promise.all(tiles.map(async (tile) => {
             const tileUrl = `${JMA_TILE_BASE}/${entry.basetime}/none/${entry.validtime}/surf/hrpns/${tile.z}/${tile.x}/${tile.y}.png`;
             const cacheKey = `jma|${entry.basetime}|${entry.validtime}|${tile.z}/${tile.x}/${tile.y}`;
             try {
@@ -120,13 +127,19 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                     frameCache,
                     ttlMs: 60 * 60 * 1000
                 });
-                if (proxiedUrl) {
-                    frameTiles.push({ z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl });
-                }
+                return proxiedUrl ? { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl } : null;
             } catch (error) {
+                // JMA intentionally serves HTTP 404 for empty/dry radar tiles; cache a 1x1 transparent PNG to avoid repeated 404 refetches
+                if (error?.httpStatus === 404) {
+                    dry404Tiles++;
+                    const emptyUrl = frameCache.put(cacheKey, EMPTY_PNG_1X1, "image/png", 60 * 60 * 1000);
+                    return emptyUrl ? { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: emptyUrl } : null;
+                }
                 log("DEBUG", `[JMA] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
+                return null;
             }
-        }
+        }));
+        const frameTiles = settled.filter(Boolean);
         return frameTiles.length > 0
             ? {
                 timestamp: new Date(ts).toISOString(),
@@ -135,6 +148,10 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
             }
             : null;
     });
+
+    if (dry404Tiles > 0) {
+        log("DEBUG", `[JMA] Cached ${dry404Tiles} dry/empty tile(s) (HTTP 404 -> transparent placeholder).`);
+    }
 
     const validFrames = frames.filter(Boolean);
     if (validFrames.length === 0) {
@@ -166,6 +183,7 @@ module.exports = {
     maxPastMin: JMA_MAX_PAST_MIN,
     maxFutureMin: JMA_MAX_FUTURE_MIN,
     nativeStepMin: 5,
+    minVisiblePollIntervalMs: 5 * 60 * 1000,
     legendGradient: {
         dark: "linear-gradient(to right, #a0d2ff, #218cff, #0041ff, #faf500, #ff9900, #ff2800, #b40068)",
         light: "linear-gradient(to right, #60a5fa, #218cff, #0041ff, #eab308, #f97316, #dc2626, #9d174d)"

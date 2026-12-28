@@ -2,8 +2,10 @@
 
 const {
     fetchSafeJson,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     computeVisibleTiles,
+    sanitizeHttpsUrl,
     parseFiniteNumber,
     mapWithConcurrency
 } = require("./base.js");
@@ -18,26 +20,32 @@ function isAvailable(lat, lon) {
 
 async function fetchMetadata(metadataCache, log) {
     const cacheKey = "metno:global:meta";
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
-
-    log("DEBUG", `[MET Norway Global] Fetching global precipitation-amount metadata`);
-    const data = await fetchSafeJson(YR_GLOBAL_PRECIP_URL, 512 * 1024, "MET Norway Global");
-    const entries = [];
-    if (data && Array.isArray(data.times)) {
-        for (const item of data.times) {
-            const ts = Date.parse(item?.time);
-            const pngUrl = item?.tiles?.png;
-            if (Number.isFinite(ts) && typeof pngUrl === "string") {
-                entries.push({ ts, timeIso: item.time, template: pngUrl });
+    const fetcher = async () => {
+        log("DEBUG", `[MET Norway Global] Fetching global precipitation-amount metadata`);
+        const data = await fetchSafeJson(YR_GLOBAL_PRECIP_URL, 512 * 1024, "MET Norway Global");
+        const isSafeYrTemplate = (u) => {
+            if (typeof u !== "string") return false;
+            const probe = sanitizeHttpsUrl(u.replaceAll("{z}", "1").replaceAll("{x}", "0").replaceAll("{y}", "0"));
+            return Boolean(probe && probe.startsWith("https://tiles.yr.no/"));
+        };
+        const entries = [];
+        if (data && Array.isArray(data.times)) {
+            for (const item of data.times) {
+                const ts = Date.parse(item?.time);
+                const pngUrl = item?.tiles?.png;
+                if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
+                    entries.push({ ts, timeIso: item.time, template: pngUrl });
+                }
             }
         }
-    }
-    entries.sort((a, b) => a.ts - b.ts);
-    const maxZoom = Number.isInteger(data?.maxzoom) ? data.maxzoom : METNO_GLOBAL_MAX_ZOOM;
-    const result = { entries, maxZoom };
-    metadataCache.set(cacheKey, result, 15 * 60 * 1000);
-    return result;
+        entries.sort((a, b) => a.ts - b.ts);
+        const maxZoom = Number.isInteger(data?.maxzoom)
+            ? Math.max(1, Math.min(METNO_GLOBAL_MAX_ZOOM, data.maxzoom))
+            : METNO_GLOBAL_MAX_ZOOM;
+        return { entries, maxZoom };
+    };
+
+    return fetchWithMetaCache(metadataCache, cacheKey, 25 * 60 * 1000, fetcher);
 }
 
 async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, log = () => {} }) {
@@ -48,7 +56,7 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         throw err;
     }
 
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 120);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 120);
     const startMs = nowMs - Math.max(60, clampedPast) * 60000;
     const endMs = nowMs + Math.max(180, clampedFuture + 60) * 60000;
@@ -63,9 +71,8 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     const baseHourMs = Math.floor(nowMs / 3600000) * 3600000;
     const { tileZoom, tiles } = computeVisibleTiles(viewport, meta.maxZoom, 0);
 
-    const frames = await mapWithConcurrency(selected, 4, async (entry) => {
-        const frameTiles = [];
-        for (const tile of tiles) {
+    const frames = await mapWithConcurrency(selected, 3, async (entry) => {
+        const settled = await Promise.all(tiles.map(async (tile) => {
             const tileUrl = entry.template
                 .replaceAll("{z}", String(tile.z))
                 .replaceAll("{x}", String(tile.x))
@@ -79,13 +86,13 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                     frameCache,
                     ttlMs: 60 * 60 * 1000
                 });
-                if (proxiedUrl) {
-                    frameTiles.push({ z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl });
-                }
+                return proxiedUrl ? { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl } : null;
             } catch (error) {
                 log("DEBUG", `[MET Norway Global] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
+                return null;
             }
-        }
+        }));
+        const frameTiles = settled.filter(Boolean);
         return frameTiles.length > 0
             ? {
                 timestamp: new Date(entry.ts).toISOString(),
@@ -125,6 +132,7 @@ module.exports = {
     maxPastMin: 60,
     maxFutureMin: 360,
     nativeStepMin: 60,
+    minVisiblePollIntervalMs: 30 * 60 * 1000,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
         light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"

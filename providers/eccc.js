@@ -2,6 +2,7 @@
 
 const {
     fetchSafeText,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     formatWmsTimeIso,
     parseWmsLayerDimensions,
@@ -41,34 +42,43 @@ function buildEcccGetMapUrl({ layer, timeIso, referenceTimeIso, viewport }) {
 
 async function fetchLayerCaps(layer, metadataCache, log) {
     const cacheKey = `eccc:caps:${layer}`;
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
-
-    const url = `${ECCC_WMS_BASE}?service=WMS&version=1.3.0&request=GetCapabilities&layer=${encodeURIComponent(layer)}`;
-    log("DEBUG", `[ECCC] Fetching capabilities for ${layer}`);
-    const xml = await fetchSafeText(url, 512 * 1024, `ECCC ${layer} Capabilities`);
-    const dims = parseWmsLayerDimensions(xml, layer);
-    if (!dims || dims.timestampsMs.length === 0) {
-        return null;
-    }
-    metadataCache.set(cacheKey, dims, 4 * 60 * 1000);
-    return dims;
+    const fetcher = async () => {
+        const url = `${ECCC_WMS_BASE}?service=WMS&version=1.3.0&request=GetCapabilities&layer=${encodeURIComponent(layer)}`;
+        log("DEBUG", `[ECCC] Fetching capabilities for ${layer}`);
+        const xml = await fetchSafeText(url, 512 * 1024, `ECCC ${layer} Capabilities`);
+        const dims = parseWmsLayerDimensions(xml, layer);
+        if (!dims || dims.timestampsMs.length === 0) {
+            return null;
+        }
+        return dims;
+    };
+    return fetchWithMetaCache(metadataCache, cacheKey, 5.5 * 60 * 1000, fetcher);
 }
 
 async function fetchData({ config, nowMs, viewport, precipType, frameCache, metadataCache, log = () => {} }) {
     const useSnow = precipType === "snow";
-    const obsLayer = useSnow ? "RADAR_1KM_RSNO" : "RADAR_1KM_RRAI";
-    const extrapLayer = useSnow
+    let obsLayer = useSnow ? "RADAR_1KM_RSNO" : "RADAR_1KM_RRAI";
+    let extrapLayer = useSnow
         ? "Radar_1km_SnowPrecipRate-Extrapolation"
         : "Radar_1km_RainPrecipRate-Extrapolation";
     if (useSnow) {
         log("INFO", `[eccc] Snow detected — switching to snow radar (${obsLayer}) & snow extrapolation layers.`);
     }
 
-    const [obsCaps, extrapCaps] = await Promise.all([
+    let [obsCaps, extrapCaps] = await Promise.all([
         fetchLayerCaps(obsLayer, metadataCache, log).catch(() => null),
         fetchLayerCaps(extrapLayer, metadataCache, log).catch(() => null)
     ]);
+
+    if (useSnow && (!obsCaps || obsCaps.timestampsMs.length === 0) && (!extrapCaps || extrapCaps.timestampsMs.length === 0)) {
+        log("INFO", "[eccc] Snow radar layers unavailable; falling back to rain radar layers (RADAR_1KM_RRAI).");
+        obsLayer = "RADAR_1KM_RRAI";
+        extrapLayer = "Radar_1km_RainPrecipRate-Extrapolation";
+        [obsCaps, extrapCaps] = await Promise.all([
+            fetchLayerCaps(obsLayer, metadataCache, log).catch(() => null),
+            fetchLayerCaps(extrapLayer, metadataCache, log).catch(() => null)
+        ]);
+    }
 
     const obsTs = obsCaps?.timestampsMs || [];
     const extrapTs = extrapCaps?.timestampsMs || [];
@@ -79,11 +89,13 @@ async function fetchData({ config, nowMs, viewport, precipType, frameCache, meta
         throw err;
     }
 
-    const latestObsMs = obsTs.length > 0 ? obsTs[obsTs.length - 1] : (extrapCaps?.referenceTimeDefaultMs || nowMs);
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 120);
+    const fallbackNowMs = Math.floor(nowMs / (6 * 60000)) * (6 * 60000);
+    const latestObsMs = obsTs.length > 0 ? obsTs[obsTs.length - 1] : (extrapCaps?.referenceTimeDefaultMs || fallbackNowMs);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 72, 0, 120);
     const configuredStep = parseFiniteNumber(config.frameStep, 12, 6, 60);
-    const effectiveStep = config.smoothAnimation === false ? configuredStep : 6;
+    // Align configured frameStep to native 6-min ECCC scan multiples (default 10 -> 12 min cuts WMS requests ~44%)
+    const effectiveStep = Math.max(6, Math.round(configuredStep / 6) * 6);
 
     // Combine past observations (<= latestObsMs) and future extrapolation (> latestObsMs).
     // If extrapolation GetCapabilities timed out, synthesize the standard 6-min +6..+72m grid directly.
@@ -176,6 +188,7 @@ module.exports = {
     maxPastMin: 120,
     maxFutureMin: 72,
     nativeStepMin: 6,
+    minVisiblePollIntervalMs: 6 * 60 * 1000,
     legendGradient: {
         dark: "linear-gradient(to right, #38bdf8, #22c55e, #facc15, #f97316, #ef4444, #d946ef)",
         light: "linear-gradient(to right, #0284c7, #16a34a, #ca8a04, #ea580c, #dc2626, #a21caf)"

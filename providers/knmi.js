@@ -3,6 +3,7 @@
 const {
     createRateLimiter,
     fetchSafeText,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     formatWmsTimeIso,
     parseWmsLayerDimensions,
@@ -46,40 +47,55 @@ function buildKnmiGetMapUrl({ dataset, layer, timeIso, referenceTimeIso, viewpor
 
 async function fetchCapabilities(metadataCache, log) {
     const cacheKey = "knmi:radar_forecast:caps";
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
-
-    const url = `${KNMI_WMS_BASE}?DATASET=radar_forecast&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities`;
-    log("DEBUG", `[KNMI] Fetching capabilities: ${url}`);
-    let xml;
-    try {
-        xml = await knmiLimiter(() => fetchSafeText(url, 512 * 1024, "KNMI Capabilities"));
-    } catch (error) {
-        if (error?.httpStatus === 403 || error?.httpStatus === 429) {
-            error.errorCode = "RATE_LIMIT";
-        }
-        throw error;
-    }
-    const dims = parseWmsLayerDimensions(xml, "precipitationfc");
-    if (!dims || !Number.isFinite(dims.referenceTimeDefaultMs)) {
-        const err = new Error("KNMI capabilities missing reference_time dimension");
-        err.errorCode = "INVALID_RESPONSE";
+    const existing = metadataCache ? metadataCache.get(cacheKey) : null;
+    if (existing?.rateLimited) {
+        const err = new Error(existing.message || "KNMI anonymous quota temporarily exhausted");
+        err.errorCode = "RATE_LIMIT";
+        err.httpStatus = existing.httpStatus || 403;
         throw err;
     }
 
-    const result = {
-        referenceTimeMs: dims.referenceTimeDefaultMs,
-        referenceTimeIso: formatWmsTimeIso(dims.referenceTimeDefaultMs),
-        maxForecastMs: dims.timeDefaultMs || (dims.referenceTimeDefaultMs + 120 * 60000)
+    const fetcher = async () => {
+        const url = `${KNMI_WMS_BASE}?DATASET=radar_forecast&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities`;
+        log("DEBUG", `[KNMI] Fetching capabilities: ${url}`);
+        let xml;
+        try {
+            xml = await knmiLimiter(() => fetchSafeText(url, 512 * 1024, "KNMI Capabilities"));
+        } catch (error) {
+            if (error?.httpStatus === 403 || error?.httpStatus === 429) {
+                error.errorCode = "RATE_LIMIT";
+                if (metadataCache) {
+                    metadataCache.set(cacheKey, {
+                        rateLimited: true,
+                        httpStatus: error.httpStatus,
+                        message: error.message
+                    }, 2 * 60 * 1000);
+                }
+            }
+            throw error;
+        }
+        const dims = parseWmsLayerDimensions(xml, "precipitationfc");
+        if (!dims || !Number.isFinite(dims.referenceTimeDefaultMs)) {
+            const err = new Error("KNMI capabilities missing reference_time dimension");
+            err.errorCode = "INVALID_RESPONSE";
+            throw err;
+        }
+
+        const lastParsedMs = dims.timestampsMs.length > 0 ? dims.timestampsMs[dims.timestampsMs.length - 1] : 0;
+        const maxForecastMs = Math.max(lastParsedMs, dims.timeDefaultMs || 0) || (dims.referenceTimeDefaultMs + 120 * 60000);
+        return {
+            referenceTimeMs: dims.referenceTimeDefaultMs,
+            referenceTimeIso: formatWmsTimeIso(dims.referenceTimeDefaultMs),
+            maxForecastMs
+        };
     };
-    metadataCache.set(cacheKey, result, 4 * 60 * 1000);
-    return result;
+    return fetchWithMetaCache(metadataCache, cacheKey, 9 * 60 * 1000, fetcher);
 }
 
 async function fetchData({ config, viewport, frameCache, metadataCache, log = () => {} }) {
     const caps = await fetchCapabilities(metadataCache, log);
     const refMs = caps.referenceTimeMs;
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 120);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 120);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 5, 60);
     // Respect KNMI 1 req/s rate limit: widen step automatically to >= 10-15 min
@@ -155,6 +171,17 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
                 });
             }
         } catch (error) {
+            if (error?.httpStatus === 403 || error?.httpStatus === 429) {
+                error.errorCode = "RATE_LIMIT";
+                if (metadataCache) {
+                    metadataCache.set("knmi:radar_forecast:caps", {
+                        rateLimited: true,
+                        httpStatus: error.httpStatus,
+                        message: error.message
+                    }, 2 * 60 * 1000);
+                }
+                throw error;
+            }
             log("DEBUG", `[KNMI] Skipping frame ${timeIso} (${dataset}): ${error.message}`);
         }
     }
@@ -185,6 +212,7 @@ module.exports = {
     maxPastMin: 120,
     maxFutureMin: 120,
     nativeStepMin: 5,
+    minVisiblePollIntervalMs: 10 * 60 * 1000,
     rateLimitMs: KNMI_RATE_LIMIT_MS,
     legendGradient: {
         dark: "linear-gradient(to right, #84c5ff, #3b82f6, #1d4ed8, #e11d48, #9333ea)",

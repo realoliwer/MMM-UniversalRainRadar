@@ -4,8 +4,11 @@ const {
     MERCATOR_HALF_WORLD,
     EARTH_RADIUS,
     fetchSafeJson,
+    fetchWithMetaCache,
+    isAutoRouteAlpine,
     parseFiniteNumber,
-    createRateLimiter
+    createRateLimiter,
+    buildRadarAnalysisFromTimeline
 } = require("./base.js");
 const { QUANT_MAX_MMH } = require("../radarRenderer.js");
 
@@ -27,22 +30,6 @@ const rateLimit = createRateLimiter(250);
 function isAvailable(lat, lon) {
     return lat >= GEOSPHERE_MIN_LAT && lat <= GEOSPHERE_MAX_LAT
         && lon >= GEOSPHERE_MIN_LON && lon <= GEOSPHERE_MAX_LON;
-}
-
-/**
- * Piecewise northern border keeping Germany & Switzerland on DWD (5-min + DWD alerts),
- * while auto-routing Austria, Slovenia, Western Slovakia (Bratislava), Northern Croatia (Zagreb),
- * Western Hungary, and Northern Italy (South Tyrol / Veneto / Friuli) to GeoSphere Austria INCA.
- */
-function isAutoRouteAlpine(lat, lon) {
-    if (lat < 45.55 || lat > 49.02 || lon < 9.55 || lon > 17.70) {
-        return false;
-    }
-    if (lon <= 10.15) return lat <= 47.52;
-    if (lon <= 12.15) return lat <= 47.45;
-    if (lon <= 13.05) return lat <= 47.82;
-    if (lon <= 13.85) return lat <= 48.52;
-    return lat <= 49.02;
 }
 
 function mercatorToLonLat(x, y) {
@@ -195,17 +182,17 @@ function rasterizeGeoJsonFrames(responses, bbox) {
 
 async function fetchMetadata(metadataCache, log) {
     const cacheKey = "geosphere:nowcast:meta";
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
-
-    log("DEBUG", `[GeoSphere] Fetching nowcast metadata: ${GEOSPHERE_META_URL}`);
-    const data = await rateLimit(() => fetchSafeJson(GEOSPHERE_META_URL, 512 * 1024, "GeoSphere Metadata"));
-    const reftimes = Array.isArray(data.available_forecast_reftimes)
-        ? data.available_forecast_reftimes.filter(s => typeof s === "string" && Number.isFinite(Date.parse(s)))
-        : [];
-    const result = { reftimes };
-    metadataCache.set(cacheKey, result, 5 * 60 * 1000);
-    return result;
+    const fetcher = async () => {
+        log("DEBUG", `[GeoSphere] Fetching nowcast metadata: ${GEOSPHERE_META_URL}`);
+        const data = await rateLimit(() => fetchSafeJson(GEOSPHERE_META_URL, 512 * 1024, "GeoSphere Metadata"));
+        const reftimes = Array.isArray(data.available_forecast_reftimes)
+            ? data.available_forecast_reftimes
+                .filter(s => typeof s === "string" && Number.isFinite(Date.parse(s)))
+                .sort((a, b) => Date.parse(b) - Date.parse(a))
+            : [];
+        return { reftimes };
+    };
+    return fetchWithMetaCache(metadataCache, cacheKey, 14 * 60 * 1000, fetcher);
 }
 
 async function fetchGeoJsonSafe(url, label) {
@@ -219,87 +206,158 @@ async function fetchGeoJsonSafe(url, label) {
     }
 }
 
-async function fetchData({ config, nowMs, viewport, metadataCache, log = () => {} }) {
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 75);
+function sampleIncaGridAtLocation(grid, rows, cols, bbox, lat, lon, searchRadiusKm = 0) {
+    const [minLat, minLon, maxLat, maxLon] = bbox;
+    const latSpan = Math.max(1e-6, maxLat - minLat);
+    const lonSpan = Math.max(1e-6, maxLon - minLon);
+    const centerC = Math.max(0, Math.min(cols - 1, Math.round(((lon - minLon) / lonSpan) * (cols - 1))));
+    const centerR = Math.max(0, Math.min(rows - 1, Math.round(((maxLat - lat) / latSpan) * (rows - 1))));
+    const centerRateMmH = Number((grid[centerR * cols + centerC] || 0).toFixed(2));
+
+    const radiusKm = Math.max(0, Math.min(50, Number(searchRadiusKm) || 0));
+    if (radiusKm <= 0) {
+        return { centerRateMmH, areaRateMmH: centerRateMmH };
+    }
+
+    const midLatRad = (((minLat + maxLat) / 2) * Math.PI) / 180;
+    const kmPerRow = Math.max(0.25, ((maxLat - minLat) * 111.32) / Math.max(1, rows - 1));
+    const kmPerCol = Math.max(0.25, ((maxLon - minLon) * 111.32 * Math.max(0.2, Math.cos(midLatRad))) / Math.max(1, cols - 1));
+    const rSteps = Math.ceil(radiusKm / kmPerRow);
+    const cSteps = Math.ceil(radiusKm / kmPerCol);
+    const rMin = Math.max(0, centerR - rSteps);
+    const rMax = Math.min(rows - 1, centerR + rSteps);
+    const cMin = Math.max(0, centerC - cSteps);
+    const cMax = Math.min(cols - 1, centerC + cSteps);
+    const rSq = radiusKm * radiusKm;
+
+    let maxArea = centerRateMmH;
+    for (let r = rMin; r <= rMax; r++) {
+        const dyKm = (r - centerR) * kmPerRow;
+        const rowOff = r * cols;
+        for (let c = cMin; c <= cMax; c++) {
+            const dxKm = (c - centerC) * kmPerCol;
+            if (dxKm * dxKm + dyKm * dyKm > rSq) continue;
+            const v = grid[rowOff + c] || 0;
+            if (v > maxArea) maxArea = v;
+        }
+    }
+    return { centerRateMmH, areaRateMmH: Number(maxArea.toFixed(2)) };
+}
+
+async function fetchData({ lat, lon, config, nowMs, viewport, metadataCache, log = () => {} }) {
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 75);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 180);
+    const searchRadiusKm = parseFiniteNumber(config.rainSearchRadius, 0, 0, 50);
     const bbox = computeGeoSphereBbox(viewport);
     const bboxStr = bbox.join(",");
-
-    const payloadCacheKey = `geosphere:grid:${bboxStr}:${clampedPast}:${clampedFuture}`;
-    const cachedPayload = metadataCache.get(payloadCacheKey);
-    if (cachedPayload) {
-        log("DEBUG", `[GeoSphere] Serving cached INCA nowcast grid (${bboxStr})`);
-        return cachedPayload;
-    }
-
-    const meta = await fetchMetadata(metadataCache, log);
-    if (meta.reftimes.length === 0) {
-        const err = new Error("GeoSphere Austria returned no available forecast reftimes");
-        err.errorCode = "NO_DATA";
-        throw err;
-    }
-
     const baseNowMs = Math.floor(nowMs / (SLOT_MINUTES * 60000)) * (SLOT_MINUTES * 60000);
-    const latestRef = meta.reftimes[0];
-    const latestRefMs = Date.parse(latestRef);
-    const futureEndIso = new Date(baseNowMs + clampedFuture * 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
-    const latestUrl = `${GEOSPHERE_BASE_URL}?parameters=rr&bbox=${encodeURIComponent(bboxStr)}&start=${encodeURIComponent(latestRef)}&end=${encodeURIComponent(futureEndIso)}&output_format=geojson`;
+    const targetLat = Number.isFinite(Number(lat)) ? Number(lat) : viewport.lat;
+    const targetLon = Number.isFinite(Number(lon)) ? Number(lon) : viewport.lon;
 
-    const requests = [];
-    if (clampedPast >= SLOT_MINUTES && meta.reftimes.length > 1) {
-        const targetPastStartMs = baseNowMs - clampedPast * 60000;
-        let offsetIdx = 1;
-        for (let i = 1; i < meta.reftimes.length; i++) {
-            offsetIdx = i;
-            if (Date.parse(meta.reftimes[i]) <= targetPastStartMs) break;
+    // Cache rasterized INCA grid by bbox + 15-min slot (independent of exact lat/lon/searchRadiusKm)
+    // so nearby instances share 1 download and 5-min/resume checks reuse the current 15-min run.
+    const payloadCacheKey = `geosphere:grid:${bboxStr}:${baseNowMs}:${clampedPast}:${clampedFuture}`;
+    const loadGridBundle = async () => {
+        const meta = await fetchMetadata(metadataCache, log);
+        if (meta.reftimes.length === 0) {
+            const err = new Error("GeoSphere Austria returned no available forecast reftimes");
+            err.errorCode = "NO_DATA";
+            throw err;
         }
-        const olderRef = meta.reftimes[offsetIdx];
-        const pastStartIso = new Date(Math.max(Date.parse(olderRef), targetPastStartMs)).toISOString().replace(/\.\d{3}Z$/, "Z");
-        const pastEndIso = new Date(latestRefMs - SLOT_MINUTES * 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
-        if (Date.parse(pastStartIso) <= Date.parse(pastEndIso)) {
-            const pastUrl = `${GEOSPHERE_BASE_URL}?parameters=rr&bbox=${encodeURIComponent(bboxStr)}&forecast_offset=${offsetIdx}&start=${encodeURIComponent(pastStartIso)}&end=${encodeURIComponent(pastEndIso)}&output_format=geojson`;
-            log("DEBUG", `[GeoSphere] Past URL (offset=${offsetIdx}): ${pastUrl}`);
-            requests.push(fetchGeoJsonSafe(pastUrl, "GeoSphere Past Grid").catch(err => {
-                log("INFO", `[GeoSphere] Past offset fetch failed (${err.message}); continuing with live+forecast frames.`);
-                return null;
-            }));
+
+        const latestRef = meta.reftimes[0];
+        const latestRefMs = Date.parse(latestRef);
+        const futureEndMs = Math.max(latestRefMs, baseNowMs + clampedFuture * 60000);
+        const futureEndIso = new Date(futureEndMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+        const latestUrl = `${GEOSPHERE_BASE_URL}?parameters=rr&bbox=${encodeURIComponent(bboxStr)}&start=${encodeURIComponent(latestRef)}&end=${encodeURIComponent(futureEndIso)}&output_format=geojson`;
+
+        const requests = [];
+        if (clampedPast >= SLOT_MINUTES && meta.reftimes.length > 1) {
+            const targetPastStartMs = baseNowMs - clampedPast * 60000;
+            let offsetIdx = 1;
+            for (let i = 1; i < meta.reftimes.length; i++) {
+                offsetIdx = i;
+                if (Date.parse(meta.reftimes[i]) <= targetPastStartMs) break;
+            }
+            const olderRef = meta.reftimes[offsetIdx];
+            const pastStartIso = new Date(Math.max(Date.parse(olderRef), targetPastStartMs)).toISOString().replace(/\.\d{3}Z$/, "Z");
+            const pastEndIso = new Date(latestRefMs - SLOT_MINUTES * 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
+            if (Date.parse(pastStartIso) <= Date.parse(pastEndIso)) {
+                const pastUrl = `${GEOSPHERE_BASE_URL}?parameters=rr&bbox=${encodeURIComponent(bboxStr)}&forecast_offset=${offsetIdx}&start=${encodeURIComponent(pastStartIso)}&end=${encodeURIComponent(pastEndIso)}&output_format=geojson`;
+                log("DEBUG", `[GeoSphere] Past URL (offset=${offsetIdx}): ${pastUrl}`);
+                requests.push(fetchGeoJsonSafe(pastUrl, "GeoSphere Past Grid").catch(err => {
+                    log("INFO", `[GeoSphere] Past offset fetch failed (${err.message}); continuing with live+forecast frames.`);
+                    return null;
+                }));
+            }
         }
-    }
 
-    log("DEBUG", `[GeoSphere] Forecast URL: ${latestUrl}`);
-    requests.push(fetchGeoJsonSafe(latestUrl, "GeoSphere Forecast Grid"));
+        log("DEBUG", `[GeoSphere] Forecast URL: ${latestUrl}`);
+        requests.push(fetchGeoJsonSafe(latestUrl, "GeoSphere Forecast Grid"));
 
-    const responses = (await Promise.all(requests)).filter(Boolean);
-    const { rows, cols, framesByTs } = rasterizeGeoJsonFrames(responses, bbox);
-    const minKeepMs = baseNowMs - clampedPast * 60000;
-    const maxKeepMs = baseNowMs + clampedFuture * 60000;
-    const sortedTs = [...framesByTs.keys()]
-        .filter(ts => ts >= minKeepMs && ts <= maxKeepMs)
-        .sort((a, b) => a - b);
+        const responses = (await Promise.all(requests)).filter(Boolean);
+        const { rows, cols, framesByTs } = rasterizeGeoJsonFrames(responses, bbox);
+        const minKeepMs = baseNowMs - clampedPast * 60000;
+        const maxKeepMs = baseNowMs + clampedFuture * 60000;
+        const sortedTs = [...framesByTs.keys()]
+            .filter(ts => ts >= minKeepMs && ts <= maxKeepMs)
+            .sort((a, b) => a - b);
 
-    if (sortedTs.length === 0) {
-        const err = new Error("GeoSphere Austria returned no valid radar grid frames");
-        err.errorCode = "NO_DATA";
-        throw err;
-    }
+        if (sortedTs.length === 0) {
+            const err = new Error("GeoSphere Austria returned no valid radar grid frames");
+            err.errorCode = "NO_DATA";
+            throw err;
+        }
 
-    const frames = sortedTs.map(ts => ({
-        timestamp: new Date(ts).toISOString(),
-        mins: Math.round((ts - baseNowMs) / 60000),
-        b64: quantizeMmHAndRleEncode(framesByTs.get(ts))
-    }));
+        const futureGrids = [];
+        const frames = sortedTs.map(ts => {
+            const grid = framesByTs.get(ts);
+            const mins = Math.round((ts - baseNowMs) / 60000);
+            if (mins >= 0) {
+                futureGrids.push({ mins, timestampMs: ts, grid });
+            }
+            return {
+                timestamp: new Date(ts).toISOString(),
+                mins,
+                b64: quantizeMmHAndRleEncode(grid)
+            };
+        });
 
-    const payload = {
-        renderMode: "grid",
-        projection: "latlon",
-        bbox,
-        rows,
-        cols,
-        scale: 1,
-        frames
+        const basePayload = {
+            renderMode: "grid",
+            projection: "latlon",
+            bbox,
+            rows,
+            cols,
+            scale: 1,
+            frames
+        };
+        return { basePayload, rows, cols, futureGrids };
     };
-    metadataCache.set(payloadCacheKey, payload, 4 * 60 * 1000);
-    return payload;
+
+    const wasCached = metadataCache ? metadataCache.get(payloadCacheKey) !== null : false;
+    const bundle = await fetchWithMetaCache(metadataCache, payloadCacheKey, 15 * 60 * 1000, loadGridBundle);
+    if (wasCached) {
+        log("DEBUG", `[GeoSphere] Serving cached INCA nowcast grid (${bboxStr})`);
+    }
+
+    const futurePoints = bundle.futureGrids.map(item => {
+        const sampled = sampleIncaGridAtLocation(item.grid, bundle.rows, bundle.cols, bbox, targetLat, targetLon, searchRadiusKm);
+        return {
+            mins: item.mins,
+            timestampMs: item.timestampMs,
+            rateMmH: sampled.centerRateMmH,
+            areaRateMmH: sampled.areaRateMmH
+        };
+    });
+    const radarAnalysis = futurePoints.length >= 2
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120, {
+            nowMs,
+            slotMinutes: SLOT_MINUTES
+        })
+        : null;
+
+    return Object.assign({}, bundle.basePayload, { radarAnalysis });
 }
 
 module.exports = {
@@ -315,6 +373,8 @@ module.exports = {
     maxPastMin: 75,
     maxFutureMin: 180,
     nativeStepMin: 15,
+    minVisiblePollIntervalMs: 15 * 60 * 1000,
+    hasRadarAnalysis: true,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
         light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"

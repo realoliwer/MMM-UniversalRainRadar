@@ -44,7 +44,7 @@ function createFakeEl(tag, drawCalls) {
         textContent: "",
         addEventListener() {},
         appendChild(c) { this.children.push(c); return c; },
-        replaceChildren(...cs) { this.children = cs; }
+        replaceChildren(...cs) { this.textContent = ""; this.children = cs; }
     };
 
     if (tag.toLowerCase() === "canvas") {
@@ -89,7 +89,7 @@ function createModuleHarness(mirrorLanguage = "en", identifier = "module_1_MMM-U
     }
 
     const sandbox = {
-        console, Date, Math, Object, String, Array, Number, Boolean, Float32Array, Float64Array, Uint8Array, Uint8ClampedArray, Uint32Array, Buffer,
+        console, Date, Math, Object, String, Array, Number, Boolean, URL, Float32Array, Float64Array, Uint8Array, Uint8ClampedArray, Uint32Array, Buffer,
         Image: FakeImage,
         atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
         setInterval: (fn, delay) => {
@@ -189,6 +189,8 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
             assert.equal(validate({ ...mod.defaults, provider: providerId }), true);
         }
         assert.equal(validate({ ...mod.defaults, provider: "invalid_provider" }), false);
+        assert.equal(validate({ ...mod.defaults, carouselId: "slide_0" }), true);
+        assert.equal(validate({ ...mod.defaults, carouselId: 1 }), true);
         assert.equal(validate({ ...mod.defaults, unknownKey: 123 }), false);
 
         // Translation parity & placeholder integrity across all registered languages (36)
@@ -418,5 +420,533 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         renderer.renderAtProgress(0.5, canvas);
         assert.equal(renderer.hasRenderedPixels, true);
         assert.ok(uploadedRects.length >= 1);
+    });
+
+    it("handles MMM-pages suspend/resume cleanly, emits VISIBILITY_STATE, waits for non-zero layout, and tags client logs with locationLabel", () => {
+        const { mod, scheduledTimeouts, logs, sentSockets } = createModuleHarness("en", "module_pages_test");
+        mod.config = {
+            lat: 53.5511,
+            lon: 9.9937,
+            alwaysVisible: true,
+            locationLabel: "P2·Garmisch",
+            logLevel: "DEBUG"
+        };
+        mod.start();
+
+        assert.ok(logs.some(([, m]) => m.includes("[MMM-UniversalRainRadar] [P2·Garmisch]")));
+
+        // Module starts on a hidden page -> MMM-pages calls suspend()
+        mod.suspend();
+        assert.equal(mod.isSuspended, true);
+        assert.equal(mod.isAnimationPaused(), true);
+        assert.ok(sentSockets.some(s => s.n === "VISIBILITY_STATE" && s.p.suspended === true && s.p.screenOff === false));
+
+        // First radar payload arrives while hidden on inactive page
+        mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainTimeline: [{ mins: 0, rateMmH: 0 }],
+            radarPayload: {
+                renderMode: "wms",
+                bbox3857: [500000, 6800000, 600000, 6900000],
+                frames: [
+                    { timestamp: new Date().toISOString(), mins: 0, frameUrl: "/MMM-UniversalRainRadar/frame/0123456789abcdef01234567" },
+                    { timestamp: new Date(Date.now() + 600000).toISOString(), mins: 10, frameUrl: "/MMM-UniversalRainRadar/frame/abcdef0123456789abcdef01" }
+                ]
+            }
+        });
+        assert.equal(mod.basemapInitialized, false, "Hidden page must not initialize basemap or animate");
+        assert.equal(mod.animationTimer, null);
+
+        // Simulate display:none 0x0 layout right when resume() fires, then layout becomes visible
+        mod.domRefs.map.clientWidth = 0;
+        mod.domRefs.map.clientHeight = 0;
+        mod.resume();
+        assert.equal(mod.isSuspended, false);
+        assert.ok(sentSockets.some(s => s.n === "VISIBILITY_STATE" && s.p.suspended === false));
+        assert.equal(mod.basemapInitialized, false, "Must wait for non-zero layout instead of initializing 0x0");
+        assert.ok(mod.domCheckTimer !== null);
+
+        // Layout completes -> next domCheck tick initializes basemap and starts animation
+        mod.domRefs.map.clientWidth = 260;
+        mod.domRefs.map.clientHeight = 160;
+        const domCheck = scheduledTimeouts.find(t => t.isInterval && !t.cleared);
+        assert.ok(domCheck);
+        domCheck.fn();
+        assert.equal(mod.basemapInitialized, true);
+        assert.ok(mod.animationTimer !== null);
+
+        // Page rotates away -> suspend stops animation immediately
+        mod.suspend();
+        assert.equal(mod.animationTimer, null);
+    });
+
+    it("smoothly fades dry->wet transitions without snapping to 100% and finishes multi-tile frames even if one tile errors", () => {
+        const { context } = createModuleHarness("en");
+        const lib = context.MMMUniversalRainRadar;
+
+        // 1) Numeric & RGBA dry->wet transition must blend smoothly instead of snapping to full intensity at frac=0.2
+        const renderer = new lib.RadarImageRenderer({
+            lat: 51.5, lon: -0.1, zoomLevel: 8, width: "100px", height: "100px",
+            radarOpacity: 1.0, darkMode: true, smoothAnimation: true
+        });
+        const uploaded = [];
+        const canvas = {
+            width: 4,
+            height: 4,
+            getContext: () => ({
+                createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+                putImageData: (img) => uploaded.push(new Uint8ClampedArray(img.data)),
+                clearRect: () => {}
+            })
+        };
+        renderer.canvasWidth = 4;
+        renderer.canvasHeight = 4;
+        renderer.imageData = canvas.getContext().createImageData(4, 4);
+        renderer.imageData32 = new Uint32Array(renderer.imageData.data.buffer);
+        renderer.tilePixelMode = "rgba";
+
+        const dryFrame = { time: new Date(0), mins: 0, premul: new Uint8ClampedArray(4 * 4 * 4), pixelBounds: null, ready: true };
+        const wetPremul = new Uint8ClampedArray(4 * 4 * 4);
+        for (let i = 0; i < 16; i++) {
+            wetPremul[i * 4] = 0;
+            wetPremul[i * 4 + 1] = 200;
+            wetPremul[i * 4 + 2] = 255;
+            wetPremul[i * 4 + 3] = 200;
+        }
+        const wetFrame = { time: new Date(600000), mins: 10, premul: wetPremul, pixelBounds: { minX: 0, maxX: 3, minY: 0, maxY: 3 }, ready: true };
+        renderer.radarFrames = [dryFrame, wetFrame];
+        renderer.motionVectors = [{ dx: 0, dy: 0 }];
+
+        // At frac=0.2 (smoothstep ~0.104), alpha must be gently faded (~21), NOT snapped to 200!
+        renderer.renderAtProgress(0.2, canvas);
+        assert.ok(uploaded.length > 0);
+        const alphaAt02 = uploaded[uploaded.length - 1][3];
+        assert.ok(alphaAt02 > 0 && alphaAt02 < 60, `Expected smooth fade-in alpha < 60 at frac=0.2, got ${alphaAt02}`);
+
+        // 2) Tile frame with 1 failing URL and 1 valid URL must still mark frame ready
+        const tileRenderer = new lib.RadarImageRenderer({
+            lat: 51.5, lon: -0.1, zoomLevel: 8, width: "100px", height: "100px",
+            radarOpacity: 0.75, darkMode: true, smoothAnimation: false
+        });
+        tileRenderer.ingestPayload({
+            renderMode: "tiles",
+            tileZoom: 8,
+            frames: [{
+                timestamp: new Date().toISOString(),
+                mins: 0,
+                tiles: [
+                    { x: 10, y: 10, tx: 10, url: "/MMM-UniversalRainRadar/frame/0123456789abcdef01234567" },
+                    { x: 11, y: 10, tx: 11, url: "invalid-url-triggers-onerror" }
+                ]
+            }]
+        }, canvas, { clientWidth: 100, clientHeight: 100 });
+        assert.equal(tileRenderer.radarFrames[0].ready, true, "Frame must complete even when a single tile fails");
+
+        // 3) Unready frames during 5-min refresh must NOT clear the canvas (prevents flicker & dirty-rect desync)
+        let clearCalls = 0;
+        const refreshCanvas = {
+            width: 4,
+            height: 4,
+            getContext: () => ({
+                clearRect: () => { clearCalls++; },
+                drawImage: () => {}
+            })
+        };
+        const refreshRenderer = new lib.RadarImageRenderer({
+            lat: 51.5, lon: -0.1, zoomLevel: 8, width: "100px", height: "100px",
+            radarOpacity: 0.75, darkMode: true, smoothAnimation: true
+        });
+        refreshRenderer.canvasWidth = 4;
+        refreshRenderer.canvasHeight = 4;
+        refreshRenderer.radarFrames = [{ time: new Date(), mins: 0, img: null, composite: null, premul: null, numericGrid: null, ready: false }];
+        refreshRenderer.renderAtProgress(0, refreshCanvas);
+        assert.equal(clearCalls, 0, "Must not clearRect while replacement frames are still loading");
+    });
+
+    it("hides stale Auto-Hide radar on RADAR_ERROR even when showErrorStatus is false", () => {
+        const { mod } = createModuleHarness("en");
+        mod.config = { alwaysVisible: false, showErrorStatus: false };
+        mod.start();
+
+        mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainTimeline: [{ mins: 0, rateMmH: 1.5 }]
+        });
+        assert.equal(mod.showRadar, true);
+
+        mod.socketNotificationReceived("RADAR_ERROR", {
+            instanceId: mod.getInstanceId(),
+            code: "TIMEOUT",
+            status: null,
+            isStale: true
+        });
+        assert.equal(mod.showRadar, false, "Stale radar must hide when alwaysVisible=false even if showErrorStatus=false");
+        assert.equal(mod.lastDom.style.display, "none");
+    });
+
+    it("clears previous radar pixels when a 5-min refresh switches from wet to dry at identical canvas dimensions (no ghost pixels)", () => {
+        const { context } = createModuleHarness("en");
+        const lib = context.MMMUniversalRainRadar;
+        let clearCalls = 0;
+        const canvas = {
+            width: 4,
+            height: 4,
+            getContext: () => ({
+                createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+                putImageData: () => {},
+                clearRect: () => { clearCalls++; }
+            })
+        };
+        const r = new lib.RadarImageRenderer({
+            lat: 51.5, lon: -0.1, zoomLevel: 8, width: "4px", height: "4px",
+            radarOpacity: 0.75, darkMode: true, smoothAnimation: true
+        });
+        r.syncCanvasDimensions(canvas, { clientWidth: 4, clientHeight: 4 });
+        const wetPremul = new Uint8ClampedArray(4 * 4 * 4).fill(200);
+        r.radarFrames = [{ time: new Date(0), mins: 0, premul: wetPremul, pixelBounds: { minX: 0, maxX: 3, minY: 0, maxY: 3 }, ready: true }];
+        r.renderAtProgress(0, canvas);
+        assert.equal(r.hasRenderedPixels, true);
+
+        // Simulate 5-minute refresh with identical canvas size -> imageData & hasRenderedPixels must stay synced
+        r.syncCanvasDimensions(canvas, { clientWidth: 4, clientHeight: 4 });
+        assert.equal(r.hasRenderedPixels, true, "syncCanvasDimensions at identical size must preserve hasRenderedPixels");
+
+        // Now render a dry frame -> must clearRect to remove old wet pixels!
+        r.radarFrames = [{ time: new Date(300000), mins: 0, premul: new Uint8ClampedArray(4 * 4 * 4), pixelBounds: null, ready: true }];
+        r.renderAtProgress(0, canvas);
+        assert.equal(clearCalls, 1, "Dry frame after same-size refresh must clearRect so no ghost pixels remain");
+        assert.equal(r.hasRenderedPixels, false);
+
+        // Security: tile URL template sanitizer rejects credentials, javascript:, and missing placeholders
+        assert.equal(lib.sanitizeTileUrlTemplate("javascript:alert(1)"), lib.DEFAULT_MAP_TILE_URL);
+        assert.equal(lib.sanitizeTileUrlTemplate("https://user:pass@tiles.example/{z}/{x}/{y}.png"), lib.DEFAULT_MAP_TILE_URL);
+        assert.equal(lib.sanitizeTileUrlTemplate("https://tiles.example/no-placeholders.png"), lib.DEFAULT_MAP_TILE_URL);
+        assert.equal(lib.sanitizeTileUrlTemplate("https://tiles.example/{z}/{x}/{y}.png"), "https://tiles.example/{z}/{x}/{y}.png");
+    });
+
+    it("cycles through all active weather warnings in the docked alert bar and pauses on suspend", () => {
+        const { mod, scheduledTimeouts } = createModuleHarness("en");
+        mod.config = { alwaysVisible: true, showAlerts: true, displayMode: "map" };
+        mod.start();
+
+        mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "librewxr", attribution: "LibreWXR", usesOpenMeteo: true },
+            rainTimeline: [{ mins: 0, rateMmH: 0 }],
+            activeAlert: {
+                severity: "severe",
+                eventEn: "Severe thunderstorm warning",
+                eventDe: "Schweres Gewitter",
+                count: 3,
+                items: [
+                    { severity: "severe", eventEn: "Severe thunderstorm warning", eventDe: "Schweres Gewitter" },
+                    { severity: "moderate", eventEn: "Moderate snow-ice warning", eventDe: "Schnee und Eis" },
+                    { severity: "minor", eventEn: "Wind advisory", eventDe: "Windböen" }
+                ]
+            }
+        });
+
+        assert.equal(collectText(mod.domRefs.alertBar), "⚠ Severe thunderstorm warning1/3");
+        assert.equal(mod.domRefs.alertBar.classList.contains("alert-severity-severe"), true);
+        const cycleTimer = scheduledTimeouts.find(t => t.isInterval && t.delay === 4000 && !t.cleared);
+        assert.ok(cycleTimer, "Must schedule 4s alert cycle interval when multiple warnings are active");
+
+        cycleTimer.fn();
+        assert.equal(collectText(mod.domRefs.alertBar), "⚠ Moderate snow-ice warning2/3");
+        assert.equal(mod.domRefs.alertBar.classList.contains("alert-severity-moderate"), true);
+
+        cycleTimer.fn();
+        assert.equal(collectText(mod.domRefs.alertBar), "⚠ Wind advisory3/3");
+        assert.equal(mod.domRefs.alertBar.classList.contains("alert-severity-minor"), true);
+
+        mod.suspend();
+        assert.equal(cycleTimer.cleared, true, "Alert cycle interval must stop on suspend (0% idle CPU)");
+        assert.equal(mod.alertCycleTimer, null);
+
+        mod.resume();
+        assert.ok(mod.alertCycleTimer !== null, "Alert cycle interval must resume when module becomes visible again");
+    });
+
+    it("supports minimalist map mode via showHeader: false and countdown-only overlay via showTimestamp: false", () => {
+        // 1) showHeader: false omits .rainradar-time completely
+        const h1 = createModuleHarness("en");
+        h1.mod.config = { alwaysVisible: true, showHeader: false, showTimeline: true, showRainChart: false, showLegend: false };
+        h1.mod.start();
+        h1.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: h1.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainSummary: { isOngoing: true, startsInMin: 0, durationMin: 30, continuesBeyondForecast: false },
+            rainTimeline: [{ mins: 0, rateMmH: 2.0 }]
+        });
+        assert.equal(h1.mod.domRefs.time, null, "showHeader: false must not create .rainradar-time overlay");
+        assert.equal(h1.mod.domRefs.wrapper.classList.contains("has-countdown"), false);
+        assert.equal(h1.mod.domRefs.timelineProgress !== undefined, true, "Timeline bar still renders when showTimeline: true");
+
+        // 2) showTimestamp: false + showCountdown: true + showLegend: false shows only countdown when wet, hides cockpit completely when dry
+        const h2 = createModuleHarness("en");
+        h2.mod.config = { alwaysVisible: true, showHeader: true, showTimestamp: false, showCountdown: true, showLegend: false };
+        h2.mod.start();
+        h2.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: h2.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainSummary: { isOngoing: false, startsInMin: 15, durationMin: 25, continuesBeyondForecast: false },
+            rainTimeline: [{ mins: 15, rateMmH: 1.5 }]
+        });
+        h2.mod.updateTimeOverlay({ mins: 15, time: new Date("2026-12-22T12:15:00Z") });
+        assert.equal(h2.mod.domRefs.time.style.display, "flex");
+        assert.equal(collectText(h2.mod.domRefs.time), "Rain in ~15 Min (~25 Min)");
+
+        // Switch to dry -> empty cockpit must hide itself cleanly
+        h2.mod.rainSummary = null;
+        h2.mod.updateTimeOverlay({ mins: 15, time: new Date("2026-12-22T12:15:00Z") });
+        assert.equal(h2.mod.domRefs.time.style.display, "none");
+        assert.equal(collectText(h2.mod.domRefs.time), "");
+
+        // 2b) V2 Zero-Overlay Cockpit places inline legend in header when legendPosition="top" and preserves docked footer legend when legendPosition="bottom"
+        const hTop = createModuleHarness("en");
+        hTop.mod.config = { alwaysVisible: true, showHeader: true, showLegend: true, legendPosition: "top" };
+        hTop.mod.start();
+        hTop.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: hTop.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainTimeline: [{ mins: 0, rateMmH: 1.5 }]
+        });
+        assert.equal(hTop.mod.domRefs.legend.className.includes("legend-inline"), true, "Default top legend must dock inline inside cockpit row 2");
+        assert.equal(hTop.mod.domRefs.cockpitRow2.children.includes(hTop.mod.domRefs.legend), true);
+
+        const hBot = createModuleHarness("en");
+        hBot.mod.config = { alwaysVisible: true, showHeader: true, showLegend: true, legendPosition: "bottom" };
+        hBot.mod.start();
+        hBot.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: hBot.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainTimeline: [{ mins: 0, rateMmH: 1.5 }]
+        });
+        assert.equal(hBot.mod.domRefs.legend.className.includes("legend-inline"), false, "legendPosition: 'bottom' must keep docked footer legend");
+        assert.equal(hBot.mod.domRefs.footer.children.includes(hBot.mod.domRefs.legend), true);
+
+        // 3) Empty-label alert entries must be filtered out of getAlertItems() so cycling never flashes blank
+        h2.mod.activeAlert = {
+            severity: "moderate",
+            eventEn: "Wind Warning",
+            items: [
+                { severity: "moderate", eventEn: "Wind Warning" },
+                { severity: "minor", eventEn: "   ", eventDe: "" }
+            ]
+        };
+        assert.equal(h2.mod.getAlertItems().length, 1);
+
+        // 4) RadarGridRenderer.buildProjectionLut clears canvas even when pixel dimensions stay identical (no ghost pixels on bbox shift)
+        let gridClears = 0;
+        const gridCanvas = {
+            width: 4,
+            height: 4,
+            getContext: () => ({
+                createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+                putImageData: () => {},
+                clearRect: () => { gridClears++; }
+            })
+        };
+        const gr = new h2.context.MMMUniversalRainRadar.RadarGridRenderer({
+            lat: 53.55, lon: 9.99, zoomLevel: 9, width: "4px", height: "4px",
+            radarOpacity: 0.75, darkMode: true, smoothAnimation: true
+        });
+        gr.radarBbox = [100, 100, 110, 110];
+        gr.gridRows = 11;
+        gr.gridCols = 11;
+        gr.hasRenderedPixels = true;
+        gr.buildProjectionLut(gridCanvas, { clientWidth: 4, clientHeight: 4 });
+        assert.equal(gridClears, 1, "Re-allocating buffers at identical canvas size must clearRect so stale pixels cannot linger");
+    });
+
+    it("decodes IEM N0Q pixels to numeric mm/h and smoothly blends live radar into HRRR model frames across NOW and +60m", () => {
+        const rendererLib = createModuleHarness("en").context.MMMUniversalRainRadar;
+        // 1) Palette decoding in browser renderer (clutter stripped, rain decoded via Marshall-Palmer)
+        const imgData = {
+            width: 3,
+            height: 1,
+            data: new Uint8ClampedArray([
+                138, 123, 133, 255, // clear-air clutter (< 5 dBZ) -> 0
+                16, 205, 23, 255,   // 23 dBZ green -> ~1.0 mm/h
+                255, 196, 0, 255    // 43 dBZ yellow -> ~17.8 mm/h
+            ])
+        };
+        const decoded = rendererLib.decodeIemN0qImageDataToMmH(imgData);
+        assert.equal(decoded[0], 0, "Clear-air clutter must decode to 0 mm/h");
+        assert.ok(decoded[1] >= 0.9 && decoded[1] <= 1.1, `23 dBZ green should decode near 1.0 mm/h, got ${decoded[1]}`);
+        assert.ok(decoded[2] >= 16 && decoded[2] <= 19, `43 dBZ yellow should decode near 17.8 mm/h, got ${decoded[2]}`);
+
+        // 2) Standalone IEM NOW blend: NEXRAD wet (10 mm/h) -> HRRR dry (0 mm/h) must ramp smoothly instead of vanishing
+        const w = 16, h = 16;
+        const wetGrid = new Float32Array(w * h);
+        const dryGrid = new Float32Array(w * h);
+        for (let y = 6; y <= 10; y++) {
+            for (let x = 6; x <= 10; x++) wetGrid[y * w + x] = 10.0;
+        }
+        const wetBounds = { minCol: 6, maxCol: 10, minRow: 6, maxRow: 10 };
+        const iemRenderer = new rendererLib.RadarImageRenderer({ smoothAnimation: true, darkMode: true, radarOpacity: 0.75 });
+        iemRenderer.canvasWidth = w;
+        iemRenderer.canvasHeight = h;
+        iemRenderer.tilePixelMode = "iem-n0q";
+        iemRenderer.radarFrames = [
+            { mins: -15, time: new Date(0), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
+            { mins: 0, time: new Date(15 * 60000), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
+            { mins: 15, time: new Date(30 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 30, time: new Date(45 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 45, time: new Date(60 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 60, time: new Date(75 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null }
+        ];
+        assert.equal(iemRenderer.applyRadarToModelBlend(), true);
+        const cIdx = 8 * w + 8;
+        assert.ok(iemRenderer.radarFrames[2].numericGrid[cIdx] > 5.0, "+15m HRRR must retain strong live NEXRAD blend");
+        assert.ok(iemRenderer.radarFrames[3].numericGrid[cIdx] > 3.0 && iemRenderer.radarFrames[3].numericGrid[cIdx] < iemRenderer.radarFrames[2].numericGrid[cIdx], "+30m HRRR must fade smoothly below +15m");
+        assert.ok(iemRenderer.radarFrames[4].numericGrid[cIdx] > 1.0 && iemRenderer.radarFrames[4].numericGrid[cIdx] < iemRenderer.radarFrames[3].numericGrid[cIdx], "+45m HRRR must fade smoothly below +30m");
+        assert.equal(iemRenderer.radarFrames[5].numericGrid[cIdx], 0, "+60m HRRR must converge to 100% HRRR");
+
+        // 3) Hour-2 LibreWXR (+60m) -> HRRR (+70/+80/+90m) splice: continuous linear fade over 30 min
+        const hybridRenderer = new rendererLib.RadarImageRenderer({ smoothAnimation: true, darkMode: true, radarOpacity: 0.75 });
+        hybridRenderer.canvasWidth = w;
+        hybridRenderer.canvasHeight = h;
+        hybridRenderer.tilePixelMode = "dbz-raw";
+        hybridRenderer.radarFrames = [
+            { mins: 50, time: new Date(50 * 60000), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
+            { mins: 60, time: new Date(60 * 60000), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
+            { mins: 70, time: new Date(70 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 80, time: new Date(80 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 90, time: new Date(90 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null }
+        ];
+        assert.equal(hybridRenderer.applyRadarToModelBlend(), true);
+        assert.ok(Math.abs(hybridRenderer.radarFrames[2].numericGrid[cIdx] - 3.33) < 0.1, "+70m HRRR must blend ~33% LibreWXR +60m");
+        assert.ok(Math.abs(hybridRenderer.radarFrames[3].numericGrid[cIdx] - 1.67) < 0.1, "+80m HRRR must blend ~17% LibreWXR +60m");
+        assert.equal(hybridRenderer.radarFrames[4].numericGrid[cIdx], 0, "+90m HRRR must converge to 100% HRRR");
+
+        // 3b) Uniform cadence resampling: 10-min LibreWXR (-10..+60m) + odd 15-min HRRR (+65, +80, +95, +110, +125m)
+        //     must produce exact 10-min slots (-10, 0, +10..+60, +70, +80, +90, +100, +110, +120m) with zero 60->80 jump!
+        const uniR = new rendererLib.RadarImageRenderer({ smoothAnimation: true, darkMode: true, radarOpacity: 0.75, frameStep: 10, timeFuture: 120 });
+        const t0 = Date.parse("2026-12-28T07:40:00Z");
+        const dummyCanvas = { width: 16, height: 16, getContext: () => ({ createImageData: (cw, ch) => ({ width: cw, height: ch, data: new Uint8ClampedArray(cw * ch * 4) }), putImageData: () => {}, clearRect: () => {} }) };
+        uniR.ingestPayload({
+            renderMode: "tiles",
+            tilePixelMode: "dbz-raw",
+            bbox3857: [0, 0, 1000, 1000],
+            frames: [
+                ...[-10, 0, 10, 20, 30, 40, 50, 60].map(m => ({ timestamp: new Date(t0 + m * 60000).toISOString(), mins: m, tiles: [] })),
+                ...[65, 80, 95, 110, 125].map(m => ({ timestamp: new Date(t0 + m * 60000).toISOString(), mins: m, sourceKind: "wms", pixelMode: "iem-n0q", isModelForecast: true, frameUrl: "/MMM-UniversalRainRadar/frame/aaaaaaaaaaaaaaaaaaaaaaaa" }))
+            ]
+        }, dummyCanvas, { clientWidth: 16, clientHeight: 16 });
+        assert.equal(
+            uniR.radarFrames.map(f => f.mins).join(","),
+            "-10,0,10,20,30,40,50,60,70,80,90,100,110,120",
+            "Mixed 10m LibreWXR + 15m HRRR must unify onto exact 10-min cadence through +120m"
+        );
+        // Simulate loaded HRRR source grids & verify advection-resampling populates +70..+120m grids
+        for (const src of uniR.modelSourceFrames) {
+            src.rawNumericGrid = new Float32Array(w * h).fill(src.mins === 65 ? 6.0 : 12.0);
+            src.numericGrid = src.rawNumericGrid;
+            src.gridW = w;
+            src.gridH = h;
+            src.gridPad = 0;
+            src.ready = true;
+        }
+        assert.equal(uniR.resampleModelFramesToCadence(), true);
+        const f70 = uniR.radarFrames.find(f => f.mins === 70);
+        assert.ok(f70.ready && Math.abs(f70.numericGrid[cIdx] - 8.0) < 0.2, "+70m resampled between +65m (6 mm/h) and +80m (12 mm/h) should interpolate to ~8 mm/h");
+
+        // 4) Diagonal advection morphing must never leave black corner cutouts at (0, h-1) or (w-1, 0)
+        const edgeW = 24, edgeH = 24;
+        const fullWet = new Float32Array(edgeW * edgeH).fill(8.0);
+        const fullBounds = { minCol: 0, maxCol: edgeW - 1, minRow: 0, maxRow: edgeH - 1 };
+        const edgeImg = { width: edgeW, height: edgeH, data: new Uint8ClampedArray(edgeW * edgeH * 4) };
+        const edgeCtx = {
+            createImageData: () => edgeImg,
+            putImageData: () => {},
+            clearRect: () => {}
+        };
+        const edgeCanvas = { width: edgeW, height: edgeH, getContext: () => edgeCtx };
+        const edgeR = new rendererLib.RadarImageRenderer({ smoothAnimation: true, darkMode: true, radarOpacity: 0.8 });
+        edgeR.canvasWidth = edgeW;
+        edgeR.canvasHeight = edgeH;
+        edgeR.tilePixelMode = "dbz-raw";
+        edgeR.imageData = edgeImg;
+        edgeR.imageData32 = new Uint32Array(edgeImg.data.buffer);
+        edgeR.radarFrames = [
+            { mins: 0, time: new Date(0), numericGrid: fullWet, gridBounds: fullBounds, gridW: edgeW, gridH: edgeH, gridPad: 0 },
+            { mins: 10, time: new Date(600000), numericGrid: fullWet, gridBounds: fullBounds, gridW: edgeW, gridH: edgeH, gridPad: 0 }
+        ];
+        edgeR.motionVectors = [{ dx: -10, dy: -10 }];
+        edgeR.renderAtProgress(0.5, edgeCanvas);
+        const alphaAt = (x, y) => edgeImg.data[(y * edgeW + x) * 4 + 3];
+        assert.ok(alphaAt(0, edgeH - 1) > 100, "Bottom-left corner must remain wet during diagonal advection");
+        assert.ok(alphaAt(edgeW - 1, 0) > 100, "Top-right corner must remain wet during diagonal advection");
+        assert.ok(alphaAt(0, 0) > 100 && alphaAt(edgeW - 1, edgeH - 1) > 100, "All four corners must stay artifact-free");
+    });
+
+    it("docks left/right legends outside map stage and preserves sparkline cursor across wide cadences and refreshes", () => {
+        // 1) Docked right legend rail sits inside .rainradar-stage-row beside .rainradar-map-stage (zero map overlay)
+        const h = createModuleHarness("en");
+        h.mod.config = { alwaysVisible: true, showLegend: true, legendPosition: "right", showRainChart: true };
+        h.mod.start();
+        h.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: h.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "librewxr", attribution: "LibreWXR", usesOpenMeteo: true },
+            forecastHorizonMin: 120,
+            rainSummary: { isOngoing: true, durationMin: 60, continuesBeyondForecast: false, peakRateMmH: 2.0 },
+            rainTimeline: [
+                { mins: 0, rateMmH: 2.0 },
+                { mins: 30, rateMmH: 1.5 },
+                { mins: 60, rateMmH: 0.8 },
+                { mins: 90, rateMmH: 0 },
+                { mins: 120, rateMmH: 0 }
+            ]
+        });
+        const findNodeByClass = (root, cls) => {
+            if (!root) return null;
+            if ((root.classList && root.classList.contains(cls)) || String(root.className || "").split(/\s+/).includes(cls)) return root;
+            for (const ch of (root.children || [])) {
+                const found = findNodeByClass(ch, cls);
+                if (found) return found;
+            }
+            return null;
+        };
+        const stageRow = findNodeByClass(h.mod.lastDom, "rainradar-stage-row");
+        assert.ok(stageRow, "Right legend must create .rainradar-stage-row");
+        assert.equal(stageRow.children[0].className.includes("rainradar-map-stage"), true);
+        assert.equal(stageRow.children[1].className.includes("legend-vertical"), true);
+        assert.equal(findNodeByClass(h.mod.domRefs.mapStage, "legend-vertical"), null, "Side legend must not overlay inside .rainradar-map-stage");
+
+        // 2) Dynamic sparkline cursor tolerance handles 30-min bar spacing (frame at +20m matches +30m bar within half-slot)
+        h.mod.updateSparklineCursor(20);
+        assert.equal(h.mod.activeSparklineIdx, 1, "30-min sparkline must highlight nearest bar at +20m");
+
+        // 3) Live refresh updates header countdown even while suspended and preserves active bar highlight
+        h.mod.renderer = { radarFrames: [{ mins: 30, time: new Date() }] };
+        h.mod.animProgress = 0;
+        h.mod.suspend();
+        h.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: h.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "librewxr", attribution: "LibreWXR", usesOpenMeteo: true },
+            forecastHorizonMin: 120,
+            rainSummary: { isOngoing: false, startsInMin: 25, durationMin: 40, continuesBeyondForecast: false, peakRateMmH: 3.0 },
+            rainTimeline: [
+                { mins: 0, rateMmH: 0 },
+                { mins: 30, rateMmH: 3.0 },
+                { mins: 60, rateMmH: 1.0 },
+                { mins: 90, rateMmH: 0 },
+                { mins: 120, rateMmH: 0 }
+            ]
+        });
+        assert.ok(h.mod.domRefs.countdown.textContent.includes("25"), "Countdown must update on refresh even while suspended");
+        assert.equal(h.mod.activeSparklineIdx, 1, "updateRainChart must immediately re-highlight active sparkline bar");
     });
 });

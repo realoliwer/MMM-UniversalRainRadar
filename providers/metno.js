@@ -2,10 +2,16 @@
 
 const {
     fetchSafeJson,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     computeVisibleTiles,
+    computeCenterTilePixel,
+    isAutoRouteNordics,
     selectFrameTimestamps,
+    sanitizeHttpsUrl,
     parseFiniteNumber,
+    samplePngCenter3x3,
+    buildRadarAnalysisFromTimeline,
     mapWithConcurrency
 } = require("./base.js");
 
@@ -14,62 +20,87 @@ const YR_NOWCAST_META_URL = "https://tiles.yr.no/api/precipitation-nowcast/avail
 const METNO_MAX_ZOOM = 6;
 const METNO_MAX_FRAMES = 36;
 
+// Official MET Norway / Yr precipitation RGB palette -> numeric mm/h values
+const YR_PALETTE = [
+    { r: 0, g: 0, b: 0, mmh: 0 },
+    { r: 255, g: 255, b: 255, mmh: 0 },
+    { r: 145, g: 228, b: 255, mmh: 0.09 },
+    { r: 94, g: 215, b: 255, mmh: 0.20 },
+    { r: 0, g: 170, b: 255, mmh: 0.65 },
+    { r: 0, g: 128, b: 255, mmh: 2.50 },
+    { r: 0, g: 85, b: 255, mmh: 9.00 },
+    { r: 122, g: 0, b: 135, mmh: 22.0 }
+];
+
+function sampleYrPngMmH(buf, px, py) {
+    return samplePngCenter3x3(buf, px, py, (r, g, b, alpha) => {
+        if (alpha < 16 || (r < 12 && g < 12 && b < 12) || (r > 246 && g > 246 && b > 246)) {
+            return 0;
+        }
+        let bestDist = Infinity;
+        let bestMmh = 0;
+        for (let k = 0; k < YR_PALETTE.length; k++) {
+            const c = YR_PALETTE[k];
+            const dr = r - c.r;
+            const dg = g - c.g;
+            const db = b - c.b;
+            const dist = dr * dr + dg * dg + db * db;
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestMmh = c.mmh;
+            }
+        }
+        return bestMmh;
+    });
+}
+
 function isAvailable(lat, lon) {
     return lat >= 53.152 && lat <= 74.0 && lon >= -7.981 && lon <= 40.611;
 }
 
-function isAutoRouteNordics(lat, lon) {
-    // Official MET Norway precipitation-nowcast covers Norway, Sweden, Finland, and Denmark
-    if (lat < 54.85 || lat > 72.5 || lon < 4.5 || lon > 32.0) {
-        return false;
-    }
-    // Exclude Baltic states (Estonia, Latvia, Lithuania) south of the Gulf of Finland
-    if (lat < 59.75 && lon > 20.5) {
-        return false;
-    }
-    // Exclude NW Russia (St. Petersburg / Karelia) east of the Finnish border
-    if (lat < 60.5 && lon > 28.9) {
-        return false;
-    }
-    return true;
-}
-
 async function fetchMetadata(metadataCache, log) {
     const cacheKey = "metno:nordics:meta";
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
+    const fetcher = async () => {
+        log("DEBUG", `[MET Norway] Fetching observations & nowcast metadata`);
+        const [obs, nowcast] = await Promise.all([
+            fetchSafeJson(YR_OBS_META_URL, 512 * 1024, "MET Norway Observations").catch(() => null),
+            fetchSafeJson(YR_NOWCAST_META_URL, 512 * 1024, "MET Norway Nowcast")
+        ]);
 
-    log("DEBUG", `[MET Norway] Fetching observations & nowcast metadata`);
-    const [obs, nowcast] = await Promise.all([
-        fetchSafeJson(YR_OBS_META_URL, 512 * 1024, "MET Norway Observations").catch(() => null),
-        fetchSafeJson(YR_NOWCAST_META_URL, 512 * 1024, "MET Norway Nowcast")
-    ]);
+        const isSafeYrTemplate = (u) => {
+            if (typeof u !== "string") return false;
+            const probe = sanitizeHttpsUrl(u.replaceAll("{z}", "1").replaceAll("{x}", "0").replaceAll("{y}", "0"));
+            return Boolean(probe && probe.startsWith("https://tiles.yr.no/"));
+        };
 
-    const byTime = new Map();
-    if (obs && Array.isArray(obs.times)) {
-        for (const item of obs.times) {
-            const ts = Date.parse(item?.time);
-            const pngUrl = item?.tiles?.png;
-            if (Number.isFinite(ts) && typeof pngUrl === "string") {
-                byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: false });
+        const byTime = new Map();
+        if (obs && Array.isArray(obs.times)) {
+            for (const item of obs.times) {
+                const ts = Date.parse(item?.time);
+                const pngUrl = item?.tiles?.png;
+                if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
+                    byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: false });
+                }
             }
         }
-    }
-    if (nowcast && Array.isArray(nowcast.times)) {
-        for (const item of nowcast.times) {
-            const ts = Date.parse(item?.time);
-            const pngUrl = item?.tiles?.png;
-            if (Number.isFinite(ts) && typeof pngUrl === "string") {
-                byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: true });
+        if (nowcast && Array.isArray(nowcast.times)) {
+            for (const item of nowcast.times) {
+                const ts = Date.parse(item?.time);
+                const pngUrl = item?.tiles?.png;
+                if (Number.isFinite(ts) && isSafeYrTemplate(pngUrl)) {
+                    byTime.set(ts, { ts, timeIso: item.time, template: pngUrl, isForecast: true });
+                }
             }
         }
-    }
 
-    const entries = [...byTime.values()].sort((a, b) => a.ts - b.ts);
-    const maxZoom = Number.isInteger(nowcast?.maxzoom) ? nowcast.maxzoom : METNO_MAX_ZOOM;
-    const result = { entries, maxZoom };
-    metadataCache.set(cacheKey, result, 3 * 60 * 1000);
-    return result;
+        const entries = [...byTime.values()].sort((a, b) => a.ts - b.ts);
+        const maxZoom = Number.isInteger(nowcast?.maxzoom)
+            ? Math.max(1, Math.min(METNO_MAX_ZOOM, nowcast.maxzoom))
+            : METNO_MAX_ZOOM;
+        return { entries, maxZoom };
+    };
+
+    return fetchWithMetaCache(metadataCache, cacheKey, 4.5 * 60 * 1000, fetcher);
 }
 
 async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, log = () => {} }) {
@@ -80,11 +111,11 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         throw err;
     }
 
-    const clampedPast = parseFiniteNumber(config.timePast, 60, 0, 90);
+    const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 90);
     const clampedFuture = parseFiniteNumber(config.timeFuture, 115, 0, 120);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 5, 60);
-    // When smoothAnimation is enabled, use native 5-min frames (just like DWD) for fluid advection
-    const effectiveStep = config.smoothAnimation === false ? configuredStep : 5;
+    // Respect configured frameStep (default 10 min; smooth advection interpolates cleanly while cutting tile requests ~47%)
+    const effectiveStep = configuredStep;
 
     const byTs = new Map(meta.entries.map(e => [e.ts, e]));
     const selectedTs = selectFrameTimestamps({
@@ -104,11 +135,12 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
 
     const { tileZoom, tiles } = computeVisibleTiles(viewport, meta.maxZoom, 0);
     const baseNowMs = Math.floor(nowMs / (5 * 60000)) * (5 * 60000);
+    const { centerTileX, centerTileY, centerPx, centerPy } = computeCenterTilePixel(viewport, tileZoom);
 
-    const frames = await mapWithConcurrency(selectedTs, 4, async (ts) => {
+    const frames = await mapWithConcurrency(selectedTs, 3, async (ts) => {
         const entry = byTs.get(ts);
-        const frameTiles = [];
-        for (const tile of tiles) {
+        let centerRateMmH = null;
+        const settled = await Promise.all(tiles.map(async (tile) => {
             const tileUrl = entry.template
                 .replaceAll("{z}", String(tile.z))
                 .replaceAll("{x}", String(tile.x))
@@ -123,16 +155,27 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
                     ttlMs: 45 * 60 * 1000
                 });
                 if (proxiedUrl) {
-                    frameTiles.push({ z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl });
+                    if (tile.x === centerTileX && tile.y === centerTileY) {
+                        const token = proxiedUrl.split("/").pop();
+                        const cachedEntry = frameCache.getByToken(token);
+                        if (cachedEntry?.buffer) {
+                            centerRateMmH = sampleYrPngMmH(cachedEntry.buffer, centerPx, centerPy);
+                        }
+                    }
+                    return { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl };
                 }
             } catch (error) {
                 log("DEBUG", `[MET Norway] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
             }
-        }
+            return null;
+        }));
+        const frameTiles = settled.filter(Boolean);
         return frameTiles.length > 0
             ? {
                 timestamp: new Date(ts).toISOString(),
+                timestampMs: ts,
                 mins: Math.round((ts - baseNowMs) / 60000),
+                centerRateMmH,
                 tiles: frameTiles
             }
             : null;
@@ -145,12 +188,24 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
         throw err;
     }
 
+    const futurePoints = validFrames
+        .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
+        .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
+    const radarAnalysis = futurePoints.length >= 2
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120, { nowMs })
+        : null;
+
     return {
         renderMode: "tiles",
         tilePixelMode: "yr-chroma",
         tileZoom,
         maxZoom: meta.maxZoom,
-        frames: validFrames
+        radarAnalysis,
+        frames: validFrames.map(({ timestamp, mins, tiles: frameTiles }) => ({
+            timestamp,
+            mins,
+            tiles: frameTiles
+        }))
     };
 }
 
@@ -168,6 +223,8 @@ module.exports = {
     maxPastMin: 90,
     maxFutureMin: 115,
     nativeStepMin: 5,
+    minVisiblePollIntervalMs: 5 * 60 * 1000,
+    hasRadarAnalysis: true,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
         light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"

@@ -11,14 +11,22 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 - **Radar + short-term forecast everywhere:** All built-in weather services provide both recent precipitation and an animated forecast on the map (typically 1–2 hours ahead).
 - **No API keys, no extra install:** Just clone the repository and enter your coordinates. No account sign-ups and no `npm install` needed.
 - **Automatic region selection:** Uses a local weather service where available (such as DWD, GeoSphere Austria, KNMI, MET Norway, ECCC, IEM, or JMA) and falls back to global coverage elsewhere. You can also select a specific provider manually.
-- **Auto-hide, forecast chart & countdown:** Can stay hidden while it is dry and appear automatically when rain or snow approaches, with a compact precipitation bar chart and countdown. Also supports a chart-only mode without a map.
+- **Auto-hide, forecast chart, countdown & weather alerts:** Can stay hidden while it is dry and appear automatically when rain or snow approaches, with a compact precipitation bar chart, countdown, and official severe weather warning badges across Europe, USA, Canada, and Hong Kong. Also supports a chart-only mode without a map.
 - **Dark & bright mode:** Suitable for dark two-way mirrors as well as bright dashboards, with configurable legend placement and automatic layout scaling for narrow columns.
 - **36 languages included:** Follows your MagicMirror² language setting automatically or can be configured per instance.
 - **Light on resources:** Designed to run smoothly on a Raspberry Pi and pauses animations automatically when the screen or PIR sensor turns off.
 
+## Previews
+
+| Full Mirror Mode (Hannover, Germany · DWD) | Rotating Weather Alerts (Richmond, USA · 2h Hybrid) |
+| :---: | :---: |
+| ![Full Dark Mirror Mode — Hannover, Germany (DWD)](assets/demo-full-dark.gif) | ![Rotating Weather Alerts — Richmond, USA (2h Hybrid)](assets/demo-alerts.gif) |
+| **Bright Dashboard + Sparkline (Bergen, Norway · MET Norway)** | **Minimalist / Headerless Mode (Fukuoka, Japan · JMA)** |
+| ![Bright Dashboard Mode — Bergen, Norway (MET Norway)](assets/demo-bright-dashboard.gif) | ![Minimalist Headerless Mode — Fukuoka, Japan (JMA)](assets/demo-minimal-headerless.gif) |
+
 ---
 
-## Supported Providers (v0.1.0)
+## Supported Providers (v1.0.0)
 
 | Provider ID | Agency / Service | Auto-Routed Region | Map Forecast Horizon | Notes |
 |---|---|---|---|---|
@@ -27,9 +35,9 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 | `knmi` | **KNMI** | Netherlands & Belgium core (`lon ≤ 6.0°E`) | `+120 min` (10–15 min) | Radar & forecast map with built-in request throttling and caching |
 | `metno` | **MET Norway / Yr** | Scandinavia / Nordics (NO, SE, FI, DK) | `+115 min` (5 min) | Yr radar observations and nowcast, smooth animation (CC BY 4.0) |
 | `eccc` | **ECCC MSC GeoMet** | Canada (separated via US/CA border curve) | `+72 min` (6 min) | 1 km radar and forecast; automatically switches between rain and snow |
-| `iem` | **IEM NEXRAD + HRRR** | USA (CONUS) | `+120 min` (15 min HRRR) | NEXRAD radar combined with HRRR precipitation forecast |
+| `iem` | **IEM NEXRAD + HRRR** | USA CONUS (fallback / manual) | `+120 min` (15 min HRRR) | Numeric NEXRAD + 2h HRRR with optical-flow NOW-blend (fallback or manual via `provider: "iem"`) |
 | `jma` | **JMA Bosai Nowcast** | Japan | `+60 min` (5 min) | High-resolution Japan precipitation nowcast |
-| `librewxr` | **LibreWXR** | Worldwide fallback (UK, IE, FR, ES, PT, IT, Baltics, AU, BR, …) | `+60 min` (10 min) | Global radar and forecast with smooth animation; supports `customApiUrl` |
+| `librewxr` | **LibreWXR** | USA CONUS (2h hybrid) & Worldwide fallback (UK, IE, FR, ES, PT, IT, Baltics, AU, BR, …) | `+120 min` (USA) / `+60 min` (global) | Seamless radar mosaic + optical-flow nowcast, extended to `+120 min` in US CONUS via blended IEM HRRR; supports `customApiUrl` |
 | `metno-global` | **MET Norway Global** | Worldwide resilience fallback / manual | `+3h+` (1h) | Global precipitation forecast backup |
 
 > For full technical details, European API audit, and a complete 195+ country lookup table, see the **[Wiki: Providers & Coverage](wiki/Providers-and-Coverage.md)**, **[Wiki: Worldwide Country Coverage](wiki/Worldwide-Country-Coverage.md)**, and **[Wiki: FAQ](wiki/FAQ.md)**.
@@ -78,8 +86,27 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
         alwaysVisible: true,
         zoomLevel: 8,
         darkMode: true,
-        legendPosition: "bottom",
+        legendPosition: "top",
         language: "auto"
+    }
+}
+```
+
+### Minimalist / Headerless Radar-Only Mode
+
+```js
+{
+    module: "MMM-UniversalRainRadar",
+    position: "top_right",
+    config: {
+        lat: 52.2297,
+        lon: 21.0122,
+        alwaysVisible: true,
+        showHeader: false,
+        showTimeline: true,   // optional top progress bar
+        showRainChart: false,
+        showLegend: false,
+        showAlerts: false
     }
 }
 ```
@@ -116,7 +143,7 @@ All options are validated against [config.schema.json](config.schema.json).
 | `zoomLevel` | `number` | `9` | Initial Web Mercator zoom (`1`–`18`; tiles with lower `maxZoom` upscale cleanly) |
 | `updateInterval` | `integer` | `600000` | Poll interval in ms (`60000`–`86400000`; capped at 5 min while visible) |
 | `showIfRainWithin` | `integer` | `120` | Minutes ahead to check for precipitation when `alwaysVisible: false` (`5`–`120`) |
-| `rainSearchRadius` | `number` | `0` | Area scan radius in km for raw-grid providers like DWD (`0`–`50`) |
+| `rainSearchRadius` | `number` | `0` | Area scan radius in km for raw-grid providers (`dwd`, `geosphere`; `0`–`50`) |
 | `minPrecipitation` | `number` | `0.1` | Minimum rate in mm/h required to show the module when `alwaysVisible: false` |
 | `alwaysVisible` | `boolean` | `false` | Always display the module, even when dry |
 | `displayMode` | `string` | `"map"` | `"map"` or `"chartOnly"` |
@@ -138,12 +165,15 @@ All options are validated against [config.schema.json](config.schema.json).
 | `mapOpacity` | `number \| null` | `null` | Base map opacity (`null` → `0.4` dark / `1.0` bright) |
 | `radarOpacity` | `number` | `0.75` | Radar precipitation overlay opacity (`0.0`–`1.0`) |
 | `mapTileUrl` | `string` | OSM DE | Custom XYZ basemap tile URL template (`{z}`, `{x}`, `{y}`, optional `{s}`) |
+| `showHeader` | `boolean` | `true` | Show the docked zero-overlay cockpit header above the map (set `false` for a minimalist radar-only view) |
+| `showTimestamp` | `boolean` | `true` | Show the frame offset & clock inside the header (combine `false` with `showCountdown: true` for a countdown-only header) |
 | `showLegend` | `boolean` | `true` | Show the provider-aware color intensity legend |
-| `legendPosition` | `string` | `"bottom"` | `"bottom"`, `"top"` (docked outside map), `"left"`, `"right"` (vertical overlay) |
+| `legendPosition` | `string` | `"top"` | `"top"` (compact inline in cockpit header), `"bottom"` (docked below sparkline), `"left"`, `"right"` (docked vertical side rail) |
 | `showCountdown` | `boolean` | `true` | Show precipitation start/duration countdown |
 | `showRainChart` | `boolean` | `true` | Show the 2-hour sparkline intensity chart below the map |
 | `showTimeline` | `boolean` | `true` | Show top progress bar with NOW marker |
-| `showAlerts` | `boolean` | `true` | Show active weather warning badge (supported by DWD) |
+| `showAlerts` | `boolean` | `true` | Show active official weather warning badge (40 countries across Europe, USA, Canada & Hong Kong) |
+| `alertRegion` | `string \| null` | `null` | Optional region name or EMMA/NUTS code (e.g. `"Paris"`, `"FR522"`, `"ES096"`) for exact MeteoAlarm matching |
 | `showSearchRadius` | `boolean` | `false` | Draw dashed search radius circle on map |
 | `showErrorStatus` | `boolean` | `true` | Show localized outage / stale-data warning after repeated failures |
 | `language` | `string` | `"auto"` | `"auto"` or any of the 36 built-in ISO language codes (see `translations/` & `config.schema.json`) |
@@ -174,6 +204,7 @@ All upstream data providers are credited dynamically on-screen and adhere to the
 - **IEM NEXRAD & HRRR:** Public Domain NOAA/NWS NEXRAD & NCEP HRRR via [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/ogc/)
 - **JMA Bosai Nowcast:** Source: [Japan Meteorological Agency](https://www.jma.go.jp/jma/en/copyright.html) ([Public Data License 1.0](https://www.digital.go.jp/en/resources/open_data/public_data_license_v1.0) / CC BY 4.0 compatible)
 - **LibreWXR:** Data source: [LibreWXR](https://librewxr.net/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
+- **Official Weather Warnings (`showAlerts`):** [DWD / Bright Sky](https://brightsky.dev/) (DE), [NOAA / NWS](https://www.weather.gov/documentation/services-web-api) (US, Public Domain), [ECCC MSC GeoMet](https://api.weather.gc.ca/) (CA), [GeoSphere Austria](https://warnungen.zamg.at/) (AT, CC BY 4.0), [MET Norway MetAlerts](https://api.met.no/weatherapi/metalerts/2.0/documentation) (NO, CC BY 4.0), [SMHI](https://opendata.smhi.se/) (SE, CC BY 4.0), [MeteoAlarm](https://meteoalarm.org/) (33 European & Mediterranean countries — CC BY 4.0, with 1×/day [OpenStreetMap Nominatim](https://nominatim.openstreetmap.org/) region lookup for geocode-only feeds), and [Hong Kong Observatory](https://data.weather.gov.hk/) (HK)
 
 ---
 

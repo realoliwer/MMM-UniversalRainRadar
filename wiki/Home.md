@@ -5,7 +5,7 @@ Documentation for **MMM-UniversalRainRadar**, a worldwide rain and snow radar mo
 ## Pages
 
 1. **[Providers & Coverage](Providers-and-Coverage.md)**
-   - Overview of every built-in radar provider (endpoints, protocols, forecast horizons, rate limits, licenses, self-hosting via `customApiUrl`, and our European national radar API audit).
+   - Overview of every built-in radar provider (endpoints, protocols, forecast horizons, rate limits, licenses, self-hosting via `customApiUrl`).
 2. **[Worldwide Country Coverage](Worldwide-Country-Coverage.md)**
    - List of all 195+ countries & major territories worldwide showing which radar API is automatically selected (`provider: "auto"`), including regional border splits and fallbacks.
 3. **[FAQ & Troubleshooting](FAQ.md)**

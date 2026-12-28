@@ -72,7 +72,7 @@
     "rainSearchRadius": {
       "type": "number",
       "title": "Rain Search Radius (km)",
-      "description": "Area scan radius in km around your location (used by raw-grid providers like DWD; 0 checks exact location cell, max 50 km).",
+      "description": "Area scan radius in km around your location (used by raw-grid providers 'dwd' and 'geosphere'; 0 checks exact location cell, max 50 km).",
       "minimum": 0,
       "maximum": 50,
       "default": 0
@@ -230,6 +230,18 @@
       "description": "Custom XYZ tile server URL template containing {z}, {x}, and {y} (plus optional {s} subdomain) placeholders.",
       "default": "https://tile.openstreetmap.de/{z}/{x}/{y}.png"
     },
+    "showHeader": {
+      "type": "boolean",
+      "title": "Show Cockpit Header",
+      "description": "Display the docked zero-overlay header bar above the map (location label, active alert pill, frame timestamp, countdown, and inline top legend). Set false for a minimalist radar-only view.",
+      "default": true
+    },
+    "showTimestamp": {
+      "type": "boolean",
+      "title": "Show Frame Timestamp",
+      "description": "Display the frame offset and clock timestamp inside the cockpit header (set false with showCountdown: true to show only the rain countdown row when precipitation is expected).",
+      "default": true
+    },
     "showLegend": {
       "type": "boolean",
       "title": "Show Legend",
@@ -239,9 +251,9 @@
     "legendPosition": {
       "type": "string",
       "title": "Legend Position",
-      "description": "Placement of the color scale legend ('bottom' and 'top' dock compactly outside the map; 'left' and 'right' render as vertical map overlays).",
+      "description": "Placement of the color scale legend ('top' docks compactly inline in the cockpit header with zero extra height; 'bottom' docks below the sparkline; 'left' and 'right' dock as slim vertical zero-overlay rails beside the map).",
       "enum": ["top", "bottom", "left", "right"],
-      "default": "bottom"
+      "default": "top"
     },
     "showCountdown": {
       "type": "boolean",
@@ -264,8 +276,15 @@
     "showAlerts": {
       "type": "boolean",
       "title": "Show Weather Alerts",
-      "description": "Display a compact color-coded badge when an official weather warning is active (supported by DWD / Bright Sky).",
+      "description": "Display a compact color-coded badge when an official weather warning is active for your coordinates (Germany/DWD, USA/NOAA-NWS, Canada/ECCC, Austria/GeoSphere, Norway/MET Norway, Sweden/SMHI, Hong Kong/HKO, and 33 European/Mediterranean countries via MeteoAlarm).",
       "default": true
+    },
+    "alertRegion": {
+      "type": ["string", "null"],
+      "title": "Alert Region Override",
+      "description": "Optional region name or EMMA/NUTS geocode (e.g. 'Paris', 'FR522', 'ES096', 'Lombardia', 'Uusimaa') for exact matching on geocode-based MeteoAlarm warning feeds. Leave null for automatic polygon / OSM Nominatim matching.",
+      "maxLength": 64,
+      "default": null
     },
     "showSearchRadius": {
       "type": "boolean",
@@ -330,6 +349,16 @@
       "description": "Console/PM2 log verbosity.",
       "enum": ["NONE", "ERROR", "INFO", "DEBUG"],
       "default": "ERROR"
+    },
+    "carouselId": {
+      "anyOf": [
+        { "type": "string" },
+        { "type": "number" },
+        { "type": "null" }
+      ],
+      "title": "MMM-Carousel Instance ID",
+      "description": "Optional identifier used by MMM-Carousel in slides mode to assign multiple MMM-UniversalRainRadar instances to specific slides.",
+      "default": null
     }
   }
 }

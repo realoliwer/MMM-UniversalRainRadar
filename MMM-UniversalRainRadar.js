@@ -7,6 +7,7 @@
     const DOM_CHECK_MAX_RETRIES = 50;
     const DEFAULT_ANIMATION_FPS = 15;
     const PERF_LOG_INTERVAL_MS = 60000;
+    const ALERT_CYCLE_INTERVAL_MS = 4000;
     const POWER_NOTIFICATION_RE = /(PIR|SCREEN|MONITOR|PRESENCE|DISPLAY|SLEEP|WAKE|SUSPEND)/i;
     const MAX_SEARCH_RADIUS_KM = 50;
     const MAX_SPARKLINE_BARS = 48;
@@ -76,44 +77,12 @@
         RATE_LIMIT: "ERROR_REASON_RATE_LIMIT"
     };
 
-    const SUPPORTED_TRANSLATIONS = {
-        en: "translations/en.json",
-        de: "translations/de.json",
-        nl: "translations/nl.json",
-        fr: "translations/fr.json",
-        nb: "translations/nb.json",
-        sv: "translations/sv.json",
-        fi: "translations/fi.json",
-        da: "translations/da.json",
-        ja: "translations/ja.json",
-        es: "translations/es.json",
-        it: "translations/it.json",
-        pt: "translations/pt.json",
-        pl: "translations/pl.json",
-        cs: "translations/cs.json",
-        sk: "translations/sk.json",
-        hu: "translations/hu.json",
-        sl: "translations/sl.json",
-        hr: "translations/hr.json",
-        ro: "translations/ro.json",
-        el: "translations/el.json",
-        bg: "translations/bg.json",
-        uk: "translations/uk.json",
-        ru: "translations/ru.json",
-        tr: "translations/tr.json",
-        is: "translations/is.json",
-        et: "translations/et.json",
-        lv: "translations/lv.json",
-        lt: "translations/lt.json",
-        ko: "translations/ko.json",
-        "zh-cn": "translations/zh-cn.json",
-        "zh-tw": "translations/zh-tw.json",
-        th: "translations/th.json",
-        id: "translations/id.json",
-        vi: "translations/vi.json",
-        hi: "translations/hi.json",
-        ar: "translations/ar.json"
-    };
+    const SUPPORTED_LANG_CODES = [
+        "en", "de", "nl", "fr", "nb", "sv", "fi", "da", "ja", "es", "it", "pt",
+        "pl", "cs", "sk", "hu", "sl", "hr", "ro", "el", "bg", "uk", "ru", "tr",
+        "is", "et", "lv", "lt", "ko", "zh-cn", "zh-tw", "th", "id", "vi", "hi", "ar"
+    ];
+    const SUPPORTED_TRANSLATIONS = Object.fromEntries(SUPPORTED_LANG_CODES.map(code => [code, `translations/${code}.json`]));
 
     const FALLBACK_TRANSLATIONS = {
         PAST: "PAST",
@@ -193,12 +162,15 @@
             radarOpacity: 0.75,
             mapTileUrl: DEFAULT_MAP_TILE_URL,
 
+            showHeader: true,
+            showTimestamp: true,
             showLegend: true,
-            legendPosition: "bottom",
+            legendPosition: "top",
             showCountdown: true,
             showRainChart: true,
             showTimeline: true,
             showAlerts: true,
+            alertRegion: null,
             showSearchRadius: false,
             showErrorStatus: true,
 
@@ -258,7 +230,11 @@
                 return;
             }
 
-            const relPath = hasOwn(SUPPORTED_TRANSLATIONS, lang) ? SUPPORTED_TRANSLATIONS[lang] : null;
+            const baseLang = lang.includes("-") ? lang.split("-")[0] : lang;
+            const resolvedLang = hasOwn(SUPPORTED_TRANSLATIONS, lang)
+                ? lang
+                : (hasOwn(SUPPORTED_TRANSLATIONS, baseLang) ? baseLang : null);
+            const relPath = resolvedLang ? SUPPORTED_TRANSLATIONS[resolvedLang] : null;
             if (!relPath) {
                 this.log("ERROR", `Unsupported module language '${this.config.language}'. Falling back to MagicMirror language.`);
                 this.customTranslations = null;
@@ -297,29 +273,130 @@
             return String(this.config?.displayMode || "map").toLowerCase() === "chartonly";
         },
 
+        getActiveBaseLanguage: function() {
+            const raw = String(this.config?.language || "auto").toLowerCase().trim();
+            if (raw && raw !== "auto") {
+                return raw.includes("-") ? raw.split("-")[0] : raw;
+            }
+            if (this.t("DRY") === "Trocken") return "de";
+            if (this.t("DRY") === "Sec") return "fr";
+            if (this.t("DRY") === "Torrt") return "sv";
+            if (this.t("DRY") === "Tørt") return "no";
+            return "en";
+        },
+
         isGermanLanguage: function() {
-            const lang = String(this.config?.language || "auto").toLowerCase().trim();
-            if (lang === "de" || lang.startsWith("de-")) return true;
-            if (lang === "en" || lang.startsWith("en-")) return false;
-            return this.t("DRY") === "Trocken";
+            return this.getActiveBaseLanguage() === "de";
+        },
+
+        getAlertItems: function() {
+            if (!this.config.showAlerts || !this.activeAlert || typeof this.activeAlert !== "object") return [];
+            const rawList = Array.isArray(this.activeAlert.items) && this.activeAlert.items.length > 0
+                ? this.activeAlert.items
+                : [this.activeAlert];
+            return rawList.filter(item => item && typeof item === "object" && Boolean(this.formatSingleAlertLabel(item)));
+        },
+
+        formatSingleAlertLabel: function(item) {
+            if (!item || typeof item !== "object") return "";
+            const baseLang = this.getActiveBaseLanguage();
+            const byLang = item.eventByLang && typeof item.eventByLang === "object"
+                ? item.eventByLang
+                : null;
+            const langLookup = (baseLang === "nb" || baseLang === "nn") ? "no" : baseLang;
+            let text = (byLang && typeof byLang[langLookup] === "string" && byLang[langLookup]) || "";
+            if (!text) {
+                text = baseLang === "de"
+                    ? (item.eventDe || item.eventEn || "")
+                    : (item.eventEn || item.eventDe || "");
+            }
+            return typeof text === "string" ? text.trim() : "";
+        },
+
+        getActiveAlertEntry: function() {
+            const items = this.getAlertItems();
+            if (items.length === 0) return null;
+            const idx = ((this.alertCycleIndex || 0) % items.length + items.length) % items.length;
+            const current = items[idx];
+            const label = this.formatSingleAlertLabel(current);
+            if (!label) return null;
+            const rawSev = typeof current.severity === "string" ? current.severity.toLowerCase() : "minor";
+            const severity = ["minor", "moderate", "severe", "extreme"].includes(rawSev) ? rawSev : "minor";
+            return {
+                text: `⚠ ${label}`,
+                severity,
+                index: idx,
+                total: items.length
+            };
         },
 
         formatAlertBadgeText: function() {
-            if (!this.config.showAlerts || !this.activeAlert || typeof this.activeAlert !== "object") return "";
-            const text = this.isGermanLanguage()
-                ? (this.activeAlert.eventDe || this.activeAlert.eventEn || "")
-                : (this.activeAlert.eventEn || this.activeAlert.eventDe || "");
-            if (!text) return "";
-            const extra = Number(this.activeAlert.count) > 1 ? ` (+${Number(this.activeAlert.count) - 1})` : "";
-            return `⚠ ${text}${extra}`;
+            const entry = this.getActiveAlertEntry();
+            if (!entry) return "";
+            return entry.total > 1 ? `${entry.text} (${entry.index + 1}/${entry.total})` : entry.text;
+        },
+
+        populateAlertContent: function(container, entry) {
+            const nodes = [el("span", "rainradar-alert-text", entry.text)];
+            if (entry.total > 1) {
+                nodes.push(el("span", "rainradar-alert-counter", `${entry.index + 1}/${entry.total}`));
+            }
+            container.replaceChildren(...nodes);
         },
 
         buildAlertBadgeElement: function() {
-            const text = this.formatAlertBadgeText();
-            if (!text) return null;
-            const rawSev = typeof this.activeAlert?.severity === "string" ? this.activeAlert.severity.toLowerCase() : "minor";
-            const safeSev = ["minor", "moderate", "severe", "extreme"].includes(rawSev) ? rawSev : "minor";
-            return el("div", `rainradar-alert-badge alert-severity-${safeSev}`, text);
+            const entry = this.getActiveAlertEntry();
+            if (!entry) return null;
+            const badge = el("div", `rainradar-alert-badge alert-severity-${entry.severity}`);
+            this.populateAlertContent(badge, entry);
+            return badge;
+        },
+
+        updateDockedAlertBar: function() {
+            const bar = this.domRefs.alertBar;
+            if (!bar) return;
+            const entry = this.getActiveAlertEntry();
+            bar.classList.remove("alert-severity-minor", "alert-severity-moderate", "alert-severity-severe", "alert-severity-extreme");
+            if (!entry) {
+                bar.replaceChildren();
+                bar.style.display = "none";
+            } else {
+                bar.classList.add(`alert-severity-${entry.severity}`);
+                this.populateAlertContent(bar, entry);
+                bar.style.display = "flex";
+            }
+            this.updateCockpitVisibility();
+        },
+
+        stopAlertCycle: function() {
+            if (this.alertCycleTimer) {
+                clearInterval(this.alertCycleTimer);
+                this.alertCycleTimer = null;
+            }
+        },
+
+        startAlertCycle: function() {
+            this.stopAlertCycle();
+            if (!this.showRadar || this.isAnimationPaused()) return;
+            const items = this.getAlertItems();
+            if (items.length <= 1) return;
+            this.alertCycleTimer = setInterval(() => {
+                if (!this.showRadar || this.isAnimationPaused()) {
+                    this.stopAlertCycle();
+                    return;
+                }
+                const currentItems = this.getAlertItems();
+                if (currentItems.length <= 1) {
+                    this.stopAlertCycle();
+                    return;
+                }
+                this.alertCycleIndex = ((this.alertCycleIndex || 0) + 1) % currentItems.length;
+                if (this.isChartOnlyMode()) {
+                    this.updateChartOnlyHeader();
+                } else {
+                    this.updateDockedAlertBar();
+                }
+            }, ALERT_CYCLE_INTERVAL_MS);
         },
 
         getErrorTitleText: function() {
@@ -339,9 +416,17 @@
             const nodes = [];
             const meta = this.providerMeta;
             const radarName = meta?.attribution || "Radar";
-            const radarUrl = typeof meta?.attributionUrl === "string" && /^https:\/\//i.test(meta.attributionUrl.trim())
-                ? meta.attributionUrl.trim()
-                : null;
+            let radarUrl = null;
+            if (typeof meta?.attributionUrl === "string" && /^https:\/\//i.test(meta.attributionUrl.trim())) {
+                try {
+                    const parsed = new URL(meta.attributionUrl.trim());
+                    if (parsed.protocol === "https:" && !parsed.username && !parsed.password) {
+                        radarUrl = parsed.toString();
+                    }
+                } catch {
+                    radarUrl = null;
+                }
+            }
             const usesOpenMeteo = Boolean(meta?.usesOpenMeteo);
 
             const makeLink = (label, href, title = "") => {
@@ -386,41 +471,56 @@
             barEl.style.background = safe || "";
         },
 
-        refreshTranslatedLabels: function() {
-            if (!this.showRadar) {
-                if (this.radarError && this.config.showErrorStatus) {
-                    if (this.domRefs.errorTitle) {
-                        this.domRefs.errorTitle.textContent = this.getErrorTitleText();
-                    }
-                    if (this.domRefs.errorReason) {
-                        this.domRefs.errorReason.textContent = this.formatErrorReason(this.radarError);
-                    }
-                }
-                return;
-            }
-
-            if (this.domRefs.legendLight) {
-                this.domRefs.legendLight.textContent = this.t("LIGHT");
-            }
-            if (this.domRefs.legendHeavy) {
-                this.domRefs.legendHeavy.textContent = this.t("HEAVY");
-            }
-            if (this.domRefs.attribution) {
-                this.populateAttributionElement(this.domRefs.attribution, !this.isChartOnlyMode());
-            }
-
-            this.updateRainChart();
-            if (this.isChartOnlyMode()) {
-                this.updateChartOnlyHeader();
-                return;
-            }
+        syncMapTimeOverlay: function() {
             const frames = this.renderer ? this.renderer.radarFrames : [];
             if (frames.length > 0) {
                 const idx = Math.min(Math.round(this.animProgress), frames.length - 1);
                 this.updateTimeOverlay(frames[idx]);
-            } else if (this.domRefs.time) {
-                this.domRefs.time.textContent = this.getLoadingOrErrorText();
+            } else {
+                this.updateTimeOverlay(null);
             }
+        },
+
+        syncUiState: function({ refreshLabels = false, updateChart = true, updateAlerts = true, updateHeader = true } = {}) {
+            if (!this.showRadar) {
+                if (this.radarError && this.config.showErrorStatus) {
+                    if (this.domRefs.errorTitle) this.domRefs.errorTitle.textContent = this.getErrorTitleText();
+                    if (this.domRefs.errorReason) this.domRefs.errorReason.textContent = this.formatErrorReason(this.radarError);
+                }
+                return;
+            }
+
+            const isChartOnly = this.isChartOnlyMode();
+            const hasError = Boolean(this.radarError && this.config.showErrorStatus);
+            if (this.domRefs.wrapper) {
+                this.domRefs.wrapper.classList.toggle("has-error", hasError);
+                if (!isChartOnly) {
+                    this.domRefs.wrapper.classList.toggle("has-countdown", Boolean(this.config.showHeader !== false && this.config.showCountdown && this.rainSummary));
+                    this.domRefs.wrapper.classList.toggle("has-alert", Boolean(this.formatAlertBadgeText()));
+                }
+                if (this.providerMeta?.id) this.domRefs.wrapper.dataset.provider = this.providerMeta.id;
+            }
+
+            if (refreshLabels) {
+                if (this.domRefs.legendLight) this.domRefs.legendLight.textContent = this.t("LIGHT");
+                if (this.domRefs.legendHeavy) this.domRefs.legendHeavy.textContent = this.t("HEAVY");
+            }
+            this.applyLegendGradient();
+            if (this.domRefs.attribution) {
+                this.populateAttributionElement(this.domRefs.attribution, !isChartOnly);
+            }
+            if (updateChart) this.updateRainChart();
+
+            if (isChartOnly) {
+                if (updateHeader) this.updateChartOnlyHeader();
+            } else {
+                if (updateAlerts) this.updateDockedAlertBar();
+                if (updateHeader) this.syncMapTimeOverlay();
+            }
+        },
+
+        refreshTranslatedLabels: function() {
+            this.syncUiState({ refreshLabels: true });
         },
 
         isDebugLogging: function() {
@@ -476,7 +576,8 @@
             const msgLevel = hasOwn(LOG_LEVELS, level) ? LOG_LEVELS[level] : LOG_LEVELS.INFO;
 
             if (msgLevel <= configLevel) {
-                const prefix = `[${this.name}] `;
+                const loc = this.getLocationLabel();
+                const prefix = loc ? `[${this.name}] [${loc}] ` : `[${this.name}] `;
                 if (level === "ERROR") {
                     Log.error(prefix + message);
                 } else if (level === "DEBUG") {
@@ -498,6 +599,8 @@
             this.forecastHorizonMin = 120;
             this.currentPrecipType = null;
             this.activeAlert = null;
+            this.alertCycleIndex = 0;
+            this.alertCycleTimer = null;
             this.rainSummary = null;
             this.rainTimeline = [];
             this.sparklineBars = [];
@@ -527,19 +630,11 @@
             if (!this.boundVisibilityHandler && typeof document !== "undefined" && typeof document.addEventListener === "function") {
                 this.boundVisibilityHandler = () => {
                     if (document.hidden) {
-                        this.flushPerfStats("hidden");
                         this.debugClient("[PIR] Document hidden (visibilitychange) -> animationPaused=true.");
-                        this.clearDomCheckTimer();
-                        this.stopAnimation();
+                        this.pauseVisuals("hidden");
                     } else {
                         this.debugClient(`[PIR] Document visible (visibilitychange) -> screenOff=${this.isScreenOff}, suspended=${this.isSuspended}, animationPaused=${this.isAnimationPaused()}.`);
-                        if (this.showRadar && !this.isAnimationPaused()) {
-                            if (!this.basemapInitialized && !this.isMapAttached()) {
-                                this.waitForMapContainer();
-                            } else {
-                                this.applyRadarUpdate();
-                            }
-                        }
+                        this.resumeVisuals();
                     }
                 };
                 document.addEventListener("visibilitychange", this.boundVisibilityHandler);
@@ -548,7 +643,7 @@
             const effectiveFps = Math.round(parseConfigNumber(this.config.animationFps, DEFAULT_ANIMATION_FPS, 1, 30));
             this.log(
                 "INFO",
-                `Module version 0.1.0 started (provider=${this.config.provider}, mode=${this.isChartOnlyMode() ? "chartOnly" : "map"}, zoom=${this.config.zoomLevel}, darkMode=${this.config.darkMode !== false}, smoothAnimation=${this.config.smoothAnimation}, fps=${effectiveFps}, language=${this.config.language}).`
+                `Module version 1.0.0 started (provider=${this.config.provider}, mode=${this.isChartOnlyMode() ? "chartOnly" : "map"}, zoom=${this.config.zoomLevel}, darkMode=${this.config.darkMode !== false}, smoothAnimation=${this.config.smoothAnimation}, fps=${effectiveFps}, language=${this.config.language}).`
             );
             this.loadCustomTranslations();
             this.sendSocketNotification("CONFIG", Object.assign({}, this.config, {
@@ -559,6 +654,7 @@
         getDom: function() {
             const needsReinit = this.showRadar && this.basemapInitialized;
             if (needsReinit) {
+                this.clearDomCheckTimer();
                 this.stopAnimation();
                 if (this.resizeObserver) {
                     this.resizeObserver.disconnect();
@@ -587,9 +683,7 @@
             this.domRefs = { wrapper };
             this.lastTimelineColor = null;
             this.lastTimelineTransform = null;
-            this.sparklineBars = [];
-            this.activeSparklineIdx = -1;
-            this.lastSparklineFrameMins = null;
+            this.resetSparklineState();
 
             if (!this.showRadar) {
                 if (this.radarError && this.config.showErrorStatus) {
@@ -626,11 +720,13 @@
                 return wrapper;
             }
 
+            const showHeader = this.config.showHeader !== false;
             const hasChart = Boolean(this.config.showRainChart && this.rainTimeline.length > 0);
-            const hasCountdown = Boolean(this.config.showCountdown && this.rainSummary);
+            const hasCountdown = Boolean(showHeader && this.config.showCountdown && this.rainSummary);
             const hasAlert = Boolean(this.formatAlertBadgeText());
             const legendPos = this.getValidLegendPosition();
-            const hasTopLegend = Boolean(this.config.showLegend && legendPos === "top");
+            const hasInlineTopLegend = Boolean(showHeader && this.config.showLegend && legendPos === "top");
+            const hasStandaloneTopLegend = Boolean(!showHeader && this.config.showLegend && legendPos === "top");
             const hasDockedLegend = Boolean(this.config.showLegend && legendPos === "bottom");
 
             wrapper.classList.add(this.config.darkMode === false ? "rainradar-light" : "rainradar-dark");
@@ -639,18 +735,61 @@
             if (hasAlert) wrapper.classList.add("has-alert");
             if (this.radarError && this.config.showErrorStatus) wrapper.classList.add("has-error");
 
-            if (hasTopLegend) {
-                const topLegendBar = el("div", "rainradar-header-legend");
-                topLegendBar.appendChild(this.buildLegendElement(true));
-                wrapper.appendChild(topLegendBar);
-                this.domRefs.topLegendBar = topLegendBar;
+            // Dock severe weather alert strip at full module width above the cockpit so long warnings stay 100% readable
+            const alertBar = el("div", "rainradar-alert-bar");
+            wrapper.appendChild(alertBar);
+            this.domRefs.alertBar = alertBar;
+
+            if (showHeader) {
+                // Zero-Overlay Cockpit: location, tabular-nums timestamp, countdown, and optional inline top legend live cleanly above the map
+                const cockpitEl = el("div", "rainradar-cockpit rainradar-time");
+                const row1 = el("div", "rainradar-cockpit-row1");
+                const loc = this.getLocationLabel();
+                const locEl = loc ? el("span", "rainradar-location-label", loc) : null;
+                const timePill = el("span", "rainradar-time-pill");
+                if (locEl) row1.appendChild(locEl);
+                row1.appendChild(timePill);
+
+                const row2 = el("div", "rainradar-cockpit-row2");
+                const countdownEl = el("div", "rainradar-countdown");
+                const errorInlineEl = el("div", "rainradar-error-inline");
+                row2.appendChild(countdownEl);
+                row2.appendChild(errorInlineEl);
+                if (hasInlineTopLegend) {
+                    row2.appendChild(this.buildLegendElement("inline"));
+                }
+
+                cockpitEl.appendChild(row1);
+                cockpitEl.appendChild(row2);
+                wrapper.appendChild(cockpitEl);
+
+                Object.assign(this.domRefs, {
+                    time: cockpitEl,
+                    cockpitRow1: row1,
+                    cockpitRow2: row2,
+                    locationEl: locEl,
+                    timePill,
+                    countdown: countdownEl,
+                    errorInline: errorInlineEl,
+                    hasInlineTopLegend
+                });
+                this.updateDockedAlertBar();
+                this.syncMapTimeOverlay();
+            } else {
+                if (hasStandaloneTopLegend) {
+                    const topLegendBar = el("div", "rainradar-header-legend");
+                    topLegendBar.appendChild(this.buildLegendElement("docked"));
+                    wrapper.appendChild(topLegendBar);
+                    this.domRefs.topLegendBar = topLegendBar;
+                }
+                this.domRefs.time = null;
+                this.updateDockedAlertBar();
             }
 
             const mapStage = el("div", "rainradar-map-stage");
             const mapEl = el("div", "rainradar-map");
             const canvasEl = el("canvas", "rainradar-canvas");
-            const timeEl = el("div", "rainradar-time", this.getLoadingOrErrorText());
-            Object.assign(this.domRefs, { mapStage, map: mapEl, canvas: canvasEl, time: timeEl });
+            Object.assign(this.domRefs, { mapStage, map: mapEl, canvas: canvasEl });
 
             mapStage.appendChild(mapEl);
             mapStage.appendChild(canvasEl);
@@ -660,10 +799,6 @@
                 this.domRefs.searchRadius = radiusRingEl;
             }
             if (this.config.showTimeline) mapStage.appendChild(this.buildTimelineElement());
-            mapStage.appendChild(timeEl);
-            if (this.config.showLegend && !hasDockedLegend && !hasTopLegend) {
-                mapStage.appendChild(this.buildLegendElement(false));
-            }
 
             const rawMarker = this.config.markerSymbol;
             const hideMarker = rawMarker === null || rawMarker === false
@@ -684,11 +819,25 @@
             this.populateAttributionElement(attributionEl, true);
             mapStage.appendChild(attributionEl);
 
-            wrapper.appendChild(mapStage);
+            const hasSideLegend = Boolean(this.config.showLegend && !hasDockedLegend && !hasInlineTopLegend && !hasStandaloneTopLegend);
+            if (hasSideLegend) {
+                const stageRow = el("div", "rainradar-stage-row");
+                const sideLegendEl = this.buildLegendElement("vertical");
+                if (legendPos === "left") {
+                    stageRow.appendChild(sideLegendEl);
+                    stageRow.appendChild(mapStage);
+                } else {
+                    stageRow.appendChild(mapStage);
+                    stageRow.appendChild(sideLegendEl);
+                }
+                wrapper.appendChild(stageRow);
+            } else {
+                wrapper.appendChild(mapStage);
+            }
 
             const footerEl = el("div", "rainradar-footer");
             if (this.config.showRainChart) footerEl.appendChild(this.buildRainChartElement());
-            if (hasDockedLegend) footerEl.appendChild(this.buildLegendElement(true));
+            if (hasDockedLegend) footerEl.appendChild(this.buildLegendElement("docked"));
             footerEl.style.display = (hasChart || hasDockedLegend) ? "flex" : "none";
             wrapper.appendChild(footerEl);
             this.domRefs.footer = footerEl;
@@ -762,10 +911,11 @@
 
         getValidLegendPosition: function() {
             const validPositions = ["top", "bottom", "left", "right"];
-            return validPositions.includes(this.config.legendPosition) ? this.config.legendPosition : "bottom";
+            return validPositions.includes(this.config.legendPosition) ? this.config.legendPosition : "top";
         },
 
-        buildLegendElement: function(docked) {
+        buildLegendElement: function(variant = "docked") {
+            const mode = variant === true ? "docked" : (variant === false ? "vertical" : variant);
             const lightText = this.t("LIGHT");
             const heavyText = this.t("HEAVY");
             const barEl = el("div", "legend-bar");
@@ -773,7 +923,14 @@
             let legendEl;
             let lightLabel;
             let heavyLabel;
-            if (docked) {
+            if (mode === "inline") {
+                legendEl = el("div", "rainradar-custom-legend legend-docked legend-inline");
+                lightLabel = el("span", "legend-docked-label", lightText);
+                heavyLabel = el("span", "legend-docked-label", heavyText);
+                legendEl.appendChild(lightLabel);
+                legendEl.appendChild(barEl);
+                legendEl.appendChild(heavyLabel);
+            } else if (mode === "docked") {
                 legendEl = el("div", "rainradar-custom-legend legend-docked");
                 lightLabel = el("span", "legend-docked-label", lightText);
                 heavyLabel = el("span", "legend-docked-label", heavyText);
@@ -841,9 +998,7 @@
         populateRainChart: function(container) {
             if (!container) return;
 
-            this.sparklineBars = [];
-            this.activeSparklineIdx = -1;
-            this.lastSparklineFrameMins = null;
+            this.resetSparklineState();
 
             if (!this.rainTimeline || this.rainTimeline.length === 0) {
                 container.style.display = "none";
@@ -878,7 +1033,6 @@
             }
 
             const barsEl = el("div", "sparkline-bars");
-            const cursorTrackEl = this.isChartOnlyMode() ? null : el("div", "sparkline-cursor-track");
 
             for (const point of points) {
                 const bar = el("div", "sparkline-bar");
@@ -894,14 +1048,7 @@
                     bar.classList.add("sparkline-bar-dry");
                 }
                 barsEl.appendChild(bar);
-
-                let cursorEl = null;
-                if (cursorTrackEl) {
-                    cursorEl = el("div", "sparkline-cursor-cell");
-                    cursorTrackEl.appendChild(cursorEl);
-                }
-
-                this.sparklineBars.push({ el: bar, cursorEl, mins: Number(point.mins) || 0, isWet });
+                this.sparklineBars.push({ el: bar, mins: Number(point.mins) || 0, isWet });
             }
 
             const horizonMin = Math.max(30, Math.min(120, Math.round(Number(this.forecastHorizonMin) || 120)));
@@ -911,11 +1058,7 @@
             axisEl.appendChild(el("span", null, this.formatAxisTick(midMin)));
             axisEl.appendChild(el("span", null, this.formatAxisTick(horizonMin)));
 
-            if (cursorTrackEl) {
-                container.replaceChildren(barsEl, cursorTrackEl, axisEl);
-            } else {
-                container.replaceChildren(barsEl, axisEl);
-            }
+            container.replaceChildren(barsEl, axisEl);
         },
 
         updateSparklineCursor: function(frameMins) {
@@ -932,27 +1075,23 @@
                         nextIdx = i;
                     }
                 }
-                // Tolerate 15-min Open-Meteo slot spacing
-                if (bestDiff > 8) nextIdx = -1;
+                // Derive tolerance from actual sparkline bar spacing (10m, 15m, 20m, 30m, or 60m hourly fallback)
+                const slotSpacing = this.sparklineBars.length >= 2
+                    ? Math.abs(this.sparklineBars[1].mins - this.sparklineBars[0].mins)
+                    : 15;
+                const maxDiff = Math.max(8, Math.ceil((slotSpacing || 15) / 2) + 1);
+                if (bestDiff > maxDiff) nextIdx = -1;
             }
             if (nextIdx === this.activeSparklineIdx) return;
             if (this.activeSparklineIdx >= 0 && this.sparklineBars[this.activeSparklineIdx]) {
                 const prev = this.sparklineBars[this.activeSparklineIdx];
-                prev.el.classList.remove("sparkline-bar-active");
-                if (prev.cursorEl) {
-                    prev.cursorEl.classList.remove("sparkline-cursor-active", "sparkline-cursor-now");
-                }
+                prev.el.classList.remove("sparkline-bar-active", "sparkline-bar-now");
             }
             if (nextIdx >= 0 && this.sparklineBars[nextIdx]) {
                 const next = this.sparklineBars[nextIdx];
-                if (next.isWet) {
-                    next.el.classList.add("sparkline-bar-active");
-                }
-                if (next.cursorEl) {
-                    next.cursorEl.classList.add("sparkline-cursor-active");
-                    if (next.mins === 0) {
-                        next.cursorEl.classList.add("sparkline-cursor-now");
-                    }
+                next.el.classList.add("sparkline-bar-active");
+                if (next.mins === 0) {
+                    next.el.classList.add("sparkline-bar-now");
                 }
             }
             this.activeSparklineIdx = nextIdx;
@@ -964,6 +1103,11 @@
 
             if (this.domRefs.sparkline) {
                 this.populateRainChart(this.domRefs.sparkline);
+                const frames = this.renderer ? this.renderer.radarFrames : [];
+                if (frames.length > 0) {
+                    const idx = Math.min(Math.max(0, Math.round(this.animProgress)), frames.length - 1);
+                    if (frames[idx]) this.updateSparklineCursor(frames[idx].mins);
+                }
             }
             if (this.domRefs.footer) {
                 this.domRefs.footer.style.display = (hasChart || hasDockedLegend) ? "flex" : "none";
@@ -1038,18 +1182,24 @@
             }
         },
 
+        resetSparklineState: function() {
+            this.sparklineBars = [];
+            this.activeSparklineIdx = -1;
+            this.lastSparklineFrameMins = null;
+        },
+
         resetVisibleRadarState: function() {
             this.showRadar = false;
             this.currentPrecipType = null;
             this.activeAlert = null;
+            this.alertCycleIndex = 0;
             this.rainSummary = null;
             this.rainTimeline = [];
-            this.sparklineBars = [];
-            this.activeSparklineIdx = -1;
-            this.lastSparklineFrameMins = null;
+            this.resetSparklineState();
             this.pendingRadarPayload = null;
             this.clearDomCheckTimer();
             this.stopAnimation();
+            this.stopAlertCycle();
             this.destroyMap();
         },
 
@@ -1058,40 +1208,53 @@
             return Boolean(mapEl && (typeof mapEl.isConnected === "boolean" ? mapEl.isConnected : true));
         },
 
+        hasVisibleMapLayout: function() {
+            if (!this.isMapAttached()) return false;
+            const mapEl = this.domRefs.map;
+            return Number(mapEl.clientWidth) > 0 && Number(mapEl.clientHeight) > 0;
+        },
+
+        notifyVisibilityState: function() {
+            if (typeof this.sendSocketNotification !== "function") return;
+            this.sendSocketNotification("VISIBILITY_STATE", {
+                instanceId: this.getInstanceId(),
+                suspended: Boolean(this.isSuspended),
+                screenOff: Boolean(this.isScreenOff)
+            });
+        },
+
         socketNotificationReceived: function(notification, payload) {
             if (!payload || typeof payload !== "object") return;
             if (payload.instanceId && payload.instanceId !== this.getInstanceId()) return;
 
             if (notification === "RADAR_ERROR") {
-                if (!this.config.showErrorStatus) return;
-
                 const nextError = {
                     code: typeof payload.code === "string" ? payload.code : "UNKNOWN",
                     status: Number.isInteger(payload.status) ? payload.status : null,
                     isStale: Boolean(payload.isStale)
                 };
-                this.radarError = nextError;
                 this.log("DEBUG", `Received RADAR_ERROR (code=${nextError.code}, status=${nextError.status ?? "n/a"}, stale=${nextError.isStale}).`);
 
+                const mustHideStale = this.showRadar
+                    && ((!this.config.alwaysVisible && nextError.isStale) || nextError.code === "OUT_OF_COVERAGE");
+
+                if (!this.config.showErrorStatus) {
+                    if (mustHideStale) {
+                        this.radarError = null;
+                        this.resetVisibleRadarState();
+                        this.updateDom(300);
+                    }
+                    return;
+                }
+
+                this.radarError = nextError;
+
                 if (this.showRadar) {
-                    if ((!this.config.alwaysVisible && nextError.isStale) || nextError.code === "OUT_OF_COVERAGE") {
+                    if (mustHideStale) {
                         this.resetVisibleRadarState();
                         this.updateDom(300);
                     } else {
-                        if (this.domRefs.wrapper) {
-                            this.domRefs.wrapper.classList.add("has-error");
-                        }
-                        if (this.isChartOnlyMode()) {
-                            this.updateChartOnlyHeader();
-                        } else {
-                            const frames = this.renderer ? this.renderer.radarFrames : [];
-                            if (frames.length > 0) {
-                                const idx = Math.min(Math.round(this.animProgress), frames.length - 1);
-                                this.updateTimeOverlay(frames[idx]);
-                            } else if (this.domRefs.time) {
-                                this.domRefs.time.textContent = `⚠ ${this.t("ERROR_NO_DATA")} · ${this.formatErrorReason(nextError)}`;
-                            }
-                        }
+                        this.syncUiState({ updateChart: false, updateAlerts: false });
                     }
                 } else if (this.domRefs.errorReason) {
                     this.domRefs.errorReason.textContent = this.formatErrorReason(nextError);
@@ -1119,6 +1282,9 @@
                 this.activeAlert = payload.activeAlert && typeof payload.activeAlert === "object" && !Array.isArray(payload.activeAlert)
                     ? payload.activeAlert
                     : null;
+                if (this.alertCycleIndex >= this.getAlertItems().length) {
+                    this.alertCycleIndex = 0;
+                }
                 this.rainSummary = payload.rainSummary && typeof payload.rainSummary === "object" && !Array.isArray(payload.rainSummary)
                     ? payload.rainSummary
                     : null;
@@ -1138,40 +1304,18 @@
                     this.pendingRadarPayload = payload.radarPayload;
                 }
 
-                if (this.isChartOnlyMode()) {
-                    if (wasHidden) {
-                        this.updateDom(0);
-                    } else {
-                        if (this.domRefs.wrapper) {
-                            this.domRefs.wrapper.classList.remove("has-error");
-                            if (this.providerMeta?.id) this.domRefs.wrapper.dataset.provider = this.providerMeta.id;
-                        }
-                        this.updateChartOnlyHeader();
-                        this.updateRainChart();
-                        this.applyLegendGradient();
-                        if (this.domRefs.attribution) {
-                            this.populateAttributionElement(this.domRefs.attribution, false);
-                        }
-                    }
-                    return;
-                }
-
                 if (wasHidden) {
                     this.updateDom(0);
-                    if (!this.isAnimationPaused()) this.waitForMapContainer();
+                    this.startAlertCycle();
+                    if (!this.isChartOnlyMode() && !this.isAnimationPaused()) {
+                        this.waitForMapContainer();
+                    }
                 } else {
-                    if (this.domRefs.wrapper) {
-                        this.domRefs.wrapper.classList.toggle("has-countdown", Boolean(this.config.showCountdown && this.rainSummary));
-                        this.domRefs.wrapper.classList.toggle("has-alert", Boolean(this.formatAlertBadgeText()));
-                        this.domRefs.wrapper.classList.remove("has-error");
-                        if (this.providerMeta?.id) this.domRefs.wrapper.dataset.provider = this.providerMeta.id;
+                    this.syncUiState({ updateHeader: true });
+                    this.startAlertCycle();
+                    if (!this.isChartOnlyMode() && !this.isAnimationPaused()) {
+                        this.applyRadarUpdate();
                     }
-                    this.applyLegendGradient();
-                    if (this.domRefs.attribution) {
-                        this.populateAttributionElement(this.domRefs.attribution, true);
-                    }
-                    this.updateRainChart();
-                    if (!this.isAnimationPaused()) this.applyRadarUpdate();
                 }
             } else {
                 if (!this.showRadar && !wasShowingError) return;
@@ -1201,6 +1345,24 @@
             return this.renderer;
         },
 
+        refreshMapSizeIfChanged: function(rerenderFrame = false) {
+            const lib = globalThis.MMMUniversalRainRadar;
+            const mapEl = this.domRefs.map;
+            if (!lib || !mapEl) return false;
+            const w = mapEl.clientWidth;
+            const h = mapEl.clientHeight;
+            if (w <= 0 || h <= 0 || (w === this.lastMapWidth && h === this.lastMapHeight)) return false;
+            this.lastMapWidth = w;
+            this.lastMapHeight = h;
+            this.log("DEBUG", `Map container resized (${w}x${h}). Refreshing OSM tiles and radar canvas.`);
+            lib.renderOsmBasemap(mapEl, this.config);
+            if (this.renderer && this.domRefs.canvas) {
+                this.renderer.onResize(this.domRefs.canvas, mapEl);
+                if (rerenderFrame) this.renderFrameAt(this.animProgress);
+            }
+            return true;
+        },
+
         initBasemapAndObserver: function() {
             const lib = globalThis.MMMUniversalRainRadar;
             const mapContainer = this.domRefs.map;
@@ -1227,18 +1389,8 @@
                 }
                 if (!this.resizeObserver) {
                     this.resizeObserver = new ResizeObserver(() => {
-                        if (!this.showRadar || this.isAnimationPaused() || !this.domRefs.map) return;
-                        const w = this.domRefs.map.clientWidth;
-                        const h = this.domRefs.map.clientHeight;
-                        if (w <= 0 || h <= 0 || (w === this.lastMapWidth && h === this.lastMapHeight)) return;
-                        this.lastMapWidth = w;
-                        this.lastMapHeight = h;
-                        this.log("DEBUG", `Map container resized (${w}x${h}). Refreshing OSM tiles and radar canvas.`);
-                        lib.renderOsmBasemap(this.domRefs.map, this.config);
-                        if (this.renderer && this.domRefs.canvas) {
-                            this.renderer.onResize(this.domRefs.canvas, this.domRefs.map);
-                            this.renderFrameAt(this.animProgress);
-                        }
+                        if (!this.showRadar || this.isAnimationPaused()) return;
+                        this.refreshMapSizeIfChanged(true);
                     });
                     this.resizeObserver.observe(mapContainer);
                     this.observedMapEl = mapContainer;
@@ -1258,27 +1410,16 @@
                 return;
             }
 
-            let didRefreshLayout = false;
+            let didRefreshLayout;
             if (!this.basemapInitialized) {
-                if (!this.isMapAttached()) {
-                    this.log("DEBUG", "Map container not in DOM yet. Waiting for DOM attachment.");
+                if (!this.hasVisibleMapLayout()) {
+                    this.log("DEBUG", "Map container not laid out in DOM yet. Waiting for visible container dimensions.");
                     if (!this.domCheckTimer) this.waitForMapContainer();
                     return;
                 }
                 didRefreshLayout = this.initBasemapAndObserver();
-            } else if (this.domRefs.map) {
-                const w = this.domRefs.map.clientWidth;
-                const h = this.domRefs.map.clientHeight;
-                if (w > 0 && h > 0 && (w !== this.lastMapWidth || h !== this.lastMapHeight)) {
-                    this.lastMapWidth = w;
-                    this.lastMapHeight = h;
-                    this.log("DEBUG", `Map container size changed (${w}x${h}). Refreshing OSM tiles and radar canvas.`);
-                    lib.renderOsmBasemap(this.domRefs.map, this.config);
-                    if (this.renderer && this.domRefs.canvas) {
-                        this.renderer.onResize(this.domRefs.canvas, this.domRefs.map);
-                    }
-                    didRefreshLayout = true;
-                }
+            } else {
+                didRefreshLayout = this.refreshMapSizeIfChanged(false);
             }
 
             if (this.pendingRadarPayload) {
@@ -1303,18 +1444,16 @@
             const frames = this.renderer ? this.renderer.radarFrames : [];
             if (frames.length > 0) {
                 if (didRefreshLayout && this.domRefs.canvas) {
-                    this.renderer.onResize(this.domRefs.canvas, this.domRefs.map);
                     this.lastDisplayedFrameIdx = -1;
                     this.renderFrameAt(this.animProgress);
                 }
                 if (!this.animationTimer) {
                     this.startAnimation(false);
                 } else {
-                    const idx = Math.min(Math.round(this.animProgress), frames.length - 1);
-                    this.updateTimeOverlay(frames[idx]);
+                    this.syncMapTimeOverlay();
                 }
-            } else if (this.domRefs.time) {
-                this.domRefs.time.textContent = this.getLoadingOrErrorText();
+            } else {
+                this.syncMapTimeOverlay();
             }
         },
 
@@ -1329,16 +1468,21 @@
                     return;
                 }
 
-                if (this.isMapAttached()) {
+                if (this.hasVisibleMapLayout()) {
                     this.clearDomCheckTimer();
-                    this.updateRainChart();
                     this.applyRadarUpdate();
                     return;
                 }
 
                 if (++retries > DOM_CHECK_MAX_RETRIES) {
                     this.clearDomCheckTimer();
-                    this.log("ERROR", "Timed out waiting for map container in DOM.");
+                    if (this.isMapAttached()) {
+                        this.log("DEBUG", "Map container attached with 0x0 layout after wait; initializing with configured fallback dimensions.");
+                        this.initBasemapAndObserver();
+                        this.applyRadarUpdate();
+                    } else {
+                        this.log("ERROR", "Timed out waiting for map container in DOM.");
+                    }
                 }
             }, DOM_CHECK_INTERVAL_MS);
         },
@@ -1355,55 +1499,56 @@
             return Boolean(this.isSuspended || this.isScreenOff || docHidden);
         },
 
+        pauseVisuals: function(reason) {
+            this.flushPerfStats(reason);
+            this.clearDomCheckTimer();
+            this.stopAnimation();
+            this.stopAlertCycle();
+        },
+
+        resumeVisuals: function() {
+            if (!this.showRadar || this.isAnimationPaused()) return;
+            this.startAlertCycle();
+            if (!this.basemapInitialized && !this.hasVisibleMapLayout()) {
+                this.waitForMapContainer();
+            } else {
+                this.applyRadarUpdate();
+            }
+        },
+
         setScreenOff: function(off) {
             const nextOff = Boolean(off);
             if (nextOff === this.isScreenOff) return;
             this.isScreenOff = nextOff;
+            this.notifyVisibilityState();
             if (nextOff) {
-                this.flushPerfStats("screen-off");
-                this.debugClient("[PIR] Screen turned off -> pausing radar animation (0% GPU).");
-                this.clearDomCheckTimer();
-                this.stopAnimation();
+                this.debugClient("[PIR] Screen turned off -> pausing radar animation (0% GPU) and deferring background polls.");
+                this.pauseVisuals("screen-off");
             } else {
                 this.debugClient(`[PIR] Screen turned on -> resuming radar animation (showRadar=${this.showRadar}, paused=${this.isAnimationPaused()}).`);
-                if (!this.showRadar || this.isAnimationPaused()) return;
-                if (!this.basemapInitialized && !this.isMapAttached()) {
-                    this.waitForMapContainer();
-                } else {
-                    this.applyRadarUpdate();
-                }
+                this.resumeVisuals();
             }
         },
 
         notificationReceived: function(notification, payload) {
             const prevScreenOff = this.isScreenOff;
-            let handled = false;
-            if (notification === "USER_PRESENCE") {
-                if (payload === false || payload === 0 || payload === "false") {
-                    handled = true;
-                    this.setScreenOff(true);
-                } else if (payload === true || payload === 1 || payload === "true") {
-                    handled = true;
-                    this.setScreenOff(false);
-                }
-            } else if (notification === "SCREEN_OFF" || notification === "MONITOR_OFF") {
-                handled = true;
-                this.setScreenOff(true);
+            let nextOff = null;
+            if (notification === "SCREEN_OFF" || notification === "MONITOR_OFF") {
+                nextOff = true;
             } else if (notification === "SCREEN_ON" || notification === "MONITOR_ON") {
-                handled = true;
-                this.setScreenOff(false);
+                nextOff = false;
+            } else if (notification === "USER_PRESENCE") {
+                if (payload === false || payload === 0 || payload === "false") nextOff = true;
+                else if (payload === true || payload === 1 || payload === "true") nextOff = false;
             } else if (notification === "MONITOR_STATUS") {
-                if (payload === false || payload === "OFF" || payload === "off") {
-                    handled = true;
-                    this.setScreenOff(true);
-                } else if (payload === true || payload === "ON" || payload === "on") {
-                    handled = true;
-                    this.setScreenOff(false);
-                }
+                if (payload === false || payload === "OFF" || payload === "off") nextOff = true;
+                else if (payload === true || payload === "ON" || payload === "on") nextOff = false;
             }
 
-            const stateChanged = this.isScreenOff !== prevScreenOff;
-            if (this.isDebugLogging() && (!handled || stateChanged) && typeof notification === "string" && POWER_NOTIFICATION_RE.test(notification)) {
+            const handled = nextOff !== null;
+            if (handled) this.setScreenOff(nextOff);
+
+            if (this.isDebugLogging() && (!handled || this.isScreenOff !== prevScreenOff) && typeof notification === "string" && POWER_NOTIFICATION_RE.test(notification)) {
                 this.debugClient(
                     `[PIR] Notification ${notification} -> handled=${handled}, screenOff=${this.isScreenOff}, paused=${this.isAnimationPaused()}.`
                 );
@@ -1411,22 +1556,26 @@
         },
 
         suspend: function() {
+            if (this.isSuspended) return;
             this.isSuspended = true;
-            this.flushPerfStats("suspend");
-            this.debugClient("[PIR] Module suspended -> stopping radar animation.");
-            this.clearDomCheckTimer();
-            this.stopAnimation();
+            this.notifyVisibilityState();
+            this.log(
+                "DEBUG",
+                `[Lifecycle] Module suspended (page hidden) -> pausing animation (0% GPU) (showRadar=${this.showRadar}).`
+            );
+            this.pauseVisuals("suspend");
         },
 
         resume: function() {
+            if (!this.isSuspended) return;
             this.isSuspended = false;
-            this.debugClient(`[PIR] Module resumed (showRadar=${this.showRadar}, paused=${this.isAnimationPaused()}).`);
-            if (!this.showRadar || this.isAnimationPaused()) return;
-            if (!this.basemapInitialized && !this.isMapAttached()) {
-                this.waitForMapContainer();
-            } else {
-                this.applyRadarUpdate();
-            }
+            this.notifyVisibilityState();
+            const frameCount = this.renderer ? this.renderer.radarFrames.length : 0;
+            this.log(
+                "DEBUG",
+                `[Lifecycle] Module resumed (page visible) -> showRadar=${this.showRadar}, pendingPayload=${Boolean(this.pendingRadarPayload)}, cachedFrames=${frameCount}, paused=${this.isAnimationPaused()}.`
+            );
+            this.resumeVisuals();
         },
 
         stopAnimation: function() {
@@ -1455,9 +1604,7 @@
             this.lastDisplayedFrameIdx = -1;
             this.lastTimelineColor = null;
             this.lastTimelineTransform = null;
-            this.sparklineBars = [];
-            this.activeSparklineIdx = -1;
-            this.lastSparklineFrameMins = null;
+            this.resetSparklineState();
         },
 
         getExpectedPrecipText: function() {
@@ -1495,48 +1642,92 @@
             return this.t("COUNTDOWN_UPCOMING", { precip, minutes: safeStartsIn, duration });
         },
 
+        updateCockpitVisibility: function() {
+            const cockpit = this.domRefs.time;
+            if (!cockpit || !this.domRefs.cockpitRow1) return;
+            const row1 = this.domRefs.cockpitRow1;
+            const row2 = this.domRefs.cockpitRow2;
+            const hasLoc = Boolean(this.domRefs.locationEl);
+            const hasTime = Boolean(this.domRefs.timePill && this.domRefs.timePill.style.display !== "none");
+            const showRow1 = hasLoc || hasTime;
+            row1.style.display = showRow1 ? "flex" : "none";
+
+            const hasCd = Boolean(this.domRefs.countdown && this.domRefs.countdown.style.display !== "none");
+            const hasErr = Boolean(this.domRefs.errorInline && this.domRefs.errorInline.style.display !== "none");
+            const hasInlineLeg = Boolean(this.domRefs.hasInlineTopLegend);
+            const showRow2 = hasCd || hasErr || hasInlineLeg;
+            if (row2) row2.style.display = showRow2 ? "flex" : "none";
+
+            cockpit.style.display = (showRow1 || showRow2) ? "flex" : "none";
+        },
+
         updateTimeOverlay: function(item) {
-            const timeEl = this.domRefs.time;
-            if (!timeEl || !item) return;
+            const cockpit = this.domRefs.time;
+            if (!cockpit || this.config.showHeader === false) return;
 
-            const countdownText = this.formatCountdownText();
-            const expectedText = countdownText ? "" : this.getExpectedPrecipText();
-            let tag;
-            let tagColor;
+            const timePill = this.domRefs.timePill;
+            const countdownEl = this.domRefs.countdown;
+            const errorInlineEl = this.domRefs.errorInline;
 
-            if (item.mins < 0) {
-                tag = this.t("PAST");
-                tagColor = "#aaaaaa";
-            } else if (item.mins === 0) {
-                tag = this.t("NOW") + expectedText;
-                tagColor = "#ffff00";
-            } else {
-                tag = this.t("FORECAST") + expectedText;
-                tagColor = "#00ff00";
+            if (timePill) {
+                if (this.config.showTimestamp === false) {
+                    timePill.replaceChildren();
+                    timePill.style.display = "none";
+                } else if (!item) {
+                    timePill.style.display = "inline-flex";
+                    timePill.replaceChildren(el("span", "rainradar-time-loading", this.getLoadingOrErrorText()));
+                } else {
+                    const isDark = this.config.darkMode !== false;
+                    let dotColor;
+                    let offsetText;
+                    if (item.mins < 0) {
+                        dotColor = isDark ? "#9ca3af" : "#64748b";
+                        offsetText = `${item.mins}m`;
+                    } else if (item.mins === 0) {
+                        dotColor = isDark ? "#facc15" : "#ca8a04";
+                        offsetText = this.t("NOW");
+                    } else {
+                        dotColor = isDark ? "#00ff55" : "#16a34a";
+                        offsetText = `+${item.mins}m`;
+                    }
+
+                    const hasValidTime = item.time instanceof Date && Number.isFinite(item.time.getTime());
+                    const hours = hasValidTime ? String(item.time.getHours()).padStart(2, "0") : "--";
+                    const minutes = hasValidTime ? String(item.time.getMinutes()).padStart(2, "0") : "--";
+
+                    const dot = el("span", "rainradar-status-dot");
+                    dot.style.backgroundColor = dotColor;
+                    const offsetSpan = el("span", "rainradar-time-offset", offsetText);
+                    offsetSpan.style.color = dotColor;
+                    const clockSpan = el("span", "rainradar-time-clock", `${hours}:${minutes}`);
+
+                    timePill.style.display = "inline-flex";
+                    timePill.replaceChildren(dot, offsetSpan, clockSpan);
+                }
             }
 
-            const minDisplay = item.mins > 0 ? `+${item.mins}` : String(item.mins);
-            const hours = String(item.time.getHours()).padStart(2, "0");
-            const minutes = String(item.time.getMinutes()).padStart(2, "0");
-
-            const frameRow = el("div", "rainradar-time-row");
-            const loc = this.getLocationLabel();
-            if (loc) {
-                frameRow.appendChild(el("span", "rainradar-location-label", `${loc} · `));
+            if (countdownEl) {
+                const countdownText = this.formatCountdownText();
+                if (countdownText) {
+                    countdownEl.textContent = countdownText;
+                    countdownEl.style.display = "";
+                } else {
+                    countdownEl.textContent = "";
+                    countdownEl.style.display = "none";
+                }
             }
-            const tagSpan = el("span", "rainradar-tag", tag);
-            tagSpan.style.color = tagColor;
-            frameRow.appendChild(tagSpan);
-            frameRow.appendChild(document.createTextNode(` ${minDisplay} ${this.t("MIN")} (${hours}:${minutes})`));
 
-            const rows = [frameRow];
-            if (countdownText) rows.push(el("div", "rainradar-countdown", countdownText));
-            const alertEl = this.buildAlertBadgeElement();
-            if (alertEl) rows.push(alertEl);
-            if (this.radarError && this.config.showErrorStatus) {
-                rows.push(el("div", "rainradar-error-inline", `⚠ ${this.t("ERROR_STALE")} · ${this.formatErrorReason(this.radarError)}`));
+            if (errorInlineEl) {
+                if (this.radarError && this.config.showErrorStatus) {
+                    errorInlineEl.textContent = `⚠ ${this.t("ERROR_STALE")} · ${this.formatErrorReason(this.radarError)}`;
+                    errorInlineEl.style.display = "";
+                } else {
+                    errorInlineEl.textContent = "";
+                    errorInlineEl.style.display = "none";
+                }
             }
-            timeEl.replaceChildren(...rows);
+
+            this.updateCockpitVisibility();
         },
 
         renderFrameAt: function(progressFloat) {
@@ -1574,12 +1765,16 @@
             }
         },
 
+        canAnimateFrames: function() {
+            return Boolean(this.renderer && this.renderer.radarFrames.length > 0 && !this.isAnimationPaused() && this.showRadar);
+        },
+
         scheduleNextFrame: function(lastRenderCostMs = 0) {
-            const frames = this.renderer ? this.renderer.radarFrames : [];
-            if (frames.length === 0 || this.isAnimationPaused() || !this.showRadar) {
+            if (!this.canAnimateFrames()) {
                 this.animationTimer = null;
                 return;
             }
+            const frames = this.renderer.radarFrames;
 
             const maxIdx = frames.length - 1;
             if (maxIdx === 0) {
@@ -1599,9 +1794,7 @@
 
                 this.animationTimer = setTimeout(() => {
                     this.animationTimer = null;
-                    if (!this.renderer || this.renderer.radarFrames.length === 0 || this.isAnimationPaused() || !this.showRadar) {
-                        return;
-                    }
+                    if (!this.canAnimateFrames()) return;
                     this.animProgress = isLast ? 0 : Math.min(maxIdx, curIdx + 1);
                     this.renderFrameAt(this.animProgress);
                     this.scheduleNextFrame();
@@ -1612,9 +1805,7 @@
             if (this.animProgress >= maxIdx) {
                 this.animationTimer = setTimeout(() => {
                     this.animationTimer = null;
-                    if (!this.renderer || this.renderer.radarFrames.length === 0 || this.isAnimationPaused() || !this.showRadar) {
-                        return;
-                    }
+                    if (!this.canAnimateFrames()) return;
                     this.animProgress = 0;
                     this.pausedNowThisLoop = false;
                     this.lastTickMs = getMonotonicMs();
@@ -1629,9 +1820,7 @@
                 this.pausedNowThisLoop = true;
                 this.animationTimer = setTimeout(() => {
                     this.animationTimer = null;
-                    if (!this.renderer || this.renderer.radarFrames.length === 0 || this.isAnimationPaused() || !this.showRadar) {
-                        return;
-                    }
+                    if (!this.canAnimateFrames()) return;
                     this.lastTickMs = getMonotonicMs();
                     this.scheduleNextFrame();
                 }, nowDelay);
@@ -1655,9 +1844,7 @@
             const scheduleTick = (delayMs) => {
                 this.animationTimer = setTimeout(() => {
                     this.animationTimer = null;
-                    if (!this.renderer || this.renderer.radarFrames.length === 0 || this.isAnimationPaused() || !this.showRadar) {
-                        return;
-                    }
+                    if (!this.canAnimateFrames()) return;
                     const now = getMonotonicMs();
                     const elapsed = now - this.lastTickMs;
                     if (elapsed < 0) {
@@ -1679,9 +1866,7 @@
                         this.renderFrameAt(nowIdx);
                         this.animationTimer = setTimeout(() => {
                             this.animationTimer = null;
-                            if (!this.renderer || this.renderer.radarFrames.length === 0 || this.isAnimationPaused() || !this.showRadar) {
-                                return;
-                            }
+                            if (!this.canAnimateFrames()) return;
                             this.lastTickMs = getMonotonicMs();
                             this.scheduleNextFrame();
                         }, nowDelay);
@@ -1701,10 +1886,9 @@
 
         startAnimation: function(resetToFirst = true) {
             this.stopAnimation();
-            const frames = this.renderer ? this.renderer.radarFrames : [];
-            if (frames.length === 0 || this.isAnimationPaused() || !this.showRadar) return;
+            if (!this.canAnimateFrames()) return;
 
-            const maxIdx = frames.length - 1;
+            const maxIdx = this.renderer.radarFrames.length - 1;
             this.animProgress = resetToFirst ? 0 : Math.max(0, Math.min(this.animProgress, maxIdx));
             if (resetToFirst) this.pausedNowThisLoop = false;
             this.lastTickMs = getMonotonicMs();

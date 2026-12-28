@@ -4,6 +4,7 @@
     const DEFAULT_MAP_TILE_URL = "https://tile.openstreetmap.de/{z}/{x}/{y}.png";
     const MAX_CANVAS_DIM = 180;
     const MAX_IMAGE_CANVAS_DIM = 220;
+    const OVERSCAN_PAD = 14;
     const MOTION_GRID_DIM = 48;
     const MAX_CSS_DIM = 4096;
     const MAX_TILES = 100;
@@ -41,6 +42,30 @@
         { r: 0, g: 85, b: 255, mmh: 9.00 },
         { r: 122, g: 0, b: 135, mmh: 22.0 }
     ];
+
+    // Official IEM N0Q / HRRR shared 0.5-dBZ RGB color table anchors (clutter < 5 dBZ -> 0; 5..75 dBZ -> Marshall-Palmer mm/h)
+    const IEM_N0Q_PALETTE = [
+        ...[
+            [0, 0, 0], [133, 113, 143], [138, 123, 133], [143, 133, 124],
+            [155, 151, 91], [176, 175, 126], [199, 202, 166], [192, 196, 180],
+            [164, 171, 180], [144, 152, 180], [108, 125, 170]
+        ].map(([r, g, b]) => ({ r, g, b, mmh: 0 })),
+        ...[
+            [103, 121, 169, 5], [87, 109, 164, 7], [67, 94, 159, 9], [72, 111, 170, 11],
+            [81, 139, 187, 13], [94, 173, 207, 15], [103, 201, 224, 17], [89, 214, 179, 19],
+            [60, 214, 109, 21], [16, 205, 23, 23], [15, 183, 20, 25], [13, 166, 18, 27],
+            [12, 149, 16, 29], [10, 128, 14, 31], [9, 111, 12, 33], [9, 94, 9, 35],
+            [111, 146, 7, 37], [193, 189, 5, 39], [255, 216, 0, 41], [255, 196, 0, 43],
+            [255, 177, 0, 45], [255, 153, 0, 47], [255, 133, 0, 49], [241, 0, 0, 51],
+            [205, 0, 0, 53], [177, 0, 0, 55], [148, 0, 0, 57], [113, 0, 0, 59],
+            [255, 223, 255, 61], [255, 179, 255, 63], [252, 107, 253, 65], [240, 64, 241, 67],
+            [225, 11, 227, 69], [155, 0, 244, 71], [121, 0, 226, 73], [5, 235, 240, 75]
+        ].map(([r, g, b, dbz]) => ({ r, g, b, mmh: Math.pow(10, (dbz - 23.0103) / 16) }))
+    ];
+
+    function isNumericPixelMode(mode) {
+        return mode === "yr-chroma" || mode === "dbz-raw" || mode === "iem-n0q";
+    }
 
     function calcStereoT(phi) {
         const eSin = DWD_E * Math.sin(phi);
@@ -126,8 +151,21 @@
     function sanitizeTileUrlTemplate(url) {
         if (typeof url === "string") {
             const trimmed = url.trim();
-            if (/^https?:\/\//i.test(trimmed)) {
-                return trimmed;
+            if (/^https?:\/\//i.test(trimmed) && trimmed.includes("{z}") && trimmed.includes("{x}") && trimmed.includes("{y}")) {
+                try {
+                    const probe = new URL(
+                        trimmed
+                            .replaceAll("{s}", "a")
+                            .replaceAll("{z}", "1")
+                            .replaceAll("{x}", "0")
+                            .replaceAll("{y}", "0")
+                    );
+                    if ((probe.protocol === "https:" || probe.protocol === "http:") && !probe.username && !probe.password) {
+                        return trimmed;
+                    }
+                } catch {
+                    return DEFAULT_MAP_TILE_URL;
+                }
             }
         }
         return DEFAULT_MAP_TILE_URL;
@@ -268,6 +306,14 @@
     function smoothGridInValueSpace(grid, rows, cols, cloudBlur) {
         const blurVal = Math.max(0, Number(cloudBlur) || 0);
         if (blurVal === 0 || rows < 3 || cols < 3) return grid;
+        let hasSignal = false;
+        for (let i = 0; i < grid.length; i++) {
+            if (grid[i] > 0) {
+                hasSignal = true;
+                break;
+            }
+        }
+        if (!hasSignal) return grid;
         const sigma = Math.min(3.5, Math.sqrt(blurVal) * 0.48);
         const radius = Math.max(1, Math.ceil(sigma * 2));
         const kernelSize = radius * 2 + 1;
@@ -428,27 +474,37 @@
         return smoothed;
     }
 
+    function getCssViewportDimensions(config, container) {
+        const cssW = Math.min(MAX_CSS_DIM, (container && container.clientWidth) || parsePixelDimension(config.width, 350));
+        const cssH = Math.min(MAX_CSS_DIM, (container && container.clientHeight) || parsePixelDimension(config.height, 350));
+        return { cssW, cssH };
+    }
+
+    function computeTileOrigin(config, tileZoom) {
+        const lat = parseFiniteNumber(config.lat, 53.5511, -85.0511, 85.0511);
+        const lon = parseFiniteNumber(config.lon, 9.9937, -180, 180);
+        const zoom = parseFiniteNumber(config.zoomLevel, 9, 1, 18);
+        const scale = 2 ** (zoom - tileZoom);
+        const scaledTileSize = TILE_SIZE * scale;
+        const numTiles = 2 ** tileZoom;
+        const latRad = (lat * Math.PI) / 180;
+        const centerTileX = ((lon + 180) / 360) * numTiles;
+        const centerTileY = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * numTiles;
+        return { scaledTileSize, numTiles, centerTileX, centerTileY };
+    }
+
     /**
      * Native lightweight OSM XYZ Slippy-Tile renderer (zero Leaflet/OpenLayers/CDN dependencies).
      */
     function renderOsmBasemap(container, config) {
         if (!container) return 0;
 
-        const cssW = Math.min(MAX_CSS_DIM, container.clientWidth || parsePixelDimension(config.width, 350));
-        const cssH = Math.min(MAX_CSS_DIM, container.clientHeight || parsePixelDimension(config.height, 350));
+        const { cssW, cssH } = getCssViewportDimensions(config, container);
         if (cssW <= 0 || cssH <= 0) return 0;
 
-        const lat = parseFiniteNumber(config.lat, 53.5511, -85.0511, 85.0511);
-        const lon = parseFiniteNumber(config.lon, 9.9937, -180, 180);
         const zoom = parseFiniteNumber(config.zoomLevel, 9, 1, 18);
         const tileZoom = Math.max(1, Math.min(18, Math.round(zoom)));
-        const scale = 2 ** (zoom - tileZoom);
-        const scaledTileSize = TILE_SIZE * scale;
-        const numTiles = 2 ** tileZoom;
-
-        const latRad = (lat * Math.PI) / 180;
-        const centerTileX = ((lon + 180) / 360) * numTiles;
-        const centerTileY = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * numTiles;
+        const { scaledTileSize, numTiles, centerTileX, centerTileY } = computeTileOrigin(config, tileZoom);
 
         const halfTilesX = (cssW / 2) / scaledTileSize;
         const halfTilesY = (cssH / 2) / scaledTileSize;
@@ -602,6 +658,41 @@
     }
 
     /**
+     * Decodes IEM NEXRAD (n0q) and IEM HRRR (refd) WMS pixels using their shared 0.5-dBZ color table
+     * into numeric Float32Array (mm/h) while filtering clear-air clutter (< 5 dBZ) to 0.
+     */
+    function decodeIemN0qImageDataToMmH(imageData) {
+        const w = imageData.width;
+        const h = imageData.height;
+        const d = imageData.data;
+        const grid = new Float32Array(w * h);
+
+        for (let i = 0, p = 0; i < grid.length; i++, p += 4) {
+            const a = d[p + 3];
+            if (a < 16) continue;
+            const r = d[p];
+            const g = d[p + 1];
+            const b = d[p + 2];
+            let bestDist = Infinity;
+            let bestMmh = 0;
+            for (let k = 0; k < IEM_N0Q_PALETTE.length; k++) {
+                const c = IEM_N0Q_PALETTE[k];
+                const dr = r - c.r;
+                const dg = g - c.g;
+                const db = b - c.b;
+                const dist = dr * dr + dg * dg + db * db;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestMmh = c.mmh;
+                    if (dist === 0) break;
+                }
+            }
+            if (bestDist <= 2200) grid[i] = bestMmh;
+        }
+        return grid;
+    }
+
+    /**
      * Builds premultiplied RGBA + active pixel bounds + 48x48 intensity field for fast optical-flow advection.
      */
     function extractPremultipliedFrameData(imageData) {
@@ -718,8 +809,262 @@
         return motionGrid;
     }
 
+    function allocateCanvasBuffers(canvasEl, w, h, clearExisting = false) {
+        const ctx = canvasEl && typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
+        if (canvasEl) {
+            if (canvasEl.width !== w || canvasEl.height !== h) {
+                canvasEl.width = w;
+                canvasEl.height = h;
+            } else if (clearExisting && ctx && typeof ctx.clearRect === "function") {
+                ctx.clearRect(0, 0, w, h);
+            }
+        }
+        const totalPixels = w * h;
+        const imageData = ctx && typeof ctx.createImageData === "function"
+            ? ctx.createImageData(w, h)
+            : { width: w, height: h, data: new Uint8ClampedArray(totalPixels * 4) };
+        const imageData32 = imageData && imageData.data && imageData.data.buffer
+            && (imageData.data.byteOffset % 4 === 0)
+            ? new Uint32Array(imageData.data.buffer, imageData.data.byteOffset, totalPixels)
+            : null;
+        return { imageData, imageData32 };
+    }
+
+    function zeroImageData(renderer) {
+        if (renderer.imageData32) renderer.imageData32.fill(0);
+        else if (renderer.imageData && renderer.imageData.data) renderer.imageData.data.fill(0);
+    }
+
+    function clearRendererIfNeeded(renderer, ctx, skipClearRect = false) {
+        renderer.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
+        if (renderer.hasRenderedPixels) {
+            zeroImageData(renderer);
+            if (!skipClearRect && ctx && typeof ctx.clearRect === "function") {
+                ctx.clearRect(0, 0, renderer.canvasWidth, renderer.canvasHeight);
+                renderer.lastRenderStats.cleared = true;
+            }
+            renderer.hasRenderedPixels = false;
+        }
+    }
+
+    function commitDirtyRect(renderer, ctx, dirtyMinX, dirtyMinY, dirtyMaxX, dirtyMaxY, fullUpload = false) {
+        const w = renderer.canvasWidth;
+        const h = renderer.canvasHeight;
+        renderer.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
+        if (!ctx || typeof ctx.putImageData !== "function") return;
+        if (fullUpload) {
+            ctx.putImageData(renderer.imageData, 0, 0);
+            renderer.lastRenderStats.uploaded = true;
+            renderer.lastRenderStats.dirtyRatio = 1;
+        } else if (dirtyMaxX >= dirtyMinX) {
+            const dw = dirtyMaxX - dirtyMinX + 1;
+            const dh = dirtyMaxY - dirtyMinY + 1;
+            ctx.putImageData(renderer.imageData, 0, 0, dirtyMinX, dirtyMinY, dw, dh);
+            renderer.lastRenderStats.uploaded = true;
+            renderer.lastRenderStats.dirtyRatio = (w > 0 && h > 0) ? (dw * dh) / (w * h) : 1;
+        }
+    }
+
+    function resolveProgressFrameIndices(progressFloat, total) {
+        const safeProgress = Number.isFinite(progressFloat) ? progressFloat : 0;
+        const clamped = Math.max(0, Math.min(safeProgress, total - 1));
+        const idxA = Math.floor(clamped);
+        const idxB = Math.min(idxA + 1, total - 1);
+        return { clamped, idxA, idxB, frac: clamped - idxA, rounded: Math.min(Math.round(clamped), total - 1) };
+    }
+
+    function sampleGridBilinear(grid, cols, maxCol, maxRow, c, r) {
+        const c0 = c | 0;
+        const r0 = r | 0;
+        const c1 = c0 < maxCol ? c0 + 1 : c0;
+        const r1 = r0 < maxRow ? r0 + 1 : r0;
+        const fc = c - c0;
+        const fr = r - r0;
+        const row0 = r0 * cols;
+        const row1 = r1 * cols;
+        const v00 = grid[row0 + c0];
+        const v10 = grid[row0 + c1];
+        const v01 = grid[row1 + c0];
+        const v11 = grid[row1 + c1];
+        if (v00 <= 0 && v10 <= 0 && v01 <= 0 && v11 <= 0) return 0;
+        return (v00 + (v10 - v00) * fc) * (1 - fr) + (v01 + (v11 - v01) * fc) * fr;
+    }
+
+    function addPremulBilinearSample(premul, w, maxX, maxY, x, y, weight, acc) {
+        const x0 = x | 0;
+        const y0 = y | 0;
+        const x1 = x0 < maxX ? x0 + 1 : x0;
+        const y1 = y0 < maxY ? y0 + 1 : y0;
+        const fx = x - x0;
+        const fy = y - y0;
+        const w00 = (1 - fx) * (1 - fy);
+        const w10 = fx * (1 - fy);
+        const w01 = (1 - fx) * fy;
+        const w11 = fx * fy;
+        const o00 = (y0 * w + x0) * 4;
+        const o10 = (y0 * w + x1) * 4;
+        const o01 = (y1 * w + x0) * 4;
+        const o11 = (y1 * w + x1) * 4;
+        const a = premul[o00 + 3] * w00 + premul[o10 + 3] * w10 + premul[o01 + 3] * w01 + premul[o11 + 3] * w11;
+        if (a > 1) {
+            acc.pr += weight * (premul[o00] * w00 + premul[o10] * w10 + premul[o01] * w01 + premul[o11] * w11);
+            acc.pg += weight * (premul[o00 + 1] * w00 + premul[o10 + 1] * w10 + premul[o01 + 1] * w01 + premul[o11 + 1] * w11);
+            acc.pb += weight * (premul[o00 + 2] * w00 + premul[o10 + 2] * w10 + premul[o01 + 2] * w01 + premul[o11 + 2] * w11);
+            acc.pa += weight * a;
+        }
+    }
+
     /**
-     * Path 1: Raw numeric grid renderer (DWD / Bright Sky) with advection morphing & dirty-rect uploads.
+     * Unified numeric advection + LUT + dirty-rect rendering kernel shared by RadarGridRenderer
+     * (projected LUT coords via pixelToCol/pixelToRow) and RadarImageRenderer numeric mode (1:1 coords).
+     */
+    function renderNumericAdvectedField(renderer, ctx, opts) {
+        const {
+            gridA, gridB, bA, bB, rows, cols, isMorphed, idxA, frac,
+            pCol = null, pRow = null, padX = 0, padY = 0, normalizeEdges = false, canvasResized = false
+        } = opts;
+        const w = renderer.canvasWidth;
+        const h = renderer.canvasHeight;
+
+        if (!bA && !bB) {
+            clearRendererIfNeeded(renderer, ctx, canvasResized);
+            return;
+        }
+
+        const data = renderer.imageData.data;
+        const data32 = renderer.imageData32;
+        const lut = renderer.colorLut;
+        const lut32 = renderer.colorLut32;
+        const invMax = 1 / LUT_MAX_MMH;
+        const lutMaxIdx = LUT_SIZE - 1;
+
+        const mv = isMorphed && renderer.motionVectors[idxA] ? renderer.motionVectors[idxA] : { dx: 0, dy: 0 };
+        const shiftAx = -frac * mv.dx;
+        const shiftAy = -frac * mv.dy;
+        const shiftBx = (1 - frac) * mv.dx;
+        const shiftBy = (1 - frac) * mv.dy;
+        const invFrac = 1 - frac;
+        const maxCol = cols - 1;
+        const maxRow = rows - 1;
+        const isProjected = Boolean(pCol && pRow);
+
+        let activeMinCol = Infinity;
+        let activeMaxCol = -Infinity;
+        let activeMinRow = Infinity;
+        let activeMaxRow = -Infinity;
+        if (bA) {
+            const sX = isMorphed ? shiftAx : 0;
+            const sY = isMorphed ? shiftAy : 0;
+            activeMinCol = Math.min(activeMinCol, (normalizeEdges && bA.minCol === 0) ? 0 : bA.minCol - 1 - sX);
+            activeMaxCol = Math.max(activeMaxCol, (normalizeEdges && bA.maxCol === maxCol) ? maxCol : bA.maxCol + 1 - sX);
+            activeMinRow = Math.min(activeMinRow, (normalizeEdges && bA.minRow === 0) ? 0 : bA.minRow - 1 - sY);
+            activeMaxRow = Math.max(activeMaxRow, (normalizeEdges && bA.maxRow === maxRow) ? maxRow : bA.maxRow + 1 - sY);
+        }
+        if (bB) {
+            activeMinCol = Math.min(activeMinCol, (normalizeEdges && bB.minCol === 0) ? 0 : bB.minCol - 1 - shiftBx);
+            activeMaxCol = Math.max(activeMaxCol, (normalizeEdges && bB.maxCol === maxCol) ? maxCol : bB.maxCol + 1 - shiftBx);
+            activeMinRow = Math.min(activeMinRow, (normalizeEdges && bB.minRow === 0) ? 0 : bB.minRow - 1 - shiftBy);
+            activeMaxRow = Math.max(activeMaxRow, (normalizeEdges && bB.maxRow === maxRow) ? maxRow : bB.maxRow + 1 - shiftBy);
+        }
+
+        let dirtyMinX = w;
+        let dirtyMinY = h;
+        let dirtyMaxX = -1;
+        let dirtyMaxY = -1;
+        let anyNonZero = false;
+
+        for (let py = 0; py < h; py++) {
+            const rowBase = py * w;
+            const fixedRow = py + padY;
+            const inY = isProjected || (fixedRow >= activeMinRow && fixedRow <= activeMaxRow);
+            for (let px = 0; px < w; px++) {
+                const i = rowBase + px;
+                const col = isProjected ? pCol[i] : (px + padX);
+                const row = isProjected ? pRow[i] : fixedRow;
+                let rate = 0;
+
+                if (inY && col >= activeMinCol && col <= activeMaxCol && (!isProjected || (row >= activeMinRow && row <= activeMaxRow))) {
+                    if (isMorphed) {
+                        const ca = col + shiftAx;
+                        const ra = row + shiftAy;
+                        const cb = col + shiftBx;
+                        const rb = row + shiftBy;
+                        if (normalizeEdges) {
+                            // Overscan halo supplies real off-viewport clouds; edge clamp prevents any corner/border cutout
+                            const caC = ca < 0 ? 0 : (ca > maxCol ? maxCol : ca);
+                            const raC = ra < 0 ? 0 : (ra > maxRow ? maxRow : ra);
+                            const cbC = cb < 0 ? 0 : (cb > maxCol ? maxCol : cb);
+                            const rbC = rb < 0 ? 0 : (rb > maxRow ? maxRow : rb);
+                            const va = (bA && gridA) ? sampleGridBilinear(gridA, cols, maxCol, maxRow, caC, raC) : 0;
+                            const vb = (bB && gridB) ? sampleGridBilinear(gridB, cols, maxCol, maxRow, cbC, rbC) : 0;
+                            rate = invFrac * va + frac * vb;
+                        } else {
+                            const inA = ca >= 0 && ra >= 0 && ca <= maxCol && ra <= maxRow;
+                            const va = (inA && bA && gridA) ? sampleGridBilinear(gridA, cols, maxCol, maxRow, ca, ra) : 0;
+                            const inB = cb >= 0 && rb >= 0 && cb <= maxCol && rb <= maxRow;
+                            const vb = (inB && bB && gridB) ? sampleGridBilinear(gridB, cols, maxCol, maxRow, cb, rb) : 0;
+                            rate = invFrac * va + frac * vb;
+                        }
+                    } else if (!isProjected) {
+                        rate = gridA ? gridA[row * cols + col] : 0;
+                    } else if (gridA && col >= 0 && row >= 0 && col <= maxCol && row <= maxRow) {
+                        rate = sampleGridBilinear(gridA, cols, maxCol, maxRow, col, row);
+                    }
+                }
+
+                if (data32) {
+                    let nextPx = 0;
+                    if (rate > 0.06) {
+                        const norm = rate >= LUT_MAX_MMH ? 1 : Math.sqrt(rate * invMax);
+                        nextPx = lut32[Math.round(norm * lutMaxIdx)];
+                        anyNonZero = true;
+                    }
+                    if (data32[i] !== nextPx) {
+                        data32[i] = nextPx;
+                        if (px < dirtyMinX) dirtyMinX = px;
+                        if (px > dirtyMaxX) dirtyMaxX = px;
+                        if (py < dirtyMinY) dirtyMinY = py;
+                        if (py > dirtyMaxY) dirtyMaxY = py;
+                    }
+                } else {
+                    const outOff = i * 4;
+                    if (rate <= 0.06) {
+                        if (data[outOff + 3] !== 0) {
+                            data[outOff] = 0;
+                            data[outOff + 1] = 0;
+                            data[outOff + 2] = 0;
+                            data[outOff + 3] = 0;
+                            if (px < dirtyMinX) dirtyMinX = px;
+                            if (px > dirtyMaxX) dirtyMaxX = px;
+                            if (py < dirtyMinY) dirtyMinY = py;
+                            if (py > dirtyMaxY) dirtyMaxY = py;
+                        }
+                    } else {
+                        const norm = rate >= LUT_MAX_MMH ? 1 : Math.sqrt(rate * invMax);
+                        const lutOff = Math.round(norm * lutMaxIdx) * 4;
+                        anyNonZero = true;
+                        if (data[outOff] !== lut[lutOff] || data[outOff + 1] !== lut[lutOff + 1]
+                            || data[outOff + 2] !== lut[lutOff + 2] || data[outOff + 3] !== lut[lutOff + 3]) {
+                            data[outOff] = lut[lutOff];
+                            data[outOff + 1] = lut[lutOff + 1];
+                            data[outOff + 2] = lut[lutOff + 2];
+                            data[outOff + 3] = lut[lutOff + 3];
+                            if (px < dirtyMinX) dirtyMinX = px;
+                            if (px > dirtyMaxX) dirtyMaxX = px;
+                            if (py < dirtyMinY) dirtyMinY = py;
+                            if (py > dirtyMaxY) dirtyMaxY = py;
+                        }
+                    }
+                }
+            }
+        }
+
+        renderer.hasRenderedPixels = anyNonZero;
+        commitDirtyRect(renderer, ctx, dirtyMinX, dirtyMinY, dirtyMaxX, dirtyMaxY, canvasResized && anyNonZero);
+    }
+
+    /**
+     * Path 1: Raw numeric grid renderer (DWD / GeoSphere) with advection morphing & dirty-rect uploads.
      */
     class RadarGridRenderer {
         constructor(config) {
@@ -755,31 +1100,20 @@
                 return false;
             }
 
-            const cssW = Math.min(MAX_CSS_DIM, (mapContainer && mapContainer.clientWidth) || parsePixelDimension(this.config.width, 350));
-            const cssH = Math.min(MAX_CSS_DIM, (mapContainer && mapContainer.clientHeight) || parsePixelDimension(this.config.height, 350));
+            const { cssW, cssH } = getCssViewportDimensions(this.config, mapContainer);
             if (cssW <= 0 || cssH <= 0) return false;
 
             const scale = Math.min(1, MAX_CANVAS_DIM / Math.max(cssW, cssH));
             const canvasW = Math.max(1, Math.round(cssW * scale));
             const canvasH = Math.max(1, Math.round(cssH * scale));
+            const buffers = allocateCanvasBuffers(canvasEl, canvasW, canvasH, Boolean(this.hasRenderedPixels));
 
-            canvasEl.width = canvasW;
-            canvasEl.height = canvasH;
             this.canvasWidth = canvasW;
             this.canvasHeight = canvasH;
-
-            const totalPixels = canvasW * canvasH;
-            this.pixelToCol = new Float32Array(totalPixels);
-            this.pixelToRow = new Float32Array(totalPixels);
-
-            const ctx = typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
-            this.imageData = ctx && typeof ctx.createImageData === "function"
-                ? ctx.createImageData(canvasW, canvasH)
-                : { width: canvasW, height: canvasH, data: new Uint8ClampedArray(totalPixels * 4) };
-            this.imageData32 = this.imageData && this.imageData.data && this.imageData.data.buffer
-                && (this.imageData.data.byteOffset % 4 === 0)
-                ? new Uint32Array(this.imageData.data.buffer, this.imageData.data.byteOffset, totalPixels)
-                : null;
+            this.pixelToCol = new Float32Array(canvasW * canvasH);
+            this.pixelToRow = new Float32Array(canvasW * canvasH);
+            this.imageData = buffers.imageData;
+            this.imageData32 = buffers.imageData32;
             this.hasRenderedPixels = false;
 
             const centerLon = parseFiniteNumber(this.config.lon, 9.9937, -180, 180);
@@ -903,12 +1237,7 @@
 
         renderAtProgress(progressFloat, canvasEl) {
             if (this.radarFrames.length === 0) return null;
-            const total = this.radarFrames.length;
-            const safeProgress = Number.isFinite(progressFloat) ? progressFloat : 0;
-            const clamped = Math.max(0, Math.min(safeProgress, total - 1));
-            const idxA = Math.floor(clamped);
-            const idxB = Math.min(idxA + 1, total - 1);
-            const frac = clamped - idxA;
+            const { idxA, idxB, frac, rounded } = resolveProgressFrameIndices(progressFloat, this.radarFrames.length);
 
             const ctx = canvasEl && typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
             if (ctx && this.pixelToCol && this.pixelToRow && this.imageData) {
@@ -919,212 +1248,26 @@
                     canvasEl.width = w;
                     canvasEl.height = h;
                 }
-
                 const frameA = this.radarFrames[idxA];
                 const frameB = this.radarFrames[idxB];
                 const isMorphed = frac > 0.001 && idxA !== idxB;
-                const bA = frameA.bounds;
-                const bB = isMorphed ? frameB.bounds : null;
-
-                if (!bA && !bB) {
-                    this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
-                    if (this.hasRenderedPixels) {
-                        if (this.imageData32) this.imageData32.fill(0);
-                        else this.imageData.data.fill(0);
-                        if (!canvasResized && typeof ctx.clearRect === "function") {
-                            ctx.clearRect(0, 0, w, h);
-                            this.lastRenderStats.cleared = true;
-                        }
-                        this.hasRenderedPixels = false;
-                    }
-                    return Math.min(Math.round(clamped), total - 1);
-                }
-
-                const gridA = frameA.grid;
-                const gridB = frameB.grid;
-                const rows = this.gridRows;
-                const cols = this.gridCols;
-                const data = this.imageData.data;
-                const data32 = this.imageData32;
-                const lut = this.colorLut;
-                const lut32 = this.colorLut32;
-                const invMax = 1 / LUT_MAX_MMH;
-                const lutMaxIdx = LUT_SIZE - 1;
-
-                const mv = isMorphed && this.motionVectors[idxA] ? this.motionVectors[idxA] : { dx: 0, dy: 0 };
-                const shiftAx = -frac * mv.dx;
-                const shiftAy = -frac * mv.dy;
-                const shiftBx = (1 - frac) * mv.dx;
-                const shiftBy = (1 - frac) * mv.dy;
-                const invFrac = 1 - frac;
-                const maxCol = cols - 1;
-                const maxRow = rows - 1;
-                const pCol = this.pixelToCol;
-                const pRow = this.pixelToRow;
-
-                let activeMinCol = Infinity;
-                let activeMaxCol = -Infinity;
-                let activeMinRow = Infinity;
-                let activeMaxRow = -Infinity;
-                if (bA) {
-                    const sX = isMorphed ? shiftAx : 0;
-                    const sY = isMorphed ? shiftAy : 0;
-                    activeMinCol = Math.min(activeMinCol, bA.minCol - 1 - sX);
-                    activeMaxCol = Math.max(activeMaxCol, bA.maxCol + 1 - sX);
-                    activeMinRow = Math.min(activeMinRow, bA.minRow - 1 - sY);
-                    activeMaxRow = Math.max(activeMaxRow, bA.maxRow + 1 - sY);
-                }
-                if (bB) {
-                    activeMinCol = Math.min(activeMinCol, bB.minCol - 1 - shiftBx);
-                    activeMaxCol = Math.max(activeMaxCol, bB.maxCol + 1 - shiftBx);
-                    activeMinRow = Math.min(activeMinRow, bB.minRow - 1 - shiftBy);
-                    activeMaxRow = Math.max(activeMaxRow, bB.maxRow + 1 - shiftBy);
-                }
-
-                let dirtyMinX = w;
-                let dirtyMinY = h;
-                let dirtyMaxX = -1;
-                let dirtyMaxY = -1;
-                let anyNonZero = false;
-
-                for (let py = 0; py < h; py++) {
-                    const rowBase = py * w;
-                    for (let px = 0; px < w; px++) {
-                        const i = rowBase + px;
-                        const col = pCol[i];
-                        const row = pRow[i];
-                        let rate = 0;
-
-                        if (col >= activeMinCol && col <= activeMaxCol && row >= activeMinRow && row <= activeMaxRow) {
-                            if (isMorphed) {
-                                let va = 0;
-                                if (bA) {
-                                    const ca = col + shiftAx;
-                                    const ra = row + shiftAy;
-                                    if (ca >= 0 && ra >= 0 && ca <= maxCol && ra <= maxRow) {
-                                        const c0 = ca | 0;
-                                        const r0 = ra | 0;
-                                        const c1 = c0 < maxCol ? c0 + 1 : c0;
-                                        const r1 = r0 < maxRow ? r0 + 1 : r0;
-                                        const fc = ca - c0;
-                                        const fr = ra - r0;
-                                        const row0 = r0 * cols;
-                                        const row1 = r1 * cols;
-                                        const v00 = gridA[row0 + c0];
-                                        const v10 = gridA[row0 + c1];
-                                        const v01 = gridA[row1 + c0];
-                                        const v11 = gridA[row1 + c1];
-                                        if (v00 > 0 || v10 > 0 || v01 > 0 || v11 > 0) {
-                                            va = (v00 + (v10 - v00) * fc) * (1 - fr) + (v01 + (v11 - v01) * fc) * fr;
-                                        }
-                                    }
-                                }
-                                let vb = 0;
-                                if (bB) {
-                                    const cb = col + shiftBx;
-                                    const rb = row + shiftBy;
-                                    if (cb >= 0 && rb >= 0 && cb <= maxCol && rb <= maxRow) {
-                                        const c0 = cb | 0;
-                                        const r0 = rb | 0;
-                                        const c1 = c0 < maxCol ? c0 + 1 : c0;
-                                        const r1 = r0 < maxRow ? r0 + 1 : r0;
-                                        const fc = cb - c0;
-                                        const fr = rb - r0;
-                                        const row0 = r0 * cols;
-                                        const row1 = r1 * cols;
-                                        const v00 = gridB[row0 + c0];
-                                        const v10 = gridB[row0 + c1];
-                                        const v01 = gridB[row1 + c0];
-                                        const v11 = gridB[row1 + c1];
-                                        if (v00 > 0 || v10 > 0 || v01 > 0 || v11 > 0) {
-                                            vb = (v00 + (v10 - v00) * fc) * (1 - fr) + (v01 + (v11 - v01) * fc) * fr;
-                                        }
-                                    }
-                                }
-                                rate = invFrac * va + frac * vb;
-                            } else if (col >= 0 && row >= 0 && col <= maxCol && row <= maxRow) {
-                                const c0 = col | 0;
-                                const r0 = row | 0;
-                                const c1 = c0 < maxCol ? c0 + 1 : c0;
-                                const r1 = r0 < maxRow ? r0 + 1 : r0;
-                                const fc = col - c0;
-                                const fr = row - r0;
-                                const row0 = r0 * cols;
-                                const row1 = r1 * cols;
-                                const v00 = gridA[row0 + c0];
-                                const v10 = gridA[row0 + c1];
-                                const v01 = gridA[row1 + c0];
-                                const v11 = gridA[row1 + c1];
-                                if (v00 > 0 || v10 > 0 || v01 > 0 || v11 > 0) {
-                                    rate = (v00 + (v10 - v00) * fc) * (1 - fr) + (v01 + (v11 - v01) * fc) * fr;
-                                }
-                            }
-                        }
-
-                        if (data32) {
-                            let nextPx = 0;
-                            if (rate > 0.06) {
-                                const norm = rate >= LUT_MAX_MMH ? 1 : Math.sqrt(rate * invMax);
-                                nextPx = lut32[Math.round(norm * lutMaxIdx)];
-                                anyNonZero = true;
-                            }
-                            if (data32[i] !== nextPx) {
-                                data32[i] = nextPx;
-                                if (px < dirtyMinX) dirtyMinX = px;
-                                if (px > dirtyMaxX) dirtyMaxX = px;
-                                if (py < dirtyMinY) dirtyMinY = py;
-                                if (py > dirtyMaxY) dirtyMaxY = py;
-                            }
-                        } else {
-                            const outOff = i * 4;
-                            if (rate <= 0.06) {
-                                if (data[outOff + 3] !== 0) {
-                                    data[outOff] = 0;
-                                    data[outOff + 1] = 0;
-                                    data[outOff + 2] = 0;
-                                    data[outOff + 3] = 0;
-                                    if (px < dirtyMinX) dirtyMinX = px;
-                                    if (px > dirtyMaxX) dirtyMaxX = px;
-                                    if (py < dirtyMinY) dirtyMinY = py;
-                                    if (py > dirtyMaxY) dirtyMaxY = py;
-                                }
-                            } else {
-                                const norm = rate >= LUT_MAX_MMH ? 1 : Math.sqrt(rate * invMax);
-                                const lutOff = Math.round(norm * lutMaxIdx) * 4;
-                                anyNonZero = true;
-                                if (data[outOff] !== lut[lutOff] || data[outOff + 1] !== lut[lutOff + 1]
-                                    || data[outOff + 2] !== lut[lutOff + 2] || data[outOff + 3] !== lut[lutOff + 3]) {
-                                    data[outOff] = lut[lutOff];
-                                    data[outOff + 1] = lut[lutOff + 1];
-                                    data[outOff + 2] = lut[lutOff + 2];
-                                    data[outOff + 3] = lut[lutOff + 3];
-                                    if (px < dirtyMinX) dirtyMinX = px;
-                                    if (px > dirtyMaxX) dirtyMaxX = px;
-                                    if (py < dirtyMinY) dirtyMinY = py;
-                                    if (py > dirtyMaxY) dirtyMaxY = py;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                this.hasRenderedPixels = anyNonZero;
-                this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
-                if (typeof ctx.putImageData === "function") {
-                    if (canvasResized && anyNonZero) {
-                        ctx.putImageData(this.imageData, 0, 0);
-                        this.lastRenderStats.uploaded = true;
-                        this.lastRenderStats.dirtyRatio = 1;
-                    } else if (dirtyMaxX >= dirtyMinX) {
-                        const dw = dirtyMaxX - dirtyMinX + 1;
-                        const dh = dirtyMaxY - dirtyMinY + 1;
-                        ctx.putImageData(this.imageData, 0, 0, dirtyMinX, dirtyMinY, dw, dh);
-                        this.lastRenderStats.uploaded = true;
-                        this.lastRenderStats.dirtyRatio = (w > 0 && h > 0) ? (dw * dh) / (w * h) : 1;
-                    }
-                }
+                renderNumericAdvectedField(this, ctx, {
+                    gridA: frameA.grid,
+                    gridB: frameB.grid,
+                    bA: frameA.bounds,
+                    bB: isMorphed ? frameB.bounds : null,
+                    rows: this.gridRows,
+                    cols: this.gridCols,
+                    isMorphed,
+                    idxA,
+                    frac,
+                    pCol: this.pixelToCol,
+                    pRow: this.pixelToRow,
+                    normalizeEdges: false,
+                    canvasResized
+                });
             }
-            return Math.min(Math.round(clamped), total - 1);
+            return rounded;
         }
 
         dispose() {
@@ -1160,11 +1303,15 @@
             this.sourceBbox3857 = null;
             this.tileZoom = 7;
             this.radarFrames = [];
+            this.modelSourceFrames = [];
             this.motionVectors = [];
             this.colorLut = buildColorLut(config.radarOpacity, config.darkMode !== false);
             this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
             this.canvasWidth = 0;
             this.canvasHeight = 0;
+            this.gridPad = 0;
+            this.gridWidth = 0;
+            this.gridHeight = 0;
             this.cssWidth = 350;
             this.cssHeight = 350;
             this.viewportBbox3857 = null;
@@ -1172,68 +1319,107 @@
             this.imageData32 = null;
             this.hasRenderedPixels = false;
             this.ingestSeq = 0;
+            this.motionRecomputeTimer = null;
             this.onFrameReady = null;
-            this.lastDrawnKey = null;
+            this.scratchCanvas = null;
+            this.scratchCtx = null;
             this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
         }
 
         syncCanvasDimensions(canvasEl, mapContainer) {
-            const cssW = Math.min(MAX_CSS_DIM, (mapContainer && mapContainer.clientWidth) || parsePixelDimension(this.config.width, 350));
-            const cssH = Math.min(MAX_CSS_DIM, (mapContainer && mapContainer.clientHeight) || parsePixelDimension(this.config.height, 350));
+            const { cssW, cssH } = getCssViewportDimensions(this.config, mapContainer);
             if (cssW <= 0 || cssH <= 0) return false;
 
-            const isNumeric = this.tilePixelMode === "yr-chroma" || this.tilePixelMode === "dbz-raw";
+            const isNumeric = isNumericPixelMode(this.tilePixelMode);
             const maxDim = isNumeric ? MAX_CANVAS_DIM : MAX_IMAGE_CANVAS_DIM;
             const scale = Math.min(1, maxDim / Math.max(cssW, cssH));
             const canvasW = Math.max(1, Math.round(cssW * scale));
             const canvasH = Math.max(1, Math.round(cssH * scale));
 
+            const sameCanvasDims = this.canvasWidth === canvasW
+                && this.canvasHeight === canvasH
+                && Boolean(this.imageData)
+                && (!canvasEl || (canvasEl.width === canvasW && canvasEl.height === canvasH));
+
             this.cssWidth = cssW;
             this.cssHeight = cssH;
             this.canvasWidth = canvasW;
             this.canvasHeight = canvasH;
+            this.gridPad = OVERSCAN_PAD;
+            this.gridWidth = canvasW + 2 * OVERSCAN_PAD;
+            this.gridHeight = canvasH + 2 * OVERSCAN_PAD;
             this.viewportBbox3857 = computeViewportMercatorBbox(this.config, cssW, cssH);
 
-            if (canvasEl && (canvasEl.width !== canvasW || canvasEl.height !== canvasH)) {
-                canvasEl.width = canvasW;
-                canvasEl.height = canvasH;
+            if (!sameCanvasDims) {
+                const buffers = allocateCanvasBuffers(canvasEl, canvasW, canvasH, Boolean(this.hasRenderedPixels));
+                this.imageData = buffers.imageData;
+                this.imageData32 = buffers.imageData32;
+                this.hasRenderedPixels = false;
             }
-            const ctx = canvasEl && typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
-            this.imageData = ctx && typeof ctx.createImageData === "function"
-                ? ctx.createImageData(canvasW, canvasH)
-                : { width: canvasW, height: canvasH, data: new Uint8ClampedArray(canvasW * canvasH * 4) };
-            this.imageData32 = this.imageData && this.imageData.data && this.imageData.data.buffer
-                && (this.imageData.data.byteOffset % 4 === 0)
-                ? new Uint32Array(this.imageData.data.buffer, this.imageData.data.byteOffset, canvasW * canvasH)
-                : null;
-            this.hasRenderedPixels = false;
-            this.lastDrawnKey = null;
             return true;
         }
 
         onResize(canvasEl, mapContainer) {
             this.syncCanvasDimensions(canvasEl, mapContainer);
             for (const frame of this.radarFrames) {
-                if (this.renderMode === "wms" && frame.img) {
+                const kind = frame.sourceKind || this.renderMode;
+                if (kind === "wms" && frame.img) {
                     this.processFramePixels(frame);
-                } else if (this.renderMode === "tiles" && frame.loadedTiles && frame.loadedTiles.length > 0) {
+                } else if (kind === "tiles" && frame.loadedTiles && frame.loadedTiles.length > 0) {
                     this.processFramePixels(frame);
                 }
+            }
+            for (const src of this.modelSourceFrames) {
+                if (src.img) this.processFramePixels(src);
             }
             this.recomputeMotionVectors();
         }
 
-        loadBrowserImage(url, seq, onLoad) {
+        loadBrowserImage(url, seq, onLoad, onError = null) {
             const safeUrl = sanitizeLocalFrameUrl(url);
-            if (!safeUrl || typeof Image === "undefined") return;
+            if (!safeUrl || typeof Image === "undefined") {
+                if (typeof onError === "function") onError();
+                return;
+            }
             const img = new Image();
             img.decoding = "async";
             img.onload = () => {
                 if (seq !== this.ingestSeq) return;
                 onLoad(img);
             };
-            img.onerror = () => {};
+            img.onerror = () => {
+                if (seq !== this.ingestSeq) return;
+                if (typeof onError === "function") onError();
+            };
             img.src = safeUrl;
+        }
+
+        scheduleMotionRecompute(seq) {
+            const needsModelBlend = isNumericPixelMode(this.tilePixelMode)
+                && (this.modelSourceFrames.length > 0 || this.radarFrames.some(f => f.isModelForecast));
+            if ((!this.config.smoothAnimation && !needsModelBlend) || this.radarFrames.length <= 1) return;
+            const allReady = this.radarFrames.every(f => f.sourceKind === "resampled-model" || f.ready)
+                && this.modelSourceFrames.every(f => f.ready);
+            if (allReady) {
+                if (this.motionRecomputeTimer) {
+                    clearTimeout(this.motionRecomputeTimer);
+                    this.motionRecomputeTimer = null;
+                }
+                this.recomputeMotionVectors();
+                if (typeof this.onFrameReady === "function") this.onFrameReady();
+                return;
+            }
+            if (this.motionRecomputeTimer) return;
+            if (typeof setTimeout !== "function") {
+                this.recomputeMotionVectors();
+                return;
+            }
+            this.motionRecomputeTimer = setTimeout(() => {
+                this.motionRecomputeTimer = null;
+                if (seq !== this.ingestSeq) return;
+                this.recomputeMotionVectors();
+                if (typeof this.onFrameReady === "function") this.onFrameReady();
+            }, 100);
         }
 
         computeWmsDrawRect() {
@@ -1262,37 +1448,46 @@
             if (typeof document === "undefined" || this.canvasWidth <= 0 || this.canvasHeight <= 0) {
                 return;
             }
-            const off = document.createElement("canvas");
-            off.width = this.canvasWidth;
-            off.height = this.canvasHeight;
-            const ctx = typeof off.getContext === "function" ? off.getContext("2d") : null;
-            if (!ctx || typeof ctx.drawImage !== "function") return;
+            // Reuse a single CPU-backed offscreen canvas across frames to avoid 24x DOM allocations & GPU readback stalls
+            let off = this.scratchCanvas;
+            let ctx = this.scratchCtx;
+            if (!off || !ctx) {
+                off = document.createElement("canvas");
+                ctx = typeof off.getContext === "function"
+                    ? (off.getContext("2d", { willReadFrequently: true }) || off.getContext("2d"))
+                    : null;
+                if (!ctx || typeof ctx.drawImage !== "function") return;
+                this.scratchCanvas = off;
+                this.scratchCtx = ctx;
+            }
+            const pad = this.gridPad || 0;
+            const gw = this.canvasWidth + 2 * pad;
+            const gh = this.canvasHeight + 2 * pad;
+            if (off.width !== gw || off.height !== gh) {
+                off.width = gw;
+                off.height = gh;
+            } else if (typeof ctx.clearRect === "function") {
+                ctx.clearRect(0, 0, off.width, off.height);
+            }
 
-            const isYr = this.tilePixelMode === "yr-chroma";
-            const isDbzRaw = this.tilePixelMode === "dbz-raw";
-            const isNumeric = isYr || isDbzRaw;
+            const frameKind = frame.sourceKind || this.renderMode;
+            const pixelMode = frame.pixelMode || this.tilePixelMode;
+            const isYr = pixelMode === "yr-chroma";
+            const isDbzRaw = pixelMode === "dbz-raw";
+            const isIemN0q = pixelMode === "iem-n0q";
+            const isNumeric = isYr || isDbzRaw || isIemN0q;
             // CRITICAL for palette/dBZ tiles: disable smoothing before decoding exact pixel values so no edge halos appear
             ctx.imageSmoothingEnabled = !isNumeric;
 
-            if (this.renderMode === "wms") {
+            if (frameKind === "wms") {
                 if (!frame.img) return;
                 const rect = this.computeWmsDrawRect();
-                ctx.drawImage(frame.img, rect.dx, rect.dy, rect.dw, rect.dh);
+                ctx.drawImage(frame.img, rect.dx + pad, rect.dy + pad, rect.dw, rect.dh);
             } else {
                 const loadedTiles = frame.loadedTiles;
                 if (!loadedTiles || loadedTiles.length === 0) return;
 
-                const lat = parseFiniteNumber(this.config.lat, 53.5511, -85.0511, 85.0511);
-                const lon = parseFiniteNumber(this.config.lon, 9.9937, -180, 180);
-                const zoom = parseFiniteNumber(this.config.zoomLevel, 9, 1, 18);
-                const tileZoom = this.tileZoom;
-                const scale = 2 ** (zoom - tileZoom);
-                const scaledTileCss = TILE_SIZE * scale;
-                const numTiles = 2 ** tileZoom;
-
-                const latRad = (lat * Math.PI) / 180;
-                const centerTileX = ((lon + 180) / 360) * numTiles;
-                const centerTileY = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * numTiles;
+                const { scaledTileSize: scaledTileCss, centerTileX, centerTileY } = computeTileOrigin(this.config, this.tileZoom);
                 const ratioX = this.canvasWidth / Math.max(1, this.cssWidth);
                 const ratioY = this.canvasHeight / Math.max(1, this.cssHeight);
 
@@ -1301,32 +1496,45 @@
                     const tx = Number.isFinite(item.tx) ? item.tx : item.x;
                     const leftCss = (this.cssWidth / 2) + (tx - centerTileX) * scaledTileCss;
                     const topCss = (this.cssHeight / 2) + (item.y - centerTileY) * scaledTileCss;
-                    const dx = leftCss * ratioX;
-                    const dy = topCss * ratioY;
+                    const dx = leftCss * ratioX + pad;
+                    const dy = topCss * ratioY + pad;
                     const dw = scaledTileCss * ratioX + (isNumeric ? 0.25 : 0.75);
                     const dh = scaledTileCss * ratioY + (isNumeric ? 0.25 : 0.75);
                     ctx.drawImage(item.img, dx, dy, dw, dh);
                 }
             }
 
-            frame.composite = off;
-
             if (typeof ctx.getImageData !== "function") {
+                frame.composite = off;
                 frame.ready = true;
                 return;
             }
 
             try {
                 const imgData = ctx.getImageData(0, 0, off.width, off.height);
+                frame.gridW = off.width;
+                frame.gridH = off.height;
+                frame.gridPad = pad;
                 if (isNumeric) {
                     const rawGrid = isYr
                         ? decodeYrImageDataToMmH(imgData)
-                        : decodeDbzRawImageDataToMmH(imgData);
-                    const zoomDiff = Math.max(0, parseFiniteNumber(this.config.zoomLevel, 8, 1, 18) - this.tileZoom);
-                    const numBlur = isYr
-                        ? Math.max(Number(this.config.cloudBlur) || 12, 10 + zoomDiff * 6)
-                        : Math.max(Number(this.config.cloudBlur) || 8, 6 + zoomDiff * 4);
+                        : (isDbzRaw ? decodeDbzRawImageDataToMmH(imgData) : decodeIemN0qImageDataToMmH(imgData));
+                    const zoomDiff = frameKind === "tiles"
+                        ? Math.max(0, parseFiniteNumber(this.config.zoomLevel, 8, 1, 18) - this.tileZoom)
+                        : 0;
+                    const baseBlur = Number(this.config.cloudBlur);
+                    const safeBlur = Number.isFinite(baseBlur) ? Math.max(0, baseBlur) : 12;
+                    let numBlur;
+                    if (isYr) {
+                        numBlur = Math.max(safeBlur, 10 + zoomDiff * 6);
+                    } else if (isIemN0q) {
+                        // Smooth 3 km HRRR model grid & sharp NEXRAD pixels in value space into organic contours
+                        numBlur = safeBlur > 0 ? Math.max(safeBlur, frame.isModelForecast ? 14 : 8) : 0;
+                    } else {
+                        numBlur = Math.max(safeBlur, 6 + zoomDiff * 4);
+                    }
                     const smoothed = smoothGridInValueSpace(rawGrid, off.height, off.width, numBlur);
+                    frame.rawNumericGrid = frame.isModelForecast ? smoothed : null;
                     frame.numericGrid = smoothed;
                     frame.gridBounds = computeGridBounds(smoothed, off.height, off.width);
                     frame.motionGrid = frame.gridBounds
@@ -1355,28 +1563,274 @@
                     frame.numericGrid = null;
                     frame.gridBounds = null;
                 }
+                frame.composite = null;
                 frame.ready = true;
             } catch {
                 frame.ready = true;
             }
         }
 
+        /**
+         * Advection-resamples 15-min HRRR source frames onto the exact uniform radar cadence
+         * (e.g. +70, +80, +90, +100, +110, +120 min for 10-min LibreWXR, or +10..+120 for IEM)
+         * so there is zero step-size jump, zero odd timestamps, and constant animation speed.
+         */
+        resampleModelFramesToCadence() {
+            if (!this.modelSourceFrames || this.modelSourceFrames.length === 0) return false;
+            const readySources = this.modelSourceFrames
+                .filter(s => s && s.numericGrid)
+                .sort((a, b) => a.mins - b.mins);
+            if (readySources.length === 0) return false;
+
+            let anchor = null;
+            for (let i = this.radarFrames.length - 1; i >= 0; i--) {
+                const f = this.radarFrames[i];
+                if (!f.isModelForecast && f.numericGrid) {
+                    anchor = f;
+                    break;
+                }
+            }
+
+            const chain = (anchor && anchor.mins < readySources[0].mins)
+                ? [anchor, ...readySources]
+                : readySources;
+            const w = readySources[0].gridW || this.gridWidth || this.canvasWidth;
+            const h = readySources[0].gridH || this.gridHeight || this.canvasHeight;
+            const pad = Number.isFinite(readySources[0].gridPad) ? readySources[0].gridPad : (this.gridPad || 0);
+            if (w <= 0 || h <= 0) return false;
+            const maxX = w - 1;
+            const maxY = h - 1;
+            const scaleX = w / MOTION_GRID_DIM;
+            const scaleY = h / MOTION_GRID_DIM;
+
+            // Precompute motion vectors between consecutive chain frames
+            const chainMvs = [];
+            for (let i = 0; i < chain.length - 1; i++) {
+                const a = chain[i];
+                const b = chain[i + 1];
+                if (a.motionGrid && b.motionGrid) {
+                    const mv = estimateMotionVector(a.motionGrid, b.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, 10);
+                    chainMvs.push(mv.confidence > 0.2
+                        ? { dx: mv.dx * scaleX, dy: mv.dy * scaleY }
+                        : { dx: 0, dy: 0 });
+                } else {
+                    chainMvs.push({ dx: 0, dy: 0 });
+                }
+            }
+
+            let didResample = false;
+            for (const target of this.radarFrames) {
+                if (target.sourceKind !== "resampled-model") continue;
+                const tm = target.mins;
+                let segIdx = -1;
+                let exactSrc = null;
+
+                for (let i = 0; i < chain.length; i++) {
+                    if (Math.abs(chain[i].mins - tm) <= 1) {
+                        exactSrc = chain[i];
+                        break;
+                    }
+                    if (i < chain.length - 1 && chain[i].mins < tm && chain[i + 1].mins > tm) {
+                        segIdx = i;
+                        break;
+                    }
+                }
+
+                let outGrid;
+                if (exactSrc) {
+                    outGrid = exactSrc.rawNumericGrid || exactSrc.numericGrid;
+                } else if (segIdx >= 0) {
+                    const srcA = chain[segIdx];
+                    const srcB = chain[segIdx + 1];
+                    const gA = srcA.rawNumericGrid || srcA.numericGrid;
+                    const gB = srcB.rawNumericGrid || srcB.numericGrid;
+                    const span = Math.max(1, srcB.mins - srcA.mins);
+                    const frac = (tm - srcA.mins) / span;
+                    const invFrac = 1 - frac;
+                    const mv = chainMvs[segIdx] || { dx: 0, dy: 0 };
+                    const shiftAx = -frac * mv.dx;
+                    const shiftAy = -frac * mv.dy;
+                    const shiftBx = invFrac * mv.dx;
+                    const shiftBy = invFrac * mv.dy;
+
+                    outGrid = new Float32Array(w * h);
+                    for (let py = 0; py < h; py++) {
+                        const rowOff = py * w;
+                        const ra = py + shiftAy;
+                        const rb = py + shiftBy;
+                        const raC = ra < 0 ? 0 : (ra > maxY ? maxY : ra);
+                        const rbC = rb < 0 ? 0 : (rb > maxY ? maxY : rb);
+                        for (let px = 0; px < w; px++) {
+                            const ca = px + shiftAx;
+                            const cb = px + shiftBx;
+                            const caC = ca < 0 ? 0 : (ca > maxX ? maxX : ca);
+                            const cbC = cb < 0 ? 0 : (cb > maxX ? maxX : cb);
+                            const va = sampleGridBilinear(gA, w, maxX, maxY, caC, raC);
+                            const vb = sampleGridBilinear(gB, w, maxX, maxY, cbC, rbC);
+                            const val = invFrac * va + frac * vb;
+                            outGrid[rowOff + px] = val > 0.05 ? val : 0;
+                        }
+                    }
+                } else {
+                    const fallbackSrc = tm < chain[0].mins ? chain[0] : chain[chain.length - 1];
+                    outGrid = fallbackSrc.rawNumericGrid || fallbackSrc.numericGrid;
+                }
+
+                target.rawNumericGrid = outGrid;
+                target.numericGrid = outGrid;
+                target.gridW = w;
+                target.gridH = h;
+                target.gridPad = pad;
+                target.gridBounds = computeGridBounds(outGrid, h, w);
+                target.motionGrid = target.gridBounds ? downsampleNumericToMotionGrid(outGrid, h, w) : null;
+                target.ready = true;
+                didResample = true;
+            }
+            return didResample;
+        }
+
+        /**
+         * DWD-style radar-to-NWP value-space blending for hybrid NEXRAD/LibreWXR -> HRRR timelines:
+         * smoothly advects the last live/nowcast radar frame forward using its optical-flow velocity
+         * and blends it with early HRRR model frames so clouds never abruptly vanish at NOW or +60m.
+         */
+        applyRadarToModelBlend() {
+            if (this.radarFrames.length < 2) return false;
+
+            let lastRadarIdx = -1;
+            let hasModelFrames = false;
+            for (let i = 0; i < this.radarFrames.length; i++) {
+                const f = this.radarFrames[i];
+                if (f.isModelForecast) {
+                    if (f.rawNumericGrid) hasModelFrames = true;
+                } else if (f.numericGrid) {
+                    lastRadarIdx = i;
+                }
+            }
+            if (lastRadarIdx < 0 || !hasModelFrames) return false;
+
+            const anchor = this.radarFrames[lastRadarIdx];
+            const w = anchor.gridW || this.gridWidth || this.canvasWidth;
+            const h = anchor.gridH || this.gridHeight || this.canvasHeight;
+            if (w <= 0 || h <= 0) return false;
+            // Estimate cloud velocity (pixels per minute) from the radar transition leading into the anchor
+            let vxPerMin = 0;
+            let vyPerMin = 0;
+            if (lastRadarIdx >= 1 && anchor.motionGrid) {
+                const prev = this.radarFrames[lastRadarIdx - 1];
+                const dtMin = Math.max(1, anchor.mins - prev.mins);
+                if (prev.motionGrid) {
+                    const mv = estimateMotionVector(prev.motionGrid, anchor.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, 10);
+                    if (mv.confidence > 0.25) {
+                        const scaleX = w / MOTION_GRID_DIM;
+                        const scaleY = h / MOTION_GRID_DIM;
+                        vxPerMin = Math.max(-1.2, Math.min(1.2, (mv.dx * scaleX) / dtMin));
+                        vyPerMin = Math.max(-1.2, Math.min(1.2, (mv.dy * scaleY) / dtMin));
+                    }
+                }
+            }
+
+            const isHourTwoSplice = anchor.mins >= 45;
+            const maxX = w - 1;
+            const maxY = h - 1;
+            const anchorGrid = anchor.numericGrid;
+            const anchorHasRain = Boolean(anchor.gridBounds);
+            let didBlend = false;
+
+            for (let i = lastRadarIdx + 1; i < this.radarFrames.length; i++) {
+                const f = this.radarFrames[i];
+                if (!f.isModelForecast || !f.rawNumericGrid) continue;
+                const dtMin = f.mins - anchor.mins;
+                let wRadar = 0;
+                if (dtMin > 0) {
+                    if (isHourTwoSplice) {
+                        // LibreWXR (+60m) -> IEM HRRR (+70..+120m): continuous linear fade over 30 min
+                        if (dtMin < 30) wRadar = 0.50 * (1 - dtMin / 30);
+                    } else {
+                        // Standalone IEM NEXRAD (0m) -> HRRR (+10..+120m): continuous DWD-style ramp over 55 min
+                        if (dtMin < 55) wRadar = 0.80 * (1 - dtMin / 55);
+                    }
+                }
+
+                if (wRadar <= 0) {
+                    if (f.numericGrid !== f.rawNumericGrid) {
+                        f.numericGrid = f.rawNumericGrid;
+                        f.gridBounds = computeGridBounds(f.numericGrid, h, w);
+                        f.motionGrid = f.gridBounds ? downsampleNumericToMotionGrid(f.numericGrid, h, w) : null;
+                        didBlend = true;
+                    }
+                    continue;
+                }
+
+                const modelGrid = f.rawNumericGrid;
+                const blended = new Float32Array(w * h);
+                const shiftX = -vxPerMin * dtMin;
+                const shiftY = -vyPerMin * dtMin;
+                const edgeFeather = Math.min(16, Math.max(1, Math.min(w, h) * 0.1));
+
+                for (let py = 0; py < h; py++) {
+                    const rowOff = py * w;
+                    const sy = py + shiftY;
+                    const inY = anchorHasRain && sy >= 0 && sy <= maxY;
+                    const fy = !inY
+                        ? 0
+                        : (shiftY > 0.01
+                            ? Math.min(1, (maxY - sy) / edgeFeather)
+                            : (shiftY < -0.01 ? Math.min(1, sy / edgeFeather) : 1));
+                    for (let px = 0; px < w; px++) {
+                        const idx = rowOff + px;
+                        const mVal = modelGrid[idx];
+                        let combined = mVal;
+                        if (fy > 0) {
+                            const sx = px + shiftX;
+                            if (sx >= 0 && sx <= maxX) {
+                                const fx = shiftX > 0.01
+                                    ? Math.min(1, (maxX - sx) / edgeFeather)
+                                    : (shiftX < -0.01 ? Math.min(1, sx / edgeFeather) : 1);
+                                const localWRadar = wRadar * fx * fy;
+                                if (localWRadar > 0) {
+                                    const rVal = sampleGridBilinear(anchorGrid, w, maxX, maxY, sx, sy);
+                                    combined = localWRadar * rVal + (1 - localWRadar) * mVal;
+                                }
+                            }
+                        }
+                        blended[idx] = combined > 0.05 ? combined : 0;
+                    }
+                }
+
+                f.numericGrid = blended;
+                f.gridBounds = computeGridBounds(blended, h, w);
+                f.motionGrid = f.gridBounds ? downsampleNumericToMotionGrid(blended, h, w) : null;
+                didBlend = true;
+            }
+            return didBlend;
+        }
+
         recomputeMotionVectors() {
+            const isNumeric = isNumericPixelMode(this.tilePixelMode);
+            if (isNumeric) {
+                this.resampleModelFramesToCadence();
+                this.applyRadarToModelBlend();
+            }
             if (!this.config.smoothAnimation || this.radarFrames.length <= 1) {
                 this.motionVectors = [];
                 return;
             }
-            const scaleX = this.canvasWidth / MOTION_GRID_DIM;
-            const scaleY = this.canvasHeight / MOTION_GRID_DIM;
+            const refW = this.gridWidth || this.canvasWidth;
+            const refH = this.gridHeight || this.canvasHeight;
+            const scaleX = refW / MOTION_GRID_DIM;
+            const scaleY = refH / MOTION_GRID_DIM;
             const half = Math.floor(MOTION_GRID_DIM / 2);
             const rawGlobal = [];
-            const rawQuads = [[], [], [], []];
-            const quadRegions = [
-                [0, half, 0, half],
-                [0, half, half, MOTION_GRID_DIM],
-                [half, MOTION_GRID_DIM, 0, half],
-                [half, MOTION_GRID_DIM, half, MOTION_GRID_DIM]
-            ];
+            const rawQuads = isNumeric ? null : [[], [], [], []];
+            const quadRegions = isNumeric
+                ? null
+                : [
+                    [0, half, 0, half],
+                    [0, half, half, MOTION_GRID_DIM],
+                    [half, MOTION_GRID_DIM, 0, half],
+                    [half, MOTION_GRID_DIM, half, MOTION_GRID_DIM]
+                ];
 
             for (let i = 0; i < this.radarFrames.length - 1; i++) {
                 const fA = this.radarFrames[i];
@@ -1386,7 +1840,9 @@
                 if (!fA.motionGrid || !fB.motionGrid) {
                     const zero = { dx: 0, dy: 0, confidence: 0, dtScale };
                     rawGlobal.push(zero);
-                    for (let q = 0; q < 4; q++) rawQuads[q].push(zero);
+                    if (rawQuads) {
+                        for (let q = 0; q < 4; q++) rawQuads[q].push(zero);
+                    }
                     continue;
                 }
                 const gmv = estimateMotionVector(fA.motionGrid, fB.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, 10);
@@ -1395,28 +1851,34 @@
                 gmv.dtScale = dtScale;
                 rawGlobal.push(gmv);
 
-                for (let q = 0; q < 4; q++) {
-                    const [r0, r1, c0, c1] = quadRegions[q];
-                    const qmv = estimateMotionVectorRegion(fA.motionGrid, fB.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, r0, r1, c0, c1, 10);
-                    if (qmv.confidence > 0.25) {
-                        // Blend quadrant flow gently with global flow and clamp divergence to prevent edge shear
-                        const w = Math.min(0.55, qmv.confidence);
-                        const rawDx = (qmv.dx * scaleX) * w + gmv.dx * (1 - w);
-                        const rawDy = (qmv.dy * scaleY) * w + gmv.dy * (1 - w);
-                        const maxDelta = 3.0;
-                        rawQuads[q].push({
-                            dx: gmv.dx + Math.max(-maxDelta, Math.min(maxDelta, rawDx - gmv.dx)),
-                            dy: gmv.dy + Math.max(-maxDelta, Math.min(maxDelta, rawDy - gmv.dy)),
-                            confidence: qmv.confidence,
-                            dtScale
-                        });
-                    } else {
-                        rawQuads[q].push({ dx: gmv.dx, dy: gmv.dy, confidence: gmv.confidence * 0.5, dtScale });
+                if (rawQuads) {
+                    for (let q = 0; q < 4; q++) {
+                        const [r0, r1, c0, c1] = quadRegions[q];
+                        const qmv = estimateMotionVectorRegion(fA.motionGrid, fB.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, r0, r1, c0, c1, 10);
+                        if (qmv.confidence > 0.25) {
+                            // Blend quadrant flow gently with global flow and clamp divergence to prevent edge shear
+                            const w = Math.min(0.55, qmv.confidence);
+                            const rawDx = (qmv.dx * scaleX) * w + gmv.dx * (1 - w);
+                            const rawDy = (qmv.dy * scaleY) * w + gmv.dy * (1 - w);
+                            const maxDelta = 3.0;
+                            rawQuads[q].push({
+                                dx: gmv.dx + Math.max(-maxDelta, Math.min(maxDelta, rawDx - gmv.dx)),
+                                dy: gmv.dy + Math.max(-maxDelta, Math.min(maxDelta, rawDy - gmv.dy)),
+                                confidence: qmv.confidence,
+                                dtScale
+                            });
+                        } else {
+                            rawQuads[q].push({ dx: gmv.dx, dy: gmv.dy, confidence: gmv.confidence * 0.5, dtScale });
+                        }
                     }
                 }
             }
 
             const smGlobal = smoothMotionVectors(rawGlobal);
+            if (isNumeric) {
+                this.motionVectors = smGlobal;
+                return;
+            }
             const smQuads = rawQuads.map(smoothMotionVectors);
             this.motionVectors = smGlobal.map((g, i) => ({
                 dx: g.dx,
@@ -1434,7 +1896,7 @@
             }
             const mode = payload.renderMode === "tiles" ? "tiles" : "wms";
             this.renderMode = mode;
-            this.tilePixelMode = (payload.tilePixelMode === "yr-chroma" || payload.tilePixelMode === "dbz-raw")
+            this.tilePixelMode = isNumericPixelMode(payload.tilePixelMode)
                 ? payload.tilePixelMode
                 : "rgba";
             this.sourceBbox3857 = Array.isArray(payload.bbox3857) && payload.bbox3857.length === 4 && payload.bbox3857.every(Number.isFinite)
@@ -1447,6 +1909,10 @@
             this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
             this.syncCanvasDimensions(canvasEl, mapContainer);
 
+            if (this.motionRecomputeTimer) {
+                clearTimeout(this.motionRecomputeTimer);
+                this.motionRecomputeTimer = null;
+            }
             const seq = ++this.ingestSeq;
             const validFrames = payload.frames
                 .slice(0, MAX_GRID_FRAMES)
@@ -1454,13 +1920,29 @@
             if (validFrames.length === 0) return false;
 
             this.motionVectors = [];
-            this.radarFrames = validFrames.map(frame => {
+            this.modelSourceFrames = [];
+
+            const radarRaw = validFrames.filter(f => !f.isModelForecast);
+            const modelRaw = validFrames.filter(f => f.isModelForecast);
+            const shouldUnifyModelCadence = isNumericPixelMode(this.tilePixelMode)
+                && radarRaw.length >= 1
+                && modelRaw.length >= 1;
+
+            const createLoadableEntry = (frame) => {
+                const frameKind = (frame.sourceKind === "wms" || frame.sourceKind === "tiles") ? frame.sourceKind : mode;
+                const framePixelMode = (isNumericPixelMode(frame.pixelMode) || frame.pixelMode === "rgba")
+                    ? frame.pixelMode
+                    : this.tilePixelMode;
                 const entry = {
                     time: new Date(frame.timestamp),
                     mins: Number(frame.mins),
+                    sourceKind: frameKind,
+                    pixelMode: framePixelMode,
+                    isModelForecast: Boolean(frame.isModelForecast),
                     img: null,
                     loadedTiles: [],
                     composite: null,
+                    rawNumericGrid: null,
                     numericGrid: null,
                     gridBounds: null,
                     premul: null,
@@ -1469,228 +1951,142 @@
                     ready: false
                 };
 
-                if (mode === "wms") {
-                    this.loadBrowserImage(frame.frameUrl, seq, (img) => {
-                        entry.img = img;
-                        this.processFramePixels(entry);
-                        this.recomputeMotionVectors();
-                        this.lastDrawnKey = null;
-                        if (typeof this.onFrameReady === "function") this.onFrameReady();
-                    });
+                if (frameKind === "wms") {
+                    this.loadBrowserImage(
+                        frame.frameUrl,
+                        seq,
+                        (img) => {
+                            entry.img = img;
+                            this.processFramePixels(entry);
+                            this.scheduleMotionRecompute(seq);
+                            if (typeof this.onFrameReady === "function") this.onFrameReady();
+                        },
+                        () => {
+                            entry.ready = true;
+                            this.scheduleMotionRecompute(seq);
+                        }
+                    );
                 } else if (Array.isArray(frame.tiles) && frame.tiles.length > 0) {
                     const expected = frame.tiles.length;
                     let completed = 0;
-                    for (const t of frame.tiles) {
-                        this.loadBrowserImage(t.url, seq, (img) => {
-                            entry.loadedTiles.push({ x: t.x, y: t.y, tx: t.tx, img });
-                            completed++;
-                            if (completed === expected) {
+                    const onTileSettled = () => {
+                        completed++;
+                        if (completed === expected) {
+                            if (entry.loadedTiles.length > 0) {
                                 this.processFramePixels(entry);
-                                this.recomputeMotionVectors();
-                                this.lastDrawnKey = null;
-                                if (typeof this.onFrameReady === "function") this.onFrameReady();
+                            } else {
+                                entry.ready = true;
                             }
-                        });
+                            this.scheduleMotionRecompute(seq);
+                            if (typeof this.onFrameReady === "function") this.onFrameReady();
+                        }
+                    };
+                    for (const t of frame.tiles) {
+                        this.loadBrowserImage(
+                            t.url,
+                            seq,
+                            (img) => {
+                                entry.loadedTiles.push({ x: t.x, y: t.y, tx: t.tx, img });
+                                onTileSettled();
+                            },
+                            onTileSettled
+                        );
                     }
+                } else {
+                    entry.ready = true;
                 }
                 return entry;
-            });
+            };
 
-            this.lastDrawnKey = null;
+            if (shouldUnifyModelCadence) {
+                const radarEntries = radarRaw.map(createLoadableEntry);
+                this.modelSourceFrames = modelRaw.map(createLoadableEntry);
+
+                // Match the live radar's actual step interval (respecting frameStep config: 10, 15, 20, 30 min...)
+                let cadenceMin = parseFiniteNumber(this.config.frameStep, 10, 5, 60);
+                if (radarEntries.length >= 2) {
+                    const deltas = [];
+                    for (let i = 1; i < radarEntries.length; i++) {
+                        const d = Math.round(radarEntries[i].mins - radarEntries[i - 1].mins);
+                        if (d > 0) deltas.push(d);
+                    }
+                    if (deltas.length > 0) {
+                        deltas.sort((a, b) => a - b);
+                        cadenceMin = Math.max(5, Math.min(60, deltas[Math.floor(deltas.length / 2)]));
+                    }
+                }
+
+                const lastRadar = radarEntries[radarEntries.length - 1];
+                const anchorTimeMs = lastRadar.time.getTime() - lastRadar.mins * 60000;
+                const configuredFuture = parseFiniteNumber(this.config.timeFuture, 120, 0, 120);
+                const maxModelMin = Math.max(...this.modelSourceFrames.map(f => f.mins));
+                const maxReachable = Math.min(configuredFuture, maxModelMin);
+                const targetMaxMin = Math.floor(maxReachable / cadenceMin) * cadenceMin;
+
+                const uniformModelSlots = [];
+                for (let m = lastRadar.mins + cadenceMin; m <= targetMaxMin; m += cadenceMin) {
+                    uniformModelSlots.push({
+                        time: new Date(anchorTimeMs + m * 60000),
+                        mins: m,
+                        sourceKind: "resampled-model",
+                        pixelMode: this.tilePixelMode,
+                        isModelForecast: true,
+                        img: null,
+                        loadedTiles: [],
+                        composite: null,
+                        rawNumericGrid: null,
+                        numericGrid: null,
+                        gridBounds: null,
+                        premul: null,
+                        pixelBounds: null,
+                        motionGrid: null,
+                        ready: false
+                    });
+                }
+
+                this.radarFrames = [...radarEntries, ...uniformModelSlots];
+            } else {
+                this.radarFrames = validFrames.map(createLoadableEntry);
+            }
+
             return this.radarFrames.length > 0;
         }
 
         renderNumericAdvected(ctx, frameA, frameB, idxA, idxB, frac) {
-            const w = this.canvasWidth;
-            const h = this.canvasHeight;
-            const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.numericGrid);
-            const bA = frameA.gridBounds;
-            const bB = isMorphed ? frameB.gridBounds : null;
-
-            if (!bA && !bB) {
-                this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
-                if (this.hasRenderedPixels) {
-                    if (this.imageData32) this.imageData32.fill(0);
-                    else this.imageData.data.fill(0);
-                    if (typeof ctx.clearRect === "function") {
-                        ctx.clearRect(0, 0, w, h);
-                        this.lastRenderStats.cleared = true;
-                    }
-                    this.hasRenderedPixels = false;
-                }
-                return;
-            }
-
-            const gridA = frameA.numericGrid;
-            const gridB = frameB.numericGrid;
-            const data = this.imageData.data;
-            const data32 = this.imageData32;
-            const lut = this.colorLut;
-            const lut32 = this.colorLut32;
-            const invMax = 1 / LUT_MAX_MMH;
-            const lutMaxIdx = LUT_SIZE - 1;
-
-            const mv = isMorphed && this.motionVectors[idxA] ? this.motionVectors[idxA] : { dx: 0, dy: 0 };
-            const shiftAx = -frac * mv.dx;
-            const shiftAy = -frac * mv.dy;
-            const shiftBx = (1 - frac) * mv.dx;
-            const shiftBy = (1 - frac) * mv.dy;
-            const invFrac = 1 - frac;
-            const maxX = w - 1;
-            const maxY = h - 1;
-
-            let minX = w;
-            let maxXActive = -1;
-            let minY = h;
-            let maxYActive = -1;
-            if (bA) {
-                const sX = isMorphed ? shiftAx : 0;
-                const sY = isMorphed ? shiftAy : 0;
-                minX = Math.min(minX, Math.floor(bA.minCol - 1 - sX));
-                maxXActive = Math.max(maxXActive, Math.ceil(bA.maxCol + 1 - sX));
-                minY = Math.min(minY, Math.floor(bA.minRow - 1 - sY));
-                maxYActive = Math.max(maxYActive, Math.ceil(bA.maxRow + 1 - sY));
-            }
-            if (bB) {
-                minX = Math.min(minX, Math.floor(bB.minCol - 1 - shiftBx));
-                maxXActive = Math.max(maxXActive, Math.ceil(bB.maxCol + 1 - shiftBx));
-                minY = Math.min(minY, Math.floor(bB.minRow - 1 - shiftBy));
-                maxYActive = Math.max(maxYActive, Math.ceil(bB.maxRow + 1 - shiftBy));
-            }
-
-            let dirtyMinX = w;
-            let dirtyMinY = h;
-            let dirtyMaxX = -1;
-            let dirtyMaxY = -1;
-            let anyNonZero = false;
-
-            for (let py = 0; py < h; py++) {
-                const rowBase = py * w;
-                const inY = py >= minY && py <= maxYActive;
-                for (let px = 0; px < w; px++) {
-                    const i = rowBase + px;
-                    let rate = 0;
-
-                    if (inY && px >= minX && px <= maxXActive) {
-                        if (isMorphed) {
-                            let va = 0;
-                            let inA = false;
-                            if (bA && gridA) {
-                                const ca = px + shiftAx;
-                                const ra = py + shiftAy;
-                                if (ca >= 0 && ra >= 0 && ca <= maxX && ra <= maxY) {
-                                    inA = true;
-                                    const c0 = ca | 0;
-                                    const r0 = ra | 0;
-                                    const c1 = c0 < maxX ? c0 + 1 : c0;
-                                    const r1 = r0 < maxY ? r0 + 1 : r0;
-                                    const fc = ca - c0;
-                                    const fr = ra - r0;
-                                    const r0Off = r0 * w;
-                                    const r1Off = r1 * w;
-                                    va = (gridA[r0Off + c0] + (gridA[r0Off + c1] - gridA[r0Off + c0]) * fc) * (1 - fr)
-                                        + (gridA[r1Off + c0] + (gridA[r1Off + c1] - gridA[r1Off + c0]) * fc) * fr;
-                                }
-                            }
-                            let vb = 0;
-                            let inB = false;
-                            if (bB && gridB) {
-                                const cb = px + shiftBx;
-                                const rb = py + shiftBy;
-                                if (cb >= 0 && rb >= 0 && cb <= maxX && rb <= maxY) {
-                                    inB = true;
-                                    const c0 = cb | 0;
-                                    const r0 = rb | 0;
-                                    const c1 = c0 < maxX ? c0 + 1 : c0;
-                                    const r1 = r0 < maxY ? r0 + 1 : r0;
-                                    const fc = cb - c0;
-                                    const fr = rb - r0;
-                                    const r0Off = r0 * w;
-                                    const r1Off = r1 * w;
-                                    vb = (gridB[r0Off + c0] + (gridB[r0Off + c1] - gridB[r0Off + c0]) * fc) * (1 - fr)
-                                        + (gridB[r1Off + c0] + (gridB[r1Off + c1] - gridB[r1Off + c0]) * fc) * fr;
-                                }
-                            }
-                            const wSum = (inA ? invFrac : 0) + (inB ? frac : 0);
-                            rate = wSum > 0 ? (invFrac * va + frac * vb) / wSum : 0;
-                        } else if (gridA) {
-                            rate = gridA[i];
-                        }
-                    }
-
-                    if (data32) {
-                        let nextPx = 0;
-                        if (rate > 0.06) {
-                            const norm = rate >= LUT_MAX_MMH ? 1 : Math.sqrt(rate * invMax);
-                            nextPx = lut32[Math.round(norm * lutMaxIdx)];
-                            anyNonZero = true;
-                        }
-                        if (data32[i] !== nextPx) {
-                            data32[i] = nextPx;
-                            if (px < dirtyMinX) dirtyMinX = px;
-                            if (px > dirtyMaxX) dirtyMaxX = px;
-                            if (py < dirtyMinY) dirtyMinY = py;
-                            if (py > dirtyMaxY) dirtyMaxY = py;
-                        }
-                    } else {
-                        const outOff = i * 4;
-                        if (rate <= 0.06) {
-                            if (data[outOff + 3] !== 0) {
-                                data[outOff] = 0;
-                                data[outOff + 1] = 0;
-                                data[outOff + 2] = 0;
-                                data[outOff + 3] = 0;
-                                if (px < dirtyMinX) dirtyMinX = px;
-                                if (px > dirtyMaxX) dirtyMaxX = px;
-                                if (py < dirtyMinY) dirtyMinY = py;
-                                if (py > dirtyMaxY) dirtyMaxY = py;
-                            }
-                        } else {
-                            const norm = rate >= LUT_MAX_MMH ? 1 : Math.sqrt(rate * invMax);
-                            const lutOff = Math.round(norm * lutMaxIdx) * 4;
-                            anyNonZero = true;
-                            data[outOff] = lut[lutOff];
-                            data[outOff + 1] = lut[lutOff + 1];
-                            data[outOff + 2] = lut[lutOff + 2];
-                            data[outOff + 3] = lut[lutOff + 3];
-                            if (px < dirtyMinX) dirtyMinX = px;
-                            if (px > dirtyMaxX) dirtyMaxX = px;
-                            if (py < dirtyMinY) dirtyMinY = py;
-                            if (py > dirtyMaxY) dirtyMaxY = py;
-                        }
-                    }
-                }
-            }
-
-            this.hasRenderedPixels = anyNonZero;
-            this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
-            if (typeof ctx.putImageData === "function" && dirtyMaxX >= dirtyMinX) {
-                const dw = dirtyMaxX - dirtyMinX + 1;
-                const dh = dirtyMaxY - dirtyMinY + 1;
-                ctx.putImageData(this.imageData, 0, 0, dirtyMinX, dirtyMinY, dw, dh);
-                this.lastRenderStats.uploaded = true;
-                this.lastRenderStats.dirtyRatio = (dw * dh) / (w * h);
-            }
+            const sameDims = frameA.gridW === frameB.gridW && frameA.gridH === frameB.gridH;
+            const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.numericGrid) && sameDims;
+            const gw = frameA.gridW || this.canvasWidth;
+            const gh = frameA.gridH || this.canvasHeight;
+            const pad = Number.isFinite(frameA.gridPad) ? frameA.gridPad : 0;
+            renderNumericAdvectedField(this, ctx, {
+                gridA: frameA.numericGrid,
+                gridB: frameB.numericGrid,
+                bA: frameA.gridBounds,
+                bB: isMorphed ? frameB.gridBounds : null,
+                rows: gh,
+                cols: gw,
+                padX: pad,
+                padY: pad,
+                isMorphed,
+                idxA,
+                frac,
+                normalizeEdges: true
+            });
         }
 
         renderRgbaAdvected(ctx, frameA, frameB, idxA, idxB, frac) {
             const w = this.canvasWidth;
             const h = this.canvasHeight;
-            const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.premul);
+            const gw = frameA.gridW || w;
+            const gh = frameA.gridH || h;
+            const pad = Number.isFinite(frameA.gridPad) ? frameA.gridPad : 0;
+            const sameDims = frameA.gridW === frameB.gridW && frameA.gridH === frameB.gridH;
+            const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.premul) && sameDims;
             const bA = frameA.pixelBounds;
             const bB = isMorphed ? frameB.pixelBounds : null;
 
             if (!bA && !bB) {
-                this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
-                if (this.hasRenderedPixels) {
-                    if (this.imageData32) this.imageData32.fill(0);
-                    else this.imageData.data.fill(0);
-                    if (typeof ctx.clearRect === "function") {
-                        ctx.clearRect(0, 0, w, h);
-                        this.lastRenderStats.cleared = true;
-                    }
-                    this.hasRenderedPixels = false;
-                }
+                clearRendererIfNeeded(this, ctx);
                 return;
             }
 
@@ -1699,43 +2095,43 @@
             const out = this.imageData.data;
             const opacity = clampOpacity(this.config.radarOpacity, 0.75);
 
+            const zeroFlow = { dx: 0, dy: 0 };
             const mv = isMorphed && this.motionVectors[idxA]
                 ? this.motionVectors[idxA]
-                : { dx: 0, dy: 0, q00: { dx: 0, dy: 0 }, q10: { dx: 0, dy: 0 }, q01: { dx: 0, dy: 0 }, q11: { dx: 0, dy: 0 } };
+                : { dx: 0, dy: 0, q00: zeroFlow, q10: zeroFlow, q01: zeroFlow, q11: zeroFlow };
             const q00 = mv.q00 || mv;
             const q10 = mv.q10 || mv;
             const q01 = mv.q01 || mv;
             const q11 = mv.q11 || mv;
             const maxShiftX = Math.max(Math.abs(q00.dx), Math.abs(q10.dx), Math.abs(q01.dx), Math.abs(q11.dx));
             const maxShiftY = Math.max(Math.abs(q00.dy), Math.abs(q10.dy), Math.abs(q01.dy), Math.abs(q11.dy));
-            const lowFlow = maxShiftX < 0.75 && maxShiftY < 0.75;
-            const blendT = lowFlow ? smoothstep(0, 1, frac) : frac;
+            const blendT = (maxShiftX < 0.75 && maxShiftY < 0.75) ? smoothstep(0, 1, frac) : frac;
             const invBlendT = 1 - blendT;
             const invFrac = 1 - frac;
-            const maxX = w - 1;
-            const maxY = h - 1;
-            const invW = 1 / Math.max(1, maxX);
-            const invH = 1 / Math.max(1, maxY);
+            const maxX = gw - 1;
+            const maxY = gh - 1;
+            const invW = 1 / Math.max(1, w - 1);
+            const invH = 1 / Math.max(1, h - 1);
 
-            let minX = w;
+            let minX = gw;
             let maxXActive = -1;
-            let minY = h;
+            let minY = gh;
             let maxYActive = -1;
             if (bA) {
                 const padX = isMorphed ? Math.ceil(frac * maxShiftX) + 2 : 1;
                 const padY = isMorphed ? Math.ceil(frac * maxShiftY) + 2 : 1;
-                minX = Math.min(minX, bA.minX - padX);
-                maxXActive = Math.max(maxXActive, bA.maxX + padX);
-                minY = Math.min(minY, bA.minY - padY);
-                maxYActive = Math.max(maxYActive, bA.maxY + padY);
+                minX = Math.min(minX, bA.minX === 0 ? 0 : bA.minX - padX);
+                maxXActive = Math.max(maxXActive, bA.maxX === maxX ? maxX : bA.maxX + padX);
+                minY = Math.min(minY, bA.minY === 0 ? 0 : bA.minY - padY);
+                maxYActive = Math.max(maxYActive, bA.maxY === maxY ? maxY : bA.maxY + padY);
             }
             if (bB) {
                 const padX = Math.ceil(invFrac * maxShiftX) + 2;
                 const padY = Math.ceil(invFrac * maxShiftY) + 2;
-                minX = Math.min(minX, bB.minX - padX);
-                maxXActive = Math.max(maxXActive, bB.maxX + padX);
-                minY = Math.min(minY, bB.minY - padY);
-                maxYActive = Math.max(maxYActive, bB.maxY + padY);
+                minX = Math.min(minX, bB.minX === 0 ? 0 : bB.minX - padX);
+                maxXActive = Math.max(maxXActive, bB.maxX === maxX ? maxX : bB.maxX + padX);
+                minY = Math.min(minY, bB.minY === 0 ? 0 : bB.minY - padY);
+                maxYActive = Math.max(maxYActive, bB.maxY === maxY ? maxY : bB.maxY + padY);
             }
 
             let dirtyMinX = w;
@@ -1743,10 +2139,12 @@
             let dirtyMaxX = -1;
             let dirtyMaxY = -1;
             let anyNonZero = false;
+            const acc = { pr: 0, pg: 0, pb: 0, pa: 0 };
 
             for (let py = 0; py < h; py++) {
                 const rowBase = py * w;
-                const inY = py >= minY && py <= maxYActive;
+                const gy = py + pad;
+                const inY = gy >= minY && gy <= maxYActive;
                 const uy = py * invH;
                 const dxTop = q00.dx + (q01.dx - q00.dx) * uy;
                 const dxBot = q10.dx + (q11.dx - q10.dx) * uy;
@@ -1754,94 +2152,40 @@
                 const dyBot = q10.dy + (q11.dy - q10.dy) * uy;
                 for (let px = 0; px < w; px++) {
                     const outOff = (rowBase + px) * 4;
-                    let pr = 0;
-                    let pg = 0;
-                    let pb = 0;
-                    let pa = 0;
+                    const gx = px + pad;
+                    acc.pr = 0;
+                    acc.pg = 0;
+                    acc.pb = 0;
+                    acc.pa = 0;
 
-                    if (inY && px >= minX && px <= maxXActive) {
+                    if (inY && gx >= minX && gx <= maxXActive) {
                         if (isMorphed) {
                             const ux = px * invW;
                             const localDx = dxTop + (dxBot - dxTop) * ux;
                             const localDy = dyTop + (dyBot - dyTop) * ux;
-                            let inA = false;
-                            let inB = false;
-                            if (bA && pA) {
-                                const xa = px - frac * localDx;
-                                const ya = py - frac * localDy;
-                                if (xa >= 0 && ya >= 0 && xa <= maxX && ya <= maxY) {
-                                    inA = true;
-                                    const x0 = xa | 0;
-                                    const y0 = ya | 0;
-                                    const x1 = x0 < maxX ? x0 + 1 : x0;
-                                    const y1 = y0 < maxY ? y0 + 1 : y0;
-                                    const fx = xa - x0;
-                                    const fy = ya - y0;
-                                    const w00 = (1 - fx) * (1 - fy);
-                                    const w10 = fx * (1 - fy);
-                                    const w01 = (1 - fx) * fy;
-                                    const w11 = fx * fy;
-                                    const o00 = (y0 * w + x0) * 4;
-                                    const o10 = (y0 * w + x1) * 4;
-                                    const o01 = (y1 * w + x0) * 4;
-                                    const o11 = (y1 * w + x1) * 4;
-                                    const aa = pA[o00 + 3] * w00 + pA[o10 + 3] * w10 + pA[o01 + 3] * w01 + pA[o11 + 3] * w11;
-                                    if (aa > 1) {
-                                        pr += invBlendT * (pA[o00] * w00 + pA[o10] * w10 + pA[o01] * w01 + pA[o11] * w11);
-                                        pg += invBlendT * (pA[o00 + 1] * w00 + pA[o10 + 1] * w10 + pA[o01 + 1] * w01 + pA[o11 + 1] * w11);
-                                        pb += invBlendT * (pA[o00 + 2] * w00 + pA[o10 + 2] * w10 + pA[o01 + 2] * w01 + pA[o11 + 2] * w11);
-                                        pa += invBlendT * aa;
-                                    }
-                                }
-                            }
-                            if (bB && pB) {
-                                const xb = px + invFrac * localDx;
-                                const yb = py + invFrac * localDy;
-                                if (xb >= 0 && yb >= 0 && xb <= maxX && yb <= maxY) {
-                                    inB = true;
-                                    const x0 = xb | 0;
-                                    const y0 = yb | 0;
-                                    const x1 = x0 < maxX ? x0 + 1 : x0;
-                                    const y1 = y0 < maxY ? y0 + 1 : y0;
-                                    const fx = xb - x0;
-                                    const fy = yb - y0;
-                                    const w00 = (1 - fx) * (1 - fy);
-                                    const w10 = fx * (1 - fy);
-                                    const w01 = (1 - fx) * fy;
-                                    const w11 = fx * fy;
-                                    const o00 = (y0 * w + x0) * 4;
-                                    const o10 = (y0 * w + x1) * 4;
-                                    const o01 = (y1 * w + x0) * 4;
-                                    const o11 = (y1 * w + x1) * 4;
-                                    const ab = pB[o00 + 3] * w00 + pB[o10 + 3] * w10 + pB[o01 + 3] * w01 + pB[o11 + 3] * w11;
-                                    if (ab > 1) {
-                                        pr += blendT * (pB[o00] * w00 + pB[o10] * w10 + pB[o01] * w01 + pB[o11] * w11);
-                                        pg += blendT * (pB[o00 + 1] * w00 + pB[o10 + 1] * w10 + pB[o01 + 1] * w01 + pB[o11 + 1] * w11);
-                                        pb += blendT * (pB[o00 + 2] * w00 + pB[o10 + 2] * w10 + pB[o01 + 2] * w01 + pB[o11 + 2] * w11);
-                                        pa += blendT * ab;
-                                    }
-                                }
-                            }
-                            // Normalize near viewport borders when one advected coordinate falls off-canvas
-                            const wSum = (inA ? invBlendT : 0) + (inB ? blendT : 0);
-                            if (wSum > 0 && wSum < 0.999) {
-                                const invWSum = 1 / wSum;
-                                pr *= invWSum;
-                                pg *= invWSum;
-                                pb *= invWSum;
-                                pa *= invWSum;
-                            }
+                            const xa = gx - frac * localDx;
+                            const ya = gy - frac * localDy;
+                            const xaC = xa < 0 ? 0 : (xa > maxX ? maxX : xa);
+                            const yaC = ya < 0 ? 0 : (ya > maxY ? maxY : ya);
+                            if (bA && pA) addPremulBilinearSample(pA, gw, maxX, maxY, xaC, yaC, invBlendT, acc);
+
+                            const xb = gx + invFrac * localDx;
+                            const yb = gy + invFrac * localDy;
+                            const xbC = xb < 0 ? 0 : (xb > maxX ? maxX : xb);
+                            const ybC = yb < 0 ? 0 : (yb > maxY ? maxY : yb);
+                            if (bB && pB) addPremulBilinearSample(pB, gw, maxX, maxY, xbC, ybC, blendT, acc);
                         } else if (pA) {
-                            pa = pA[outOff + 3];
-                            if (pa > 1) {
-                                pr = pA[outOff];
-                                pg = pA[outOff + 1];
-                                pb = pA[outOff + 2];
+                            const srcOff = (gy * gw + gx) * 4;
+                            if (pA[srcOff + 3] > 1) {
+                                acc.pr = pA[srcOff];
+                                acc.pg = pA[srcOff + 1];
+                                acc.pb = pA[srcOff + 2];
+                                acc.pa = pA[srcOff + 3];
                             }
                         }
                     }
 
-                    if (pa <= 2) {
+                    if (acc.pa <= 2) {
                         if (out[outOff + 3] !== 0) {
                             out[outOff] = 0;
                             out[outOff + 1] = 0;
@@ -1854,11 +2198,11 @@
                         }
                     } else {
                         anyNonZero = true;
-                        const invA = 255 / pa;
-                        const nr = Math.min(255, Math.round(pr * invA));
-                        const ng = Math.min(255, Math.round(pg * invA));
-                        const nb = Math.min(255, Math.round(pb * invA));
-                        const na = Math.min(255, Math.round(pa * opacity));
+                        const invA = 255 / acc.pa;
+                        const nr = Math.min(255, Math.round(acc.pr * invA));
+                        const ng = Math.min(255, Math.round(acc.pg * invA));
+                        const nb = Math.min(255, Math.round(acc.pb * invA));
+                        const na = Math.min(255, Math.round(acc.pa * opacity));
                         if (out[outOff] !== nr || out[outOff + 1] !== ng || out[outOff + 2] !== nb || out[outOff + 3] !== na) {
                             out[outOff] = nr;
                             out[outOff + 1] = ng;
@@ -1874,70 +2218,76 @@
             }
 
             this.hasRenderedPixels = anyNonZero;
-            this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
-            if (typeof ctx.putImageData === "function" && dirtyMaxX >= dirtyMinX) {
-                const dw = dirtyMaxX - dirtyMinX + 1;
-                const dh = dirtyMaxY - dirtyMinY + 1;
-                ctx.putImageData(this.imageData, 0, 0, dirtyMinX, dirtyMinY, dw, dh);
-                this.lastRenderStats.uploaded = true;
-                this.lastRenderStats.dirtyRatio = (dw * dh) / (w * h);
-            }
+            commitDirtyRect(this, ctx, dirtyMinX, dirtyMinY, dirtyMaxX, dirtyMaxY);
         }
 
         renderAtProgress(progressFloat, canvasEl) {
             if (this.radarFrames.length === 0) return null;
-            const total = this.radarFrames.length;
-            const safeProgress = Number.isFinite(progressFloat) ? progressFloat : 0;
-            const clamped = Math.max(0, Math.min(safeProgress, total - 1));
-            const idxA = Math.floor(clamped);
-            const idxB = Math.min(idxA + 1, total - 1);
-            const frac = clamped - idxA;
+            const { idxA, idxB, frac, rounded } = resolveProgressFrameIndices(progressFloat, this.radarFrames.length);
 
             const ctx = canvasEl && typeof canvasEl.getContext === "function" ? canvasEl.getContext("2d") : null;
             if (ctx && this.canvasWidth > 0 && this.canvasHeight > 0) {
+                if (canvasEl.width !== this.canvasWidth || canvasEl.height !== this.canvasHeight) {
+                    canvasEl.width = this.canvasWidth;
+                    canvasEl.height = this.canvasHeight;
+                    zeroImageData(this);
+                    this.hasRenderedPixels = false;
+                }
                 const frameA = this.radarFrames[idxA];
                 const frameB = this.radarFrames[idxB];
 
-                const isNumeric = this.tilePixelMode === "yr-chroma" || this.tilePixelMode === "dbz-raw";
+                const isNumeric = isNumericPixelMode(this.tilePixelMode);
                 if (isNumeric && (frameA.numericGrid || frameB.numericGrid) && this.imageData) {
                     const useA = frameA.numericGrid ? frameA : frameB;
                     const useB = frameB.numericGrid ? frameB : useA;
-                    this.renderNumericAdvected(ctx, useA, useB, idxA, idxB, frac);
-                    return Math.min(Math.round(clamped), total - 1);
+                    const sameFrame = useA === useB;
+                    this.renderNumericAdvected(ctx, useA, useB, idxA, sameFrame ? idxA : idxB, sameFrame ? 0 : frac);
+                    return rounded;
                 }
 
                 if ((frameA.premul || frameB.premul) && this.imageData) {
                     const useA = frameA.premul ? frameA : frameB;
                     const useB = frameB.premul ? frameB : useA;
-                    this.renderRgbaAdvected(ctx, useA, useB, idxA, idxB, frac);
-                    return Math.min(Math.round(clamped), total - 1);
+                    const sameFrame = useA === useB;
+                    this.renderRgbaAdvected(ctx, useA, useB, idxA, sameFrame ? idxA : idxB, sameFrame ? 0 : frac);
+                    return rounded;
                 }
 
                 // Fallback direct draw when getImageData is unavailable (e.g. minimal mock environments)
                 const srcA = frameA.composite || frameA.img;
                 const srcB = frameB.composite || frameB.img;
-                if (typeof ctx.clearRect === "function") ctx.clearRect(0, 0, this.canvasWidth, this.canvasHeight);
-                if (typeof ctx.drawImage === "function" && (srcA || srcB)) {
-                    const opacity = clampOpacity(this.config.radarOpacity, 0.75);
-                    ctx.globalAlpha = opacity;
-                    ctx.drawImage(srcA || srcB, 0, 0, this.canvasWidth, this.canvasHeight);
-                    ctx.globalAlpha = 1;
-                    this.lastRenderStats = { uploaded: true, cleared: false, dirtyRatio: 1 };
+                if (srcA || srcB) {
+                    if (typeof ctx.clearRect === "function") ctx.clearRect(0, 0, this.canvasWidth, this.canvasHeight);
+                    zeroImageData(this);
+                    this.hasRenderedPixels = false;
+                    if (typeof ctx.drawImage === "function") {
+                        const opacity = clampOpacity(this.config.radarOpacity, 0.75);
+                        ctx.globalAlpha = opacity;
+                        ctx.drawImage(srcA || srcB, 0, 0, this.canvasWidth, this.canvasHeight);
+                        ctx.globalAlpha = 1;
+                        this.lastRenderStats = { uploaded: true, cleared: false, dirtyRatio: 1 };
+                    }
                 }
             }
-            return Math.min(Math.round(clamped), total - 1);
+            return rounded;
         }
 
         dispose() {
             this.ingestSeq++;
+            if (this.motionRecomputeTimer) {
+                clearTimeout(this.motionRecomputeTimer);
+                this.motionRecomputeTimer = null;
+            }
             this.radarFrames = [];
+            this.modelSourceFrames = [];
             this.motionVectors = [];
             this.sourceBbox3857 = null;
             this.viewportBbox3857 = null;
             this.imageData = null;
             this.imageData32 = null;
             this.hasRenderedPixels = false;
-            this.lastDrawnKey = null;
+            this.scratchCanvas = null;
+            this.scratchCtx = null;
             this.onFrameReady = null;
             this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
         }
@@ -1969,6 +2319,7 @@
         applyYrChromaKey,
         decodeYrImageDataToMmH,
         decodeDbzRawImageDataToMmH,
+        decodeIemN0qImageDataToMmH,
         extractPremultipliedFrameData,
         renderOsmBasemap,
         RadarGridRenderer,

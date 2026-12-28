@@ -1,16 +1,21 @@
 "use strict";
 
-const zlib = require("node:zlib");
 const {
     createRateLimiter,
     fetchSafeJson,
+    fetchWithMetaCache,
     fetchCachedImageUrl,
     computeVisibleTiles,
+    computeCenterTilePixel,
     selectFrameTimestamps,
     sanitizeHttpsUrl,
     parseFiniteNumber,
+    isInsideUsConus,
+    samplePngCenter3x3,
+    buildRadarAnalysisFromTimeline,
     mapWithConcurrency
 } = require("./base.js");
+const { fetchHrrrExtensionFrames } = require("./iem.js");
 
 const DEFAULT_LIBREWXR_URL = "https://api.librewxr.net/public/weather-maps.json";
 const LIBREWXR_MAX_ZOOM = 9;
@@ -37,197 +42,106 @@ function getEffectiveApiUrl(config) {
  * Averages a 3x3 neighborhood around (px, py) to avoid single-pixel radar speckle.
  */
 function sampleDbzPngMmH(buf, px, py) {
-    if (!Buffer.isBuffer(buf) || buf.length < 33) return 0;
-    try {
-        const w = buf.readUInt32BE(16);
-        const h = buf.readUInt32BE(20);
-        const bitDepth = buf[24];
-        const colorType = buf[25];
-        if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || bitDepth !== 8) return 0;
-
-        let pos = 8;
-        const idats = [];
-        let plte = null;
-        let trns = null;
-        while (pos + 12 <= buf.length) {
-            const len = buf.readUInt32BE(pos);
-            const type = buf.toString("ascii", pos + 4, pos + 8);
-            const dataEnd = pos + 8 + len;
-            if (dataEnd > buf.length) break;
-            const data = buf.subarray(pos + 8, dataEnd);
-            if (type === "IDAT") idats.push(data);
-            else if (type === "PLTE") plte = data;
-            else if (type === "tRNS") trns = data;
-            pos += 12 + len;
-        }
-        if (idats.length === 0) return 0;
-
-        const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
-        const stride = w * bpp;
-        const raw = zlib.inflateSync(Buffer.concat(idats), { maxOutputLength: (stride + 1) * h + 64 });
-        const maxRow = Math.min(h - 1, Math.max(0, py + 1));
-        const minRow = Math.max(0, py - 1);
-        const minCol = Math.max(0, px - 1);
-        const maxCol = Math.min(w - 1, px + 1);
-
-        let prev = Buffer.alloc(stride);
-        let curr = Buffer.alloc(stride);
-        let sumMmh = 0;
-        let count = 0;
-
-        for (let y = 0; y <= maxRow; y++) {
-            const rowStart = y * (stride + 1);
-            if (rowStart + stride >= raw.length) break;
-            const f = raw[rowStart];
-            const srcOff = rowStart + 1;
-            for (let x = 0; x < stride; x++) {
-                const rawB = raw[srcOff + x];
-                const a = x >= bpp ? curr[x - bpp] : 0;
-                const b = prev[x];
-                const c = x >= bpp ? prev[x - bpp] : 0;
-                let val = rawB;
-                if (f === 1) val = (rawB + a) & 255;
-                else if (f === 2) val = (rawB + b) & 255;
-                else if (f === 3) val = (rawB + ((a + b) >> 1)) & 255;
-                else if (f === 4) {
-                    const p = a + b - c;
-                    const pa = Math.abs(p - a);
-                    const pb = Math.abs(p - b);
-                    const pc = Math.abs(p - c);
-                    const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
-                    val = (rawB + pr) & 255;
-                }
-                curr[x] = val;
-            }
-
-            if (y >= minRow) {
-                for (let x = minCol; x <= maxCol; x++) {
-                    const off = x * bpp;
-                    let r = 0;
-                    let alpha = 0;
-                    if (colorType === 3) {
-                        const idx = curr[off];
-                        alpha = trns && idx < trns.length ? trns[idx] : 255;
-                        r = plte && idx * 3 + 2 < plte.length ? plte[idx * 3] : 0;
-                    } else if (colorType === 6) {
-                        r = curr[off];
-                        alpha = curr[off + 3];
-                    } else if (colorType === 4) {
-                        r = curr[off];
-                        alpha = curr[off + 1];
-                    } else {
-                        r = curr[off];
-                        alpha = r > 0 ? 255 : 0;
-                    }
-                    if (alpha >= 16 && r > 36) {
-                        const dbz = r - 32;
-                        sumMmh += Math.pow(10, (dbz - 23.0103) / 16);
-                    }
-                    count++;
-                }
-            }
-
-            if (y < maxRow) {
-                const tmp = prev;
-                prev = curr;
-                curr = tmp;
-            }
-        }
-        return count > 0 ? Number((sumMmh / count).toFixed(2)) : 0;
-    } catch {
-        return 0;
-    }
-}
-
-function buildRadarAnalysisFromTimeline(timeline, minPrecipitation = 0.1) {
-    if (!Array.isArray(timeline) || timeline.length === 0) return null;
-    const thresholdMmH = Math.max(0, Number(minPrecipitation) || 0);
-    const isWet = (rate) => rate > 0 && (thresholdMmH === 0 ? true : rate >= thresholdMmH);
-
-    const firstWetIdx = timeline.findIndex(pt => isWet(pt.rateMmH));
-    const centerPeakMmH = timeline.reduce((max, pt) => Math.max(max, pt.rateMmH), 0);
-
-    if (firstWetIdx === -1) {
-        return {
-            hasPrecipitation: false,
-            rainSummary: null,
-            rainTimeline: timeline,
-            stats: { centerPeakMmH, areaPeakMmH: centerPeakMmH }
-        };
-    }
-
-    const firstWet = timeline[firstWetIdx];
-    const isOngoing = firstWet.mins <= 0;
-    const startsInMin = isOngoing ? 0 : Math.max(5, Math.round(firstWet.mins / 5) * 5);
-    const stepMin = timeline.length >= 2
-        ? Math.max(5, Math.round(timeline[1].mins - timeline[0].mins))
-        : 10;
-
-    let lastWetIdx = firstWetIdx;
-    let peakRateMmH = firstWet.rateMmH;
-    for (let i = firstWetIdx + 1; i < timeline.length; i++) {
-        if (isWet(timeline[i].rateMmH)) {
-            lastWetIdx = i;
-            if (timeline[i].rateMmH > peakRateMmH) peakRateMmH = timeline[i].rateMmH;
-        } else {
-            break;
-        }
-    }
-
-    return {
-        hasPrecipitation: true,
-        rainSummary: {
-            isNearbyOnly: false,
-            isOngoing,
-            startsInMin,
-            durationMin: ((lastWetIdx - firstWetIdx) + 1) * stepMin,
-            continuesBeyondForecast: lastWetIdx === timeline.length - 1,
-            peakRateMmH,
-            firstTimestampMs: firstWet.timestampMs,
-            firstTimestamp: new Date(firstWet.timestampMs).toISOString()
-        },
-        rainTimeline: timeline,
-        stats: { centerPeakMmH, areaPeakMmH: centerPeakMmH }
-    };
+    return samplePngCenter3x3(buf, px, py, (r, _g, _b, alpha) => {
+        if (alpha < 16 || r <= 36) return 0;
+        const dbz = r - 32;
+        return Math.pow(10, (dbz - 23.0103) / 16);
+    });
 }
 
 async function fetchMetadata(apiUrl, metadataCache, log) {
     const cacheKey = `librewxr:meta:${apiUrl}`;
-    const cached = metadataCache.get(cacheKey);
-    if (cached) return cached;
+    const fetcher = async () => {
+        log("DEBUG", `[LibreWXR] Fetching index: ${apiUrl}`);
+        const data = await fetchSafeJson(apiUrl, 256 * 1024, "LibreWXR API");
+        const isDefaultApi = apiUrl === DEFAULT_LIBREWXR_URL;
+        let host = sanitizeHttpsUrl(data?.host, { allowPrivateLan: false })?.replace(/\/$/, "") || null;
+        if (!host && !isDefaultApi) {
+            // For self-hosted customApiUrl, allow a private-LAN tile host ONLY if it shares the exact configured origin
+            const candidate = sanitizeHttpsUrl(data?.host, { allowPrivateLan: true });
+            if (candidate) {
+                try {
+                    if (new URL(candidate).origin === new URL(apiUrl).origin) {
+                        host = candidate.replace(/\/$/, "");
+                    }
+                } catch {
+                    host = null;
+                }
+            }
+        }
+        if (!host) {
+            const err = new Error("LibreWXR response missing valid public HTTPS host");
+            err.errorCode = "INVALID_RESPONSE";
+            throw err;
+        }
 
-    log("DEBUG", `[LibreWXR] Fetching index: ${apiUrl}`);
-    const data = await fetchSafeJson(apiUrl, 256 * 1024, "LibreWXR API");
-    const host = sanitizeHttpsUrl(data?.host)?.replace(/\/$/, "");
-    if (!host) {
-        const err = new Error("LibreWXR response missing valid HTTPS host");
-        err.errorCode = "INVALID_RESPONSE";
-        throw err;
-    }
+        const past = Array.isArray(data?.radar?.past) ? data.radar.past : [];
+        const nowcast = Array.isArray(data?.radar?.nowcast) ? data.radar.nowcast : [];
+        const byTs = new Map();
+        let latestPastMs = 0;
 
-    const past = Array.isArray(data?.radar?.past) ? data.radar.past : [];
-    const nowcast = Array.isArray(data?.radar?.nowcast) ? data.radar.nowcast : [];
-    const byTs = new Map();
-    let latestPastMs = 0;
+        const isSafePath = (p) => typeof p === "string" && /^\/[a-zA-Z0-9/_.-]+$/.test(p) && !p.startsWith("//") && !p.includes("..");
 
-    for (const item of past) {
-        const ts = Number(item?.time) * 1000;
-        if (Number.isFinite(ts) && typeof item?.path === "string" && item.path.startsWith("/")) {
-            if (ts > latestPastMs) latestPastMs = ts;
-            byTs.set(ts, { ts, path: item.path, isForecast: false });
+        for (const item of past) {
+            const ts = Number(item?.time) * 1000;
+            if (Number.isFinite(ts) && isSafePath(item?.path)) {
+                if (ts > latestPastMs) latestPastMs = ts;
+                byTs.set(ts, { ts, path: item.path, isForecast: false });
+            }
+        }
+        for (const item of nowcast) {
+            const ts = Number(item?.time) * 1000;
+            if (Number.isFinite(ts) && isSafePath(item?.path) && !byTs.has(ts)) {
+                byTs.set(ts, { ts, path: item.path, isForecast: true });
+            }
+        }
+
+        const entries = [...byTs.values()].sort((a, b) => a.ts - b.ts);
+        return { host, entries, latestPastMs };
+    };
+
+    return fetchWithMetaCache(metadataCache, cacheKey, 9 * 60 * 1000, fetcher);
+}
+
+/**
+ * Resamples a mixed-cadence timeline (e.g. 10-min LibreWXR + 15-min HRRR) onto uniform slots
+ * matching the radar animation step so each forecast frame aligns 1:1 with a sparkline bar.
+ */
+function resampleTimelineToStep(points, maxHorizonMin, anchorMs, stepMin = 10) {
+    if (!Array.isArray(points) || points.length === 0) return [];
+    const step = Math.max(5, Math.min(60, Math.round(stepMin)));
+    const sorted = [...points].sort((a, b) => a.mins - b.mins);
+    const maxSlot = Math.min(120, Math.max(step, Math.floor(maxHorizonMin / step) * step));
+    const resampled = [];
+    for (let m = 0; m <= maxSlot; m += step) {
+        let rate = null;
+        for (let i = 0; i < sorted.length; i++) {
+            const p = sorted[i];
+            if (Math.abs(p.mins - m) <= 2) {
+                rate = p.rateMmH;
+                break;
+            }
+            if (p.mins > m) {
+                if (i > 0) {
+                    const prev = sorted[i - 1];
+                    const span = Math.max(1, p.mins - prev.mins);
+                    const t = (m - prev.mins) / span;
+                    rate = Number((prev.rateMmH + t * (p.rateMmH - prev.rateMmH)).toFixed(2));
+                } else if (p.mins - m <= step) {
+                    rate = p.rateMmH;
+                }
+                break;
+            }
+        }
+        if (rate === null) {
+            const last = sorted[sorted.length - 1];
+            if (Math.abs(m - last.mins) <= step) rate = last.rateMmH;
+        }
+        if (rate !== null) {
+            resampled.push({ mins: m, rateMmH: rate, timestampMs: anchorMs + m * 60000 });
         }
     }
-    for (const item of nowcast) {
-        const ts = Number(item?.time) * 1000;
-        if (Number.isFinite(ts) && typeof item?.path === "string" && item.path.startsWith("/") && !byTs.has(ts)) {
-            byTs.set(ts, { ts, path: item.path, isForecast: true });
-        }
-    }
-
-    const entries = [...byTs.values()].sort((a, b) => a.ts - b.ts);
-    const result = { host, entries, latestPastMs };
-    metadataCache.set(cacheKey, result, 4 * 60 * 1000);
-    return result;
+    return resampled;
 }
 
 async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, log = () => {} }) {
@@ -241,7 +155,8 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
 
     const anchorMs = meta.latestPastMs || nowMs;
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, LIBREWXR_MAX_PAST_MIN);
-    const clampedFuture = parseFiniteNumber(config.timeFuture, LIBREWXR_MAX_FUTURE_MIN, 0, LIBREWXR_MAX_FUTURE_MIN);
+    const requestedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 120);
+    const clampedFuture = Math.min(requestedFuture, LIBREWXR_MAX_FUTURE_MIN);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 10, 60);
 
     const byTs = new Map(meta.entries.map(e => [e.ts, e]));
@@ -261,85 +176,160 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     }
 
     const { tileZoom, tiles } = computeVisibleTiles(viewport, LIBREWXR_MAX_ZOOM, 1);
+    const { centerTileX, centerTileY, centerPx, centerPy } = computeCenterTilePixel(viewport, tileZoom);
 
-    // Exact center tile & pixel coordinate for radar-synced footer sparkline
-    const numTiles = 2 ** tileZoom;
-    const exactTileX = ((viewport.lon + 180) / 360) * numTiles;
-    const latRad = (viewport.lat * Math.PI) / 180;
-    const exactTileY = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * numTiles;
-    const centerTileX = ((Math.floor(exactTileX) % numTiles) + numTiles) % numTiles;
-    const centerTileY = Math.max(0, Math.min(numTiles - 1, Math.floor(exactTileY)));
-    const centerPx = Math.max(0, Math.min(255, Math.floor((exactTileX - Math.floor(exactTileX)) * 256)));
-    const centerPy = Math.max(0, Math.min(255, Math.floor((exactTileY - Math.floor(exactTileY)) * 256)));
+    // In US CONUS, seamlessly extend Hour 2 (+65/+75..+120 min) in parallel with IEM HRRR WMS frames
+    const lastSelectedLibreMin = Math.max(0, Math.round((selectedTs[selectedTs.length - 1] - anchorMs) / 60000));
+    const wantsUsHrrrExt = apiUrl === DEFAULT_LIBREWXR_URL
+        && isInsideUsConus(viewport.lat, viewport.lon)
+        && requestedFuture > lastSelectedLibreMin;
+    const hrrrExtPromise = wantsUsHrrrExt
+        ? fetchHrrrExtensionFrames({
+            anchorMs,
+            startAfterMin: lastSelectedLibreMin,
+            maxFutureMin: requestedFuture,
+            stepMin: Math.max(15, configuredStep),
+            viewport,
+            frameCache,
+            metadataCache,
+            log
+        }).catch((err) => {
+            log("DEBUG", `[LibreWXR+HRRR] Optional US 2h HRRR extension skipped: ${err.message}`);
+            return [];
+        })
+        : Promise.resolve([]);
 
-    const frames = await mapWithConcurrency(selectedTs, 4, async (ts) => {
-        const entry = byTs.get(ts);
-        let centerRateMmH = null;
-        const settled = await Promise.all(tiles.map(async (tile) => {
-            const tileUrl = `${meta.host}${entry.path}/256/${tile.z}/${tile.x}/${tile.y}/${LIBREWXR_COLOR_SCHEME}/${LIBREWXR_TILE_OPTIONS}.png`;
-            const cacheKey = `librewxr|${tileUrl}`;
-            try {
-                const proxiedUrl = await fetchCachedImageUrl({
-                    cacheKey,
-                    url: tileUrl,
-                    label: "LibreWXR Tile",
-                    frameCache,
-                    rateLimiter: librewxrLimiter,
-                    ttlMs: 30 * 60 * 1000
-                });
-                if (proxiedUrl) {
-                    if (tile.x === centerTileX && tile.y === centerTileY) {
-                        const token = proxiedUrl.split("/").pop();
-                        const cachedEntry = frameCache.getByToken(token);
-                        if (cachedEntry?.buffer) {
-                            centerRateMmH = sampleDbzPngMmH(cachedEntry.buffer, centerPx, centerPy);
+    const [frames, rawHrrrFrames] = await Promise.all([
+        mapWithConcurrency(selectedTs, 4, async (ts) => {
+            const entry = byTs.get(ts);
+            let centerRateMmH = null;
+            const settled = await Promise.all(tiles.map(async (tile) => {
+                const tileUrl = `${meta.host}${entry.path}/256/${tile.z}/${tile.x}/${tile.y}/${LIBREWXR_COLOR_SCHEME}/${LIBREWXR_TILE_OPTIONS}.png`;
+                const cacheKey = `librewxr|${tileUrl}`;
+                try {
+                    const proxiedUrl = await fetchCachedImageUrl({
+                        cacheKey,
+                        url: tileUrl,
+                        label: "LibreWXR Tile",
+                        frameCache,
+                        rateLimiter: librewxrLimiter,
+                        ttlMs: entry.isForecast ? 30 * 60 * 1000 : 60 * 60 * 1000
+                    });
+                    if (proxiedUrl) {
+                        if (tile.x === centerTileX && tile.y === centerTileY) {
+                            const token = proxiedUrl.split("/").pop();
+                            const cachedEntry = frameCache.getByToken(token);
+                            if (cachedEntry?.buffer) {
+                                centerRateMmH = sampleDbzPngMmH(cachedEntry.buffer, centerPx, centerPy);
+                            }
                         }
+                        return { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl };
                     }
-                    return { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl };
+                } catch (error) {
+                    log("DEBUG", `[LibreWXR] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
                 }
-            } catch (error) {
-                log("DEBUG", `[LibreWXR] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
-            }
-            return null;
-        }));
-        const frameTiles = settled.filter(Boolean);
-        return frameTiles.length > 0
-            ? {
-                timestamp: new Date(ts).toISOString(),
-                timestampMs: ts,
-                mins: Math.round((ts - anchorMs) / 60000),
-                centerRateMmH,
-                tiles: frameTiles
-            }
-            : null;
-    });
+                return null;
+            }));
+            const frameTiles = settled.filter(Boolean);
+            return frameTiles.length > 0
+                ? {
+                    timestamp: new Date(ts).toISOString(),
+                    timestampMs: ts,
+                    mins: Math.round((ts - anchorMs) / 60000),
+                    sourceKind: "tiles",
+                    pixelMode: "dbz-raw",
+                    isModelForecast: false,
+                    centerRateMmH,
+                    tiles: frameTiles
+                }
+                : null;
+        }),
+        hrrrExtPromise
+    ]);
 
-    const validFrames = frames.filter(Boolean);
-    if (validFrames.length === 0) {
+    const validLibreFrames = frames.filter(Boolean);
+    if (validLibreFrames.length === 0) {
         const err = new Error("All LibreWXR tile requests failed");
         err.errorCode = "NO_DATA";
         throw err;
     }
 
-    const futurePoints = validFrames
+    const lastLibreMin = validLibreFrames.reduce((m, f) => Math.max(m, f.mins), 0);
+    const hrrrFrames = Array.isArray(rawHrrrFrames)
+        ? rawHrrrFrames.filter(f => f && f.mins > lastLibreMin)
+        : [];
+    const extendedByHrrr = hrrrFrames.length > 0;
+    const combinedFrames = extendedByHrrr
+        ? [...validLibreFrames, ...hrrrFrames].sort((a, b) => a.timestampMs - b.timestampMs)
+        : validLibreFrames;
+
+    if (extendedByHrrr) {
+        log(
+            "DEBUG",
+            `[LibreWXR+HRRR] Extended US forecast with ${hrrrFrames.length} IEM HRRR frames (+${hrrrFrames[0].mins}..+${hrrrFrames[hrrrFrames.length - 1].mins} min).`
+        );
+    }
+
+    const rawFuturePoints = combinedFrames
         .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
         .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
-    const radarAnalysis = futurePoints.length >= 2
-        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1)
+    let sparklineStepMin = configuredStep;
+    if (validLibreFrames.length >= 2) {
+        const deltas = [];
+        for (let i = 1; i < validLibreFrames.length; i++) {
+            const d = Math.round(validLibreFrames[i].mins - validLibreFrames[i - 1].mins);
+            if (d > 0) deltas.push(d);
+        }
+        if (deltas.length > 0) {
+            deltas.sort((a, b) => a - b);
+            sparklineStepMin = Math.max(5, Math.min(60, deltas[Math.floor(deltas.length / 2)]));
+        }
+    }
+    const maxSparklineHorizon = extendedByHrrr
+        ? Math.min(requestedFuture, hrrrFrames[hrrrFrames.length - 1].mins)
+        : lastLibreMin;
+    const timelinePoints = extendedByHrrr && rawFuturePoints.length >= 2
+        ? resampleTimelineToStep(rawFuturePoints, maxSparklineHorizon, anchorMs, sparklineStepMin)
+        : rawFuturePoints;
+    const radarAnalysis = timelinePoints.length >= 2
+        ? buildRadarAnalysisFromTimeline(
+            timelinePoints,
+            config.minPrecipitation ?? 0.1,
+            config.showIfRainWithin ?? 120,
+            extendedByHrrr ? { nowMs, slotMinutes: sparklineStepMin } : { nowMs }
+        )
         : null;
 
-    return {
+    const payload = {
         renderMode: "tiles",
         tilePixelMode: "dbz-raw",
         tileZoom,
         maxZoom: LIBREWXR_MAX_ZOOM,
         radarAnalysis,
-        frames: validFrames.map(({ timestamp, mins, tiles: frameTiles }) => ({
-            timestamp,
-            mins,
-            tiles: frameTiles
-        }))
+        frames: combinedFrames.map((f) => (
+            f.sourceKind === "wms"
+                ? {
+                    timestamp: f.timestamp,
+                    mins: f.mins,
+                    sourceKind: "wms",
+                    pixelMode: f.pixelMode || "iem-n0q",
+                    isModelForecast: true,
+                    frameUrl: f.frameUrl
+                }
+                : {
+                    timestamp: f.timestamp,
+                    mins: f.mins,
+                    tiles: f.tiles
+                }
+        ))
     };
+
+    if (extendedByHrrr) {
+        payload.bbox3857 = viewport.bbox3857;
+        payload.extendedByHrrr = true;
+    }
+
+    return payload;
 }
 
 module.exports = {
@@ -356,6 +346,8 @@ module.exports = {
     maxPastMin: LIBREWXR_MAX_PAST_MIN,
     maxFutureMin: LIBREWXR_MAX_FUTURE_MIN,
     nativeStepMin: 10,
+    minVisiblePollIntervalMs: 10 * 60 * 1000,
+    hasRadarAnalysis: true,
     legendGradient: {
         dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
         light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"
@@ -364,6 +356,7 @@ module.exports = {
     isAvailable,
     getEffectiveApiUrl,
     sampleDbzPngMmH,
+    resampleTimelineToStep,
     buildRadarAnalysisFromTimeline,
     fetchData
 };
