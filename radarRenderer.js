@@ -96,8 +96,30 @@
         { r: 51, g: 0, b: 77, mmh: 200.0 }
     ];
 
+    // Official KNMI ADAGUC WMS (precip-smooth-white-to-purple/bilinear) RGB ramp -> numeric mm/h
+    const KNMI_RADAR_PALETTE = [
+        { r: 254, g: 254, b: 254, mmh: 0 },
+        { r: 236, g: 249, b: 255, mmh: 0.25 },
+        { r: 172, g: 228, b: 255, mmh: 0.5 },
+        { r: 94, g: 177, b: 250, mmh: 0.75 },
+        { r: 37, g: 121, b: 242, mmh: 1.0 },
+        { r: 24, g: 146, b: 195, mmh: 1.25 },
+        { r: 16, g: 187, b: 135, mmh: 1.5 },
+        { r: 44, g: 214, b: 85, mmh: 1.75 },
+        { r: 131, g: 205, b: 60, mmh: 2.0 },
+        { r: 240, g: 185, b: 27, mmh: 3.5 },
+        { r: 248, g: 131, b: 11, mmh: 5.0 },
+        { r: 254, g: 92, b: 0, mmh: 7.5 },
+        { r: 227, g: 52, b: 15, mmh: 10.0 },
+        { r: 203, g: 18, b: 29, mmh: 15.0 },
+        { r: 176, g: 2, b: 88, mmh: 20.0 },
+        { r: 161, g: 1, b: 144, mmh: 30.0 },
+        { r: 141, g: 1, b: 218, mmh: 40.0 }
+    ];
+
     function isNumericPixelMode(mode) {
-        return mode === "yr-chroma" || mode === "dbz-raw" || mode === "iem-n0q" || mode === "jma-hrpns" || mode === "eccc-radar";
+        return mode === "yr-chroma" || mode === "dbz-raw" || mode === "iem-n0q"
+            || mode === "jma-hrpns" || mode === "eccc-radar" || mode === "knmi-radar";
     }
 
     function calcStereoT(phi) {
@@ -245,8 +267,36 @@
         { mmh: 35.0, r: 163, g: 0, b: 196, a: 1.0 }
     ];
 
-    function sampleColorStop(mmh, darkMode = true) {
-        const stops = darkMode === false ? COLOR_STOPS_LIGHT : COLOR_STOPS_DARK;
+    const COLOR_STOPS_SNOW_DARK = [
+        { mmh: 0.06, r: 224, g: 242, b: 254, a: 0.0 },
+        { mmh: 0.25, r: 186, g: 230, b: 253, a: 0.60 },
+        { mmh: 1.20, r: 56, g: 189, b: 248, a: 0.82 },
+        { mmh: 4.00, r: 37, g: 99, b: 235, a: 0.90 },
+        { mmh: 10.0, r: 99, g: 102, b: 241, a: 0.95 },
+        { mmh: 22.0, r: 168, g: 85, b: 247, a: 0.98 },
+        { mmh: 35.0, r: 232, g: 121, b: 249, a: 1.0 }
+    ];
+
+    const COLOR_STOPS_SNOW_LIGHT = [
+        { mmh: 0.06, r: 56, g: 189, b: 248, a: 0.0 },
+        { mmh: 0.25, r: 56, g: 189, b: 248, a: 0.68 },
+        { mmh: 1.20, r: 2, g: 132, b: 199, a: 0.84 },
+        { mmh: 4.00, r: 29, g: 78, b: 216, a: 0.92 },
+        { mmh: 10.0, r: 67, g: 56, b: 202, a: 0.96 },
+        { mmh: 22.0, r: 109, g: 40, b: 217, a: 0.98 },
+        { mmh: 35.0, r: 147, g: 51, b: 234, a: 1.0 }
+    ];
+
+    const SNOW_LEGEND_GRADIENT = {
+        dark: "linear-gradient(to right, #bae6fd, #38bdf8, #2563eb, #6366f1, #a855f7, #e879f9)",
+        light: "linear-gradient(to right, #38bdf8, #0284c7, #1d4ed8, #4338ca, #6d28d9, #9333ea)"
+    };
+
+    function sampleColorStop(mmh, darkMode = true, precipType = "rain") {
+        const isSnow = precipType === "snow";
+        const stops = isSnow
+            ? (darkMode === false ? COLOR_STOPS_SNOW_LIGHT : COLOR_STOPS_SNOW_DARK)
+            : (darkMode === false ? COLOR_STOPS_LIGHT : COLOR_STOPS_DARK);
         const clamped = Math.max(stops[0].mmh, Math.min(stops[stops.length - 1].mmh, Number(mmh) || 0));
         let s0 = stops[0];
         let s1 = stops[stops.length - 1];
@@ -269,12 +319,12 @@
         };
     }
 
-    function getIntensityColor(rateMmH, darkMode = true) {
-        const { r, g, b } = sampleColorStop(rateMmH, darkMode);
+    function getIntensityColor(rateMmH, darkMode = true, precipType = "rain") {
+        const { r, g, b } = sampleColorStop(rateMmH, darkMode, precipType);
         return `rgb(${r}, ${g}, ${b})`;
     }
 
-    function buildColorLut(radarOpacity, darkMode = true) {
+    function buildColorLut(radarOpacity, darkMode = true, precipType = "rain") {
         const lut = new Uint8ClampedArray(LUT_SIZE * 4);
         const opacity = clampOpacity(radarOpacity, 0.75);
         const minMmh = COLOR_STOPS_DARK[0].mmh;
@@ -289,7 +339,7 @@
                 lut[offset + 3] = 0;
                 continue;
             }
-            const c = sampleColorStop(mmh, darkMode);
+            const c = sampleColorStop(mmh, darkMode, precipType);
             lut[offset] = c.r;
             lut[offset + 1] = c.g;
             lut[offset + 2] = c.b;
@@ -796,6 +846,41 @@
     }
 
     /**
+     * Decodes KNMI ADAGUC WMS (precip-smooth-white-to-purple/bilinear) PNGs into numeric Float32Array (mm/h)
+     * so Benelux radar uses the exact same smooth cloud visuals, snow palette, and Dark/Light LUT as all other providers.
+     */
+    function decodeKnmiRadarImageDataToMmH(imageData) {
+        const w = imageData.width;
+        const h = imageData.height;
+        const d = imageData.data;
+        const grid = new Float32Array(w * h);
+
+        for (let i = 0, p = 0; i < grid.length; i++, p += 4) {
+            const a = d[p + 3];
+            if (a < 16) continue;
+            const r = d[p];
+            const g = d[p + 1];
+            const b = d[p + 2];
+            let bestDist = Infinity;
+            let bestMmh = 0;
+            for (let k = 0; k < KNMI_RADAR_PALETTE.length; k++) {
+                const c = KNMI_RADAR_PALETTE[k];
+                const dr = r - c.r;
+                const dg = g - c.g;
+                const db = b - c.b;
+                const dist = dr * dr + dg * dg + db * db;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestMmh = c.mmh;
+                    if (dist === 0) break;
+                }
+            }
+            if (bestDist <= 3600) grid[i] = bestMmh;
+        }
+        return grid;
+    }
+
+    /**
      * Builds premultiplied RGBA + active pixel bounds + 48x48 intensity field for fast optical-flow advection.
      */
     function extractPremultipliedFrameData(imageData) {
@@ -1180,7 +1265,8 @@
             this.gridScale = 1;
             this.radarFrames = [];
             this.motionVectors = [];
-            this.colorLut = buildColorLut(config.radarOpacity, config.darkMode !== false);
+            this.precipType = "rain";
+            this.colorLut = buildColorLut(config.radarOpacity, config.darkMode !== false, this.precipType);
             this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
             this.canvasWidth = 0;
             this.canvasHeight = 0;
@@ -1190,6 +1276,15 @@
             this.imageData32 = null;
             this.hasRenderedPixels = false;
             this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
+        }
+
+        setPrecipType(precipType) {
+            const nextType = precipType === "snow" ? "snow" : "rain";
+            if (nextType === this.precipType) return false;
+            this.precipType = nextType;
+            this.colorLut = buildColorLut(this.config.radarOpacity, this.config.darkMode !== false, this.precipType);
+            this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
+            return true;
         }
 
         onResize(canvasEl, mapContainer) {
@@ -1293,7 +1388,7 @@
             this.gridRows = rows;
             this.gridCols = cols;
             this.gridScale = safeScale;
-            this.colorLut = buildColorLut(this.config.radarOpacity, this.config.darkMode !== false);
+            this.colorLut = buildColorLut(this.config.radarOpacity, this.config.darkMode !== false, this.precipType);
             this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
 
             const useDiscreteStep = !this.config.smoothAnimation;
@@ -1408,7 +1503,8 @@
             this.radarFrames = [];
             this.modelSourceFrames = [];
             this.motionVectors = [];
-            this.colorLut = buildColorLut(config.radarOpacity, config.darkMode !== false);
+            this.precipType = "rain";
+            this.colorLut = buildColorLut(config.radarOpacity, config.darkMode !== false, this.precipType);
             this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
             this.canvasWidth = 0;
             this.canvasHeight = 0;
@@ -1427,6 +1523,15 @@
             this.scratchCanvas = null;
             this.scratchCtx = null;
             this.lastRenderStats = { uploaded: false, cleared: false, dirtyRatio: 0 };
+        }
+
+        setPrecipType(precipType) {
+            const nextType = precipType === "snow" ? "snow" : "rain";
+            if (nextType === this.precipType) return false;
+            this.precipType = nextType;
+            this.colorLut = buildColorLut(this.config.radarOpacity, this.config.darkMode !== false, this.precipType);
+            this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
+            return true;
         }
 
         syncCanvasDimensions(canvasEl, mapContainer) {
@@ -1580,7 +1685,8 @@
             const isIemN0q = pixelMode === "iem-n0q";
             const isJmaHrpns = pixelMode === "jma-hrpns";
             const isEccc = pixelMode === "eccc-radar";
-            const isNumeric = isYr || isDbzRaw || isIemN0q || isJmaHrpns || isEccc;
+            const isKnmi = pixelMode === "knmi-radar";
+            const isNumeric = isYr || isDbzRaw || isIemN0q || isJmaHrpns || isEccc || isKnmi;
             // CRITICAL for palette/dBZ tiles: disable smoothing before decoding exact pixel values so no edge halos appear
             ctx.imageSmoothingEnabled = !isNumeric;
 
@@ -1627,7 +1733,9 @@
                             ? decodeDbzRawImageDataToMmH(imgData)
                             : (isJmaHrpns
                                 ? decodeJmaHrpnsImageDataToMmH(imgData)
-                                : (isEccc ? decodeEcccRadarImageDataToMmH(imgData) : decodeIemN0qImageDataToMmH(imgData))));
+                                : (isEccc
+                                    ? decodeEcccRadarImageDataToMmH(imgData)
+                                    : (isKnmi ? decodeKnmiRadarImageDataToMmH(imgData) : decodeIemN0qImageDataToMmH(imgData)))));
                     const zoomDiff = frameKind === "tiles"
                         ? Math.max(0, parseFiniteNumber(this.config.zoomLevel, 8, 1, 18) - this.tileZoom)
                         : 0;
@@ -1642,6 +1750,9 @@
                     } else if (isEccc) {
                         // Soften ECCC 1 km rain/snow WMS contours into organic smooth clouds
                         numBlur = safeBlur > 0 ? Math.max(safeBlur, 10) : 0;
+                    } else if (isKnmi) {
+                        // Gently smooth KNMI bilinear WMS contours into unified organic clouds
+                        numBlur = safeBlur > 0 ? Math.max(safeBlur, 8) : 0;
                     } else if (isIemN0q) {
                         // Smooth 3 km HRRR model grid & sharp NEXRAD pixels in value space into organic contours
                         numBlur = safeBlur > 0 ? Math.max(safeBlur, frame.isModelForecast ? 14 : 8) : 0;
@@ -2020,7 +2131,7 @@
             this.tileZoom = Number.isInteger(payload.tileZoom)
                 ? payload.tileZoom
                 : Math.min(payload.maxZoom || 9, Math.round(parseFiniteNumber(this.config.zoomLevel, 9, 1, 18)));
-            this.colorLut = buildColorLut(this.config.radarOpacity, this.config.darkMode !== false);
+            this.colorLut = buildColorLut(this.config.radarOpacity, this.config.darkMode !== false, this.precipType);
             this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
             this.syncCanvasDimensions(canvasEl, mapContainer);
 
@@ -2428,6 +2539,7 @@
         sanitizeLocalFrameUrl,
         computeViewportMercatorBbox,
         lonLatToDwdPixel,
+        SNOW_LEGEND_GRADIENT,
         getIntensityColor,
         decodeByteRleToMmH,
         smoothGridInValueSpace,
@@ -2437,6 +2549,7 @@
         decodeIemN0qImageDataToMmH,
         decodeJmaHrpnsImageDataToMmH,
         decodeEcccRadarImageDataToMmH,
+        decodeKnmiRadarImageDataToMmH,
         extractPremultipliedFrameData,
         renderOsmBasemap,
         RadarGridRenderer,

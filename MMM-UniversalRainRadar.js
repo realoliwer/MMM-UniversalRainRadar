@@ -460,7 +460,9 @@
         applyLegendGradient: function() {
             const barEl = this.domRefs.legendBar;
             if (!barEl) return;
-            const gradObj = this.providerMeta?.legendGradient;
+            const lib = globalThis.MMMUniversalRainRadar;
+            const snowGrad = this.currentPrecipType === "snow" ? lib?.SNOW_LEGEND_GRADIENT : null;
+            const gradObj = snowGrad || this.providerMeta?.legendGradient;
             if (!gradObj || typeof gradObj !== "object") {
                 barEl.style.background = "";
                 return;
@@ -961,9 +963,24 @@
 
         getIntensityColor: function(rateMmH) {
             const isDark = this.config?.darkMode !== false;
+            const precipType = this.currentPrecipType || "rain";
             const lib = globalThis.MMMUniversalRainRadar;
             if (lib && typeof lib.getIntensityColor === "function") {
-                return lib.getIntensityColor(rateMmH, isDark);
+                return lib.getIntensityColor(rateMmH, isDark, precipType);
+            }
+            if (precipType === "snow") {
+                if (!isDark) {
+                    if (rateMmH < 1.2) return "#38bdf8";
+                    if (rateMmH < 4.0) return "#0284c7";
+                    if (rateMmH < 10.0) return "#1d4ed8";
+                    if (rateMmH < 22.0) return "#4338ca";
+                    return "#6d28d9";
+                }
+                if (rateMmH < 1.2) return "#bae6fd";
+                if (rateMmH < 4.0) return "#38bdf8";
+                if (rateMmH < 10.0) return "#2563eb";
+                if (rateMmH < 22.0) return "#6366f1";
+                return "#a855f7";
             }
             if (!isDark) {
                 if (rateMmH < 1.2) return "#0077ff";
@@ -1329,12 +1346,18 @@
             if (!lib) return null;
             const desiredKind = renderMode === "grid" ? "grid" : "image";
             if (this.renderer && this.renderer.mode === desiredKind) {
+                if (typeof this.renderer.setPrecipType === "function") {
+                    this.renderer.setPrecipType(this.currentPrecipType);
+                }
                 return this.renderer;
             }
             if (this.renderer) {
                 this.renderer.dispose();
             }
             this.renderer = lib.createRadarRenderer(renderMode, this.config);
+            if (typeof this.renderer.setPrecipType === "function") {
+                this.renderer.setPrecipType(this.currentPrecipType);
+            }
             if (this.renderer.mode === "image") {
                 this.renderer.onFrameReady = () => {
                     if (this.showRadar && !this.isAnimationPaused() && this.domRefs.canvas) {
@@ -1420,6 +1443,10 @@
                 didRefreshLayout = this.initBasemapAndObserver();
             } else {
                 didRefreshLayout = this.refreshMapSizeIfChanged(false);
+            }
+
+            if (this.renderer && typeof this.renderer.setPrecipType === "function") {
+                this.renderer.setPrecipType(this.currentPrecipType);
             }
 
             if (this.pendingRadarPayload) {

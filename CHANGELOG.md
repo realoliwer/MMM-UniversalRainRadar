@@ -8,8 +8,10 @@ All notable changes to `MMM-UniversalRainRadar` are documented in this file.
 - **JMA Bosai Nowcast (`jma`) — Unified Numeric Clouds & Even-Zoom Fix:**
   - Added the official 8-color JMA `hrpns` palette decoder (`tilePixelMode: "jma-hrpns"`) in `lib/analysis.js`, `providers/jma.js`, and `radarRenderer.js`, decoding Japanese radar tiles into numeric `mm/h` for DWD-grade value-space cloud smoothing (`cloudBlur`), optical-flow advection morphing, unified Dark/Light LUT colors, and 1:1 radar-to-sparkline synchronization (plus dry radar-first Open-Meteo skipping).
   - Fixed JMA tile zoom selection by snapping `tileZoom` to JMA's populated even zoom levels (`4, 6, 8, 10`), preventing blank 334-byte PNG responses at odd zooms (`zoomLevel: 7` / `9`).
-- **ECCC MSC GeoMet (`eccc`) — Unified Numeric Clouds for Rain & Snow:**
-  - Added the official ECCC GeoMet 1 km rain & snow WMS RGB decoder (`tilePixelMode: "eccc-radar"`) in `lib/analysis.js`, `providers/eccc.js`, and `radarRenderer.js`, replacing hard pale-blue/white snow & light-rain edges with smooth DWD-grade value-space cloud smoothing, unified Dark/Light LUT colors, and 1:1 radar-to-sparkline synchronization across Canada.
+- **ECCC MSC GeoMet (`eccc`) & KNMI (`knmi`) — 9/9 Providers Unified Numerically:**
+  - Added the official ECCC GeoMet 1 km rain & snow WMS RGB decoder (`tilePixelMode: "eccc-radar"`) and the official KNMI ADAGUC WMS RGB decoder (`tilePixelMode: "knmi-radar"`) in `lib/analysis.js`, `providers/eccc.js`, `providers/knmi.js`, and `radarRenderer.js`. All 9 built-in providers worldwide now share the exact same DWD-grade value-space cloud smoothing, smooth transparent-to-colored cloud edges, unified Dark/Light LUT, and 1:1 radar-to-sparkline synchronization.
+- **Dedicated Ice-Blue Snow Color Palette (`precipType === "snow"`):**
+  - Automatically switches radar clouds, sparkline bars, and the legend bar to a distinct icy-blue → royal-blue → indigo-violet snow palette (in both Dark and Bright Mode) whenever snow is detected, clearly distinguishing snow from rain's cyan → green → yellow → red → magenta palette.
 - **README Previews:**
   - Delta-optimized all 4 preview GIFs (`-33%` total size, ~1.9 MB saved at identical visual quality and calm playback speed) and added a Dark & Bright Chart-Only preview image (`assets/demo-chart-only.png`).
 

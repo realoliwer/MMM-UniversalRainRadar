@@ -976,5 +976,45 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         assert.equal(ecccGrid[0], 0);
         assert.ok(Math.abs(ecccGrid[1] - 0.15) < 0.01);
         assert.ok(Math.abs(ecccGrid[2] - 2.0) < 0.01);
+
+        // 6) KNMI client-side decoder & blue snow palette across LUT, sparkline bars, and legend
+        const knmiGrid = h.context.MMMUniversalRainRadar.decodeKnmiRadarImageDataToMmH({
+            width: 3,
+            height: 1,
+            data: new Uint8ClampedArray([
+                254, 254, 254, 255, // pure white 0 mm/h -> 0
+                172, 228, 255, 255, // 0.5 mm/h -> 0.5
+                248, 131, 11, 255   // 5.0 mm/h -> 5.0
+            ])
+        });
+        assert.equal(knmiGrid[0], 0);
+        assert.ok(Math.abs(knmiGrid[1] - 0.5) < 0.01);
+        assert.ok(Math.abs(knmiGrid[2] - 5.0) < 0.01);
+
+        const snowH = createModuleHarness("en");
+        snowH.mod.config = { alwaysVisible: true, showLegend: true, legendPosition: "top", showRainChart: true, darkMode: true };
+        snowH.mod.start();
+        snowH.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: snowH.mod.getInstanceId(),
+            show: true,
+            precipType: "snow",
+            providerMeta: {
+                id: "dwd",
+                attribution: "DWD",
+                usesOpenMeteo: false,
+                legendGradient: { dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00)", light: "linear-gradient(to right, #0077ff, #00b844)" }
+            },
+            rainSummary: { isOngoing: true, durationMin: 60, continuesBeyondForecast: false, peakRateMmH: 2.0 },
+            rainTimeline: [{ mins: 0, rateMmH: 2.0 }, { mins: 10, rateMmH: 4.0 }]
+        });
+        assert.ok(snowH.mod.domRefs.legendBar.style.background.includes("#bae6fd"), "Snow mode must switch legend to icy blue snow gradient");
+        const snowBarColor = snowH.mod.getIntensityColor(4.0);
+        const rainBarColor = snowH.context.MMMUniversalRainRadar.getIntensityColor(4.0, true, "rain");
+        assert.notEqual(snowBarColor, rainBarColor, "Snow sparkline bar color must differ visually from rain yellow/green");
+        const snowRenderer = snowH.context.MMMUniversalRainRadar.createRadarRenderer("wms", snowH.mod.config);
+        const rainLutByte = snowRenderer.colorLut[512 * 4 + 1]; // green channel mid-intensity for rain
+        assert.equal(snowRenderer.setPrecipType("snow"), true);
+        const snowLutBlue = snowRenderer.colorLut[512 * 4 + 2]; // blue channel mid-intensity for snow
+        assert.ok(snowLutBlue > 200 && snowRenderer.colorLut[512 * 4 + 1] !== rainLutByte, "Snow LUT must shift radar clouds to blue tones");
     });
 });

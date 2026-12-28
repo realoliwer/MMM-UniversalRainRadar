@@ -931,6 +931,14 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.equal(base.decodeEcccRadarRgbToMmH(0, 248, 89, 255), 2.0, "ECCC bright green must decode to 2.0 mm/h");
         assert.equal(base.decodeEcccRadarRgbToMmH(254, 233, 0, 255), 16.0, "ECCC yellow must decode to 16.0 mm/h");
         assert.equal(base.decodeEcccRadarRgbToMmH(254, 30, 0, 255), 50.0, "ECCC red must decode to 50.0 mm/h");
+
+        // Verify KNMI ADAGUC WMS RGB ramp decoding
+        assert.equal(base.decodeKnmiRadarRgbToMmH(254, 254, 254, 255), 0, "KNMI pure white (0 mm/h) must decode to 0");
+        assert.equal(base.decodeKnmiRadarRgbToMmH(172, 228, 255, 0), 0, "Transparent KNMI pixel must decode to 0");
+        assert.equal(base.decodeKnmiRadarRgbToMmH(172, 228, 255, 255), 0.5, "KNMI 0.5 mm/h ice-blue must decode to 0.5");
+        assert.equal(base.decodeKnmiRadarRgbToMmH(131, 205, 60, 255), 2.0, "KNMI 2.0 mm/h green must decode to 2.0");
+        assert.equal(base.decodeKnmiRadarRgbToMmH(227, 52, 15, 255), 10.0, "KNMI 10.0 mm/h red must decode to 10.0");
+        assert.equal(base.decodeKnmiRadarRgbToMmH(141, 1, 218, 255), 40.0, "KNMI 40.0 mm/h violet must decode to 40.0");
     });
 
     it("decodes IEM N0Q palette, upgrades standalone IEM to numeric mode, and extends US CONUS LibreWXR to +120m with HRRR (with soft fallback)", async () => {

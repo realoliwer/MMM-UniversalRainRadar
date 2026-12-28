@@ -55,6 +55,7 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
   - Past observations: `DATASET=radar_reflectivity_composites`, `LAYERS=precipitation`
   - Live + 2-hour nowcast: `DATASET=radar_forecast`, `LAYERS=precipitationfc` (+ `DIM_REFERENCE_TIME`)
 - **Time Window:** `-60 .. +120 min` (5-minute native, automatically stepped to 10–15 min to respect budget).
+- **Numeric Decoding & Unified Visuals:** Decodes KNMI's official ADAGUC `precip-smooth-white-to-purple/bilinear` RGB ramp into numeric `mm/h` (`tilePixelMode: "knmi-radar"`) for unified smooth clouds, automatic blue snow coloring, unified Dark/Light colors, and 1:1 radar-to-sparkline synchronization.
 - **Rate Limits & Fair-Use:** Enforces a strict **1 req/s per IP** limit plus a **shared anonymous hourly pool (`5,000 req/h`)**. `providers/knmi.js` uses a global `1100 ms` start-paced queue, caps cold-start loads to 14 frames, caches unchanged frames for 45 min, and automatically falls back to `dwd` (or `librewxr`) if HTTP 403/429 occurs.
 
 ### `metno` — MET Norway / Yr (Nordics: Norway, Sweden, Finland, Denmark)

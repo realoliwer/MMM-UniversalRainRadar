@@ -8,13 +8,20 @@ const {
     formatWmsTimeIso,
     parseWmsLayerDimensions,
     selectFrameTimestamps,
-    parseFiniteNumber
+    parseFiniteNumber,
+    samplePngCenter3x3,
+    decodeKnmiRadarRgbToMmH,
+    buildRadarAnalysisFromTimeline
 } = require("./base.js");
 
 const KNMI_WMS_BASE = "https://anonymous.api.dataplatform.knmi.nl/wms/adaguc-server";
 const KNMI_RATE_LIMIT_MS = 1100; // Strict 1 req/s anonymous IP limit
 const KNMI_MAX_FRAMES = 14;
 const KNMI_STYLE = "precip-smooth-white-to-purple/bilinear";
+
+function sampleKnmiPngMmH(buf, px, py) {
+    return samplePngCenter3x3(buf, px, py, decodeKnmiRadarRgbToMmH);
+}
 
 // Shared singleton rate limiter across all instances to honor KNMI's 1 req/s per-IP policy
 const knmiLimiter = createRateLimiter(KNMI_RATE_LIMIT_MS);
@@ -92,7 +99,7 @@ async function fetchCapabilities(metadataCache, log) {
     return fetchWithMetaCache(metadataCache, cacheKey, 9 * 60 * 1000, fetcher);
 }
 
-async function fetchData({ config, viewport, frameCache, metadataCache, log = () => {} }) {
+async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, log = () => {} }) {
     const caps = await fetchCapabilities(metadataCache, log);
     const refMs = caps.referenceTimeMs;
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, 120);
@@ -137,6 +144,9 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
         log("INFO", `[knmi] Cold-start fetching ${uncachedCount} uncached WMS frames at 1.1s pacing (~${Math.ceil(uncachedCount * 1.1)}s due to KNMI 1 req/s limit${stepNote}; subsequent polls reuse cache).`);
     }
 
+    const centerPx = Math.max(0, Math.min(viewport.wmsW - 1, Math.floor(viewport.wmsW / 2)));
+    const centerPy = Math.max(0, Math.min(viewport.wmsH - 1, Math.floor(viewport.wmsH / 2)));
+
     const frames = [];
     // Sequential rate-limited loading (cached frames return immediately with 0ms wait)
     for (const ts of selected) {
@@ -164,9 +174,17 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
                 ttlMs: isForecast ? 20 * 60 * 1000 : 60 * 60 * 1000
             });
             if (frameUrl) {
+                let centerRateMmH = null;
+                const token = frameUrl.split("/").pop();
+                const cachedEntry = frameCache?.getByToken ? frameCache.getByToken(token) : null;
+                if (cachedEntry?.buffer) {
+                    centerRateMmH = sampleKnmiPngMmH(cachedEntry.buffer, centerPx, centerPy);
+                }
                 frames.push({
                     timestamp: timeIso,
+                    timestampMs: ts,
                     mins: Math.round((ts - refMs) / 60000),
+                    centerRateMmH,
                     frameUrl
                 });
             }
@@ -192,10 +210,19 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
         throw err;
     }
 
+    const futurePoints = frames
+        .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
+        .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
+    const radarAnalysis = futurePoints.length >= 2
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120, { nowMs: nowMs || refMs })
+        : null;
+
     return {
         renderMode: "wms",
+        tilePixelMode: "knmi-radar",
         bbox3857: viewport.bbox3857,
-        frames
+        radarAnalysis,
+        frames: frames.map(({ timestamp, mins, frameUrl }) => ({ timestamp, mins, frameUrl }))
     };
 }
 
@@ -205,6 +232,7 @@ module.exports = {
     attribution: "KNMI",
     attributionUrl: "https://dataplatform.knmi.nl/",
     renderMode: "wms",
+    tilePixelMode: "knmi-radar",
     supportsForecast: true,
     supportsAlerts: false,
     nativePrecipitationData: false,
@@ -213,12 +241,14 @@ module.exports = {
     maxFutureMin: 120,
     nativeStepMin: 5,
     minVisiblePollIntervalMs: 10 * 60 * 1000,
+    hasRadarAnalysis: true,
     rateLimitMs: KNMI_RATE_LIMIT_MS,
     legendGradient: {
-        dark: "linear-gradient(to right, #84c5ff, #3b82f6, #1d4ed8, #e11d48, #9333ea)",
-        light: "linear-gradient(to right, #60a5fa, #2563eb, #1e40af, #dc2626, #7e22ce)"
+        dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
+        light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"
     },
     isAvailable,
     buildKnmiGetMapUrl,
+    sampleKnmiPngMmH,
     fetchData
 };
