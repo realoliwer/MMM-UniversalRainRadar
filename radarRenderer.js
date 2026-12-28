@@ -75,8 +75,29 @@
         { r: 180, g: 0, b: 104, mmh: 85.0 }
     ];
 
+    // Official ECCC MSC GeoMet 1 km rain & snow radar WMS RGB ramp -> numeric mm/h
+    const ECCC_RADAR_PALETTE = [
+        { r: 151, g: 203, b: 255, mmh: 0.15 },
+        { r: 105, g: 188, b: 255, mmh: 0.35 },
+        { r: 55, g: 171, b: 255, mmh: 0.65 },
+        { r: 0, g: 157, b: 248, mmh: 1.0 },
+        { r: 0, g: 202, b: 178, mmh: 1.5 },
+        { r: 0, g: 248, b: 89, mmh: 2.0 },
+        { r: 0, g: 193, b: 0, mmh: 4.0 },
+        { r: 0, g: 138, b: 0, mmh: 8.0 },
+        { r: 85, g: 152, b: 0, mmh: 12.0 },
+        { r: 254, g: 233, b: 0, mmh: 16.0 },
+        { r: 254, g: 176, b: 0, mmh: 24.0 },
+        { r: 254, g: 121, b: 0, mmh: 32.0 },
+        { r: 254, g: 30, b: 0, mmh: 50.0 },
+        { r: 254, g: 1, b: 114, mmh: 64.0 },
+        { r: 169, g: 43, b: 195, mmh: 100.0 },
+        { r: 106, g: 4, b: 157, mmh: 125.0 },
+        { r: 51, g: 0, b: 77, mmh: 200.0 }
+    ];
+
     function isNumericPixelMode(mode) {
-        return mode === "yr-chroma" || mode === "dbz-raw" || mode === "iem-n0q" || mode === "jma-hrpns";
+        return mode === "yr-chroma" || mode === "dbz-raw" || mode === "iem-n0q" || mode === "jma-hrpns" || mode === "eccc-radar";
     }
 
     function calcStereoT(phi) {
@@ -735,6 +756,41 @@
                 }
             }
             if (bestDist <= 2200) grid[i] = bestMmh;
+        }
+        return grid;
+    }
+
+    /**
+     * Decodes ECCC MSC GeoMet 1 km rain & snow WMS PNGs into numeric Float32Array (mm/h)
+     * so Canadian radar renders with unified smooth clouds, edge alpha-fading, and Dark/Light LUT.
+     */
+    function decodeEcccRadarImageDataToMmH(imageData) {
+        const w = imageData.width;
+        const h = imageData.height;
+        const d = imageData.data;
+        const grid = new Float32Array(w * h);
+
+        for (let i = 0, p = 0; i < grid.length; i++, p += 4) {
+            const a = d[p + 3];
+            if (a < 16) continue;
+            const r = d[p];
+            const g = d[p + 1];
+            const b = d[p + 2];
+            let bestDist = Infinity;
+            let bestMmh = 0;
+            for (let k = 0; k < ECCC_RADAR_PALETTE.length; k++) {
+                const c = ECCC_RADAR_PALETTE[k];
+                const dr = r - c.r;
+                const dg = g - c.g;
+                const db = b - c.b;
+                const dist = dr * dr + dg * dg + db * db;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestMmh = c.mmh;
+                    if (dist === 0) break;
+                }
+            }
+            if (bestDist <= 3600) grid[i] = bestMmh;
         }
         return grid;
     }
@@ -1523,7 +1579,8 @@
             const isDbzRaw = pixelMode === "dbz-raw";
             const isIemN0q = pixelMode === "iem-n0q";
             const isJmaHrpns = pixelMode === "jma-hrpns";
-            const isNumeric = isYr || isDbzRaw || isIemN0q || isJmaHrpns;
+            const isEccc = pixelMode === "eccc-radar";
+            const isNumeric = isYr || isDbzRaw || isIemN0q || isJmaHrpns || isEccc;
             // CRITICAL for palette/dBZ tiles: disable smoothing before decoding exact pixel values so no edge halos appear
             ctx.imageSmoothingEnabled = !isNumeric;
 
@@ -1568,7 +1625,9 @@
                         ? decodeYrImageDataToMmH(imgData)
                         : (isDbzRaw
                             ? decodeDbzRawImageDataToMmH(imgData)
-                            : (isJmaHrpns ? decodeJmaHrpnsImageDataToMmH(imgData) : decodeIemN0qImageDataToMmH(imgData)));
+                            : (isJmaHrpns
+                                ? decodeJmaHrpnsImageDataToMmH(imgData)
+                                : (isEccc ? decodeEcccRadarImageDataToMmH(imgData) : decodeIemN0qImageDataToMmH(imgData))));
                     const zoomDiff = frameKind === "tiles"
                         ? Math.max(0, parseFiniteNumber(this.config.zoomLevel, 8, 1, 18) - this.tileZoom)
                         : 0;
@@ -1580,6 +1639,9 @@
                     } else if (isJmaHrpns) {
                         // Soften JMA's discrete 8-tier quantized contours into organic smooth clouds
                         numBlur = safeBlur > 0 ? Math.max(safeBlur, 10 + zoomDiff * 4) : 0;
+                    } else if (isEccc) {
+                        // Soften ECCC 1 km rain/snow WMS contours into organic smooth clouds
+                        numBlur = safeBlur > 0 ? Math.max(safeBlur, 10) : 0;
                     } else if (isIemN0q) {
                         // Smooth 3 km HRRR model grid & sharp NEXRAD pixels in value space into organic contours
                         numBlur = safeBlur > 0 ? Math.max(safeBlur, frame.isModelForecast ? 14 : 8) : 0;
@@ -2374,6 +2436,7 @@
         decodeDbzRawImageDataToMmH,
         decodeIemN0qImageDataToMmH,
         decodeJmaHrpnsImageDataToMmH,
+        decodeEcccRadarImageDataToMmH,
         extractPremultipliedFrameData,
         renderOsmBasemap,
         RadarGridRenderer,

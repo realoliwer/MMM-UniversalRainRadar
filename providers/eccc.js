@@ -9,11 +9,18 @@ const {
     selectFrameTimestamps,
     parseFiniteNumber,
     isInsideCanada,
+    samplePngCenter3x3,
+    decodeEcccRadarRgbToMmH,
+    buildRadarAnalysisFromTimeline,
     mapWithConcurrency
 } = require("./base.js");
 
 const ECCC_WMS_BASE = "https://geo.weather.gc.ca/geomet";
 const ECCC_MAX_FRAMES = 24;
+
+function sampleEcccPngMmH(buf, px, py) {
+    return samplePngCenter3x3(buf, px, py, decodeEcccRadarRgbToMmH);
+}
 
 function isAvailable(lat, lon) {
     return lat >= 20.0 && lat <= 70.0 && lon >= -165.0 && lon <= -50.0;
@@ -130,6 +137,9 @@ async function fetchData({ config, nowMs, viewport, precipType, frameCache, meta
         throw err;
     }
 
+    const centerPx = Math.max(0, Math.min(viewport.wmsW - 1, Math.floor(viewport.wmsW / 2)));
+    const centerPy = Math.max(0, Math.min(viewport.wmsH - 1, Math.floor(viewport.wmsH / 2)));
+
     const frames = await mapWithConcurrency(selectedTs, 4, async (ts) => {
         const meta = entryByTs.get(ts);
         const timeIso = formatWmsTimeIso(ts);
@@ -148,13 +158,20 @@ async function fetchData({ config, nowMs, viewport, precipType, frameCache, meta
                 frameCache,
                 ttlMs: meta.isForecast ? 15 * 60 * 1000 : 45 * 60 * 1000
             });
-            return frameUrl
-                ? {
-                    timestamp: timeIso,
-                    mins: Math.round((ts - latestObsMs) / 60000),
-                    frameUrl
-                }
-                : null;
+            if (!frameUrl) return null;
+            let centerRateMmH = null;
+            const token = frameUrl.split("/").pop();
+            const cachedEntry = frameCache?.getByToken ? frameCache.getByToken(token) : null;
+            if (cachedEntry?.buffer) {
+                centerRateMmH = sampleEcccPngMmH(cachedEntry.buffer, centerPx, centerPy);
+            }
+            return {
+                timestamp: timeIso,
+                timestampMs: ts,
+                mins: Math.round((ts - latestObsMs) / 60000),
+                centerRateMmH,
+                frameUrl
+            };
         } catch (error) {
             log("DEBUG", `[ECCC] Skipping frame ${timeIso} (${meta.layer}): ${error.message}`);
             return null;
@@ -168,10 +185,19 @@ async function fetchData({ config, nowMs, viewport, precipType, frameCache, meta
         throw err;
     }
 
+    const futurePoints = validFrames
+        .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
+        .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
+    const radarAnalysis = futurePoints.length >= 2
+        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120, { nowMs })
+        : null;
+
     return {
         renderMode: "wms",
+        tilePixelMode: "eccc-radar",
         bbox3857: viewport.bbox3857,
-        frames: validFrames
+        radarAnalysis,
+        frames: validFrames.map(({ timestamp, mins, frameUrl }) => ({ timestamp, mins, frameUrl }))
     };
 }
 
@@ -181,6 +207,7 @@ module.exports = {
     attribution: "ECCC GeoMet",
     attributionUrl: "https://eccc-msc.github.io/open-data/msc-geomet/readme_en/",
     renderMode: "wms",
+    tilePixelMode: "eccc-radar",
     supportsForecast: true,
     supportsAlerts: false,
     nativePrecipitationData: false,
@@ -189,12 +216,14 @@ module.exports = {
     maxFutureMin: 72,
     nativeStepMin: 6,
     minVisiblePollIntervalMs: 6 * 60 * 1000,
+    hasRadarAnalysis: true,
     legendGradient: {
-        dark: "linear-gradient(to right, #38bdf8, #22c55e, #facc15, #f97316, #ef4444, #d946ef)",
-        light: "linear-gradient(to right, #0284c7, #16a34a, #ca8a04, #ea580c, #dc2626, #a21caf)"
+        dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
+        light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"
     },
     isAvailable,
     isAutoRouteCanada: isInsideCanada,
     buildEcccGetMapUrl,
+    sampleEcccPngMmH,
     fetchData
 };

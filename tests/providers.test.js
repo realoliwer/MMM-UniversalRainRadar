@@ -924,6 +924,13 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.equal(base.decodeJmaHrpnsRgbToMmH(33, 140, 255, 255), 7.0, "JMA 5-10 mm/h blue must decode to 7.0 mm/h");
         assert.equal(base.decodeJmaHrpnsRgbToMmH(255, 40, 0, 255), 60.0, "JMA 50-80 mm/h red must decode to 60.0 mm/h");
         assert.equal(base.decodeJmaHrpnsRgbToMmH(180, 0, 104, 255), 85.0, "JMA >=80 mm/h magenta must decode to 85.0 mm/h");
+
+        // Verify ECCC 1 km rain & snow WMS RGB ramp decoding
+        assert.equal(base.decodeEcccRadarRgbToMmH(151, 203, 255, 0), 0, "Transparent ECCC pixel must decode to 0");
+        assert.equal(base.decodeEcccRadarRgbToMmH(151, 203, 255, 255), 0.15, "ECCC light pale-blue must decode to 0.15 mm/h");
+        assert.equal(base.decodeEcccRadarRgbToMmH(0, 248, 89, 255), 2.0, "ECCC bright green must decode to 2.0 mm/h");
+        assert.equal(base.decodeEcccRadarRgbToMmH(254, 233, 0, 255), 16.0, "ECCC yellow must decode to 16.0 mm/h");
+        assert.equal(base.decodeEcccRadarRgbToMmH(254, 30, 0, 255), 50.0, "ECCC red must decode to 50.0 mm/h");
     });
 
     it("decodes IEM N0Q palette, upgrades standalone IEM to numeric mode, and extends US CONUS LibreWXR to +120m with HRRR (with soft fallback)", async () => {

@@ -962,5 +962,19 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         assert.equal(jmaGrid[0], 0);
         assert.ok(Math.abs(jmaGrid[1] - 0.45) < 0.01);
         assert.ok(Math.abs(jmaGrid[2] - 24.0) < 0.01);
+
+        // 5) ECCC client-side decoder converts GeoMet rain/snow WMS pixels into numeric mm/h
+        const ecccGrid = h.context.MMMUniversalRainRadar.decodeEcccRadarImageDataToMmH({
+            width: 3,
+            height: 1,
+            data: new Uint8ClampedArray([
+                151, 203, 255, 0,   // transparent dry -> 0
+                151, 203, 255, 255, // light pale-blue -> 0.15
+                0, 248, 89, 255     // bright green -> 2.0
+            ])
+        });
+        assert.equal(ecccGrid[0], 0);
+        assert.ok(Math.abs(ecccGrid[1] - 0.15) < 0.01);
+        assert.ok(Math.abs(ecccGrid[2] - 2.0) < 0.01);
     });
 });

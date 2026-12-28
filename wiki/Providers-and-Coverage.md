@@ -70,6 +70,7 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 - **Protocol:** WMS 1.3.0 (`EPSG:3857`) with strict ISO8601 timestamps (no milliseconds):
   - Rain: `RADAR_1KM_RRAI` (past/live) + `Radar_1km_RainPrecipRate-Extrapolation` (forecast)
   - Snow (auto-switched when Open-Meteo detects snow): `RADAR_1KM_RSNO` + `Radar_1km_SnowPrecipRate-Extrapolation`
+- **Numeric Decoding & Unified Visuals:** Both rain and snow layers share ECCC's official GeoMet RGB ramp, decoded into numeric `mm/h` (`tilePixelMode: "eccc-radar"`) for DWD-grade value-space cloud smoothing (`cloudBlur`), smooth transparent-to-cyan cloud edges, unified Dark/Light colors, and 1:1 radar-to-sparkline synchronization.
 - **Time Window:** `-60 .. +72 min` in Canada's native **6-minute radar scan cadence** (`PT6M` = 10 scans/hour; ECCC provides 12 extrapolation steps × 6 min = `+72 min`, up to 24 frames). If the extrapolation `GetCapabilities` document times out, `+6 .. +72 min` timestamps are synthesized automatically so forecast frames still load.
 - **Auto-Route Note:** Separated from US CONUS using a piecewise US–Canada border curve (`getUsCanadaBorderLat`) so Toronto, Ottawa, Montreal, Vancouver, and Halifax route cleanly to `eccc`.
 

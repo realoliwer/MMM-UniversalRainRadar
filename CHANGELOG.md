@@ -8,7 +8,10 @@ All notable changes to `MMM-UniversalRainRadar` are documented in this file.
 - **JMA Bosai Nowcast (`jma`) — Unified Numeric Clouds & Even-Zoom Fix:**
   - Added the official 8-color JMA `hrpns` palette decoder (`tilePixelMode: "jma-hrpns"`) in `lib/analysis.js`, `providers/jma.js`, and `radarRenderer.js`, decoding Japanese radar tiles into numeric `mm/h` for DWD-grade value-space cloud smoothing (`cloudBlur`), optical-flow advection morphing, unified Dark/Light LUT colors, and 1:1 radar-to-sparkline synchronization (plus dry radar-first Open-Meteo skipping).
   - Fixed JMA tile zoom selection by snapping `tileZoom` to JMA's populated even zoom levels (`4, 6, 8, 10`), preventing blank 334-byte PNG responses at odd zooms (`zoomLevel: 7` / `9`).
-  - Updated the Japan preview GIF (`assets/demo-minimal-headerless.gif`) to showcase the new unified smooth JMA clouds.
+- **ECCC MSC GeoMet (`eccc`) — Unified Numeric Clouds for Rain & Snow:**
+  - Added the official ECCC GeoMet 1 km rain & snow WMS RGB decoder (`tilePixelMode: "eccc-radar"`) in `lib/analysis.js`, `providers/eccc.js`, and `radarRenderer.js`, replacing hard pale-blue/white snow & light-rain edges with smooth DWD-grade value-space cloud smoothing, unified Dark/Light LUT colors, and 1:1 radar-to-sparkline synchronization across Canada.
+- **README Previews:**
+  - Delta-optimized all 4 preview GIFs (`-33%` total size, ~1.9 MB saved at identical visual quality and calm playback speed) and added a Dark & Bright Chart-Only preview image (`assets/demo-chart-only.png`).
 
 ## [1.0.0] - 2026-12-28
 
