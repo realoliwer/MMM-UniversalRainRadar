@@ -232,14 +232,14 @@
     },
     "showHeader": {
       "type": "boolean",
-      "title": "Show Map Header Overlay",
-      "description": "Display the top text overlay box on the map (timestamp, location label, and countdown). Set false for a minimalist radar-only view.",
+      "title": "Show Cockpit Header",
+      "description": "Display the docked zero-overlay header bar above the map (location label, active alert pill, frame timestamp, countdown, and inline top legend). Set false for a minimalist radar-only view.",
       "default": true
     },
     "showTimestamp": {
       "type": "boolean",
       "title": "Show Frame Timestamp",
-      "description": "Display the location label and frame timestamp row inside the map header overlay (set false with showCountdown: true to show only the rain countdown pill when precipitation is expected).",
+      "description": "Display the frame offset and clock timestamp inside the cockpit header (set false with showCountdown: true to show only the rain countdown row when precipitation is expected).",
       "default": true
     },
     "showLegend": {
@@ -251,9 +251,9 @@
     "legendPosition": {
       "type": "string",
       "title": "Legend Position",
-      "description": "Placement of the color scale legend ('bottom' and 'top' dock compactly outside the map; 'left' and 'right' render as vertical map overlays).",
+      "description": "Placement of the color scale legend ('top' docks compactly inline in the cockpit header with zero extra height; 'bottom' docks below the sparkline; 'left' and 'right' render as vertical map overlays).",
       "enum": ["top", "bottom", "left", "right"],
-      "default": "bottom"
+      "default": "top"
     },
     "showCountdown": {
       "type": "boolean",

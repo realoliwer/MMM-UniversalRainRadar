@@ -1000,17 +1000,19 @@ module.exports = NodeHelper.create({
             const frameCount = radarPayload?.frames?.length ?? 0;
 
             // Align the footer sparkline horizon to the active radar's actual forecast horizon (e.g. 60m for LibreWXR/JMA, 75m for ECCC, 120m for DWD/KNMI/MET Norway)
+            const reqFutureCap = parseFiniteNumber(config.timeFuture, 120, 15, 120);
             const providerDefaultHorizon = !isChartOnly && Number.isFinite(activeProvider.maxFutureMin) && activeProvider.maxFutureMin > 0
                 ? Math.max(30, Math.min(120, Math.ceil(activeProvider.maxFutureMin / 15) * 15))
                 : 120;
-            let forecastHorizonMin = providerDefaultHorizon;
+            let forecastHorizonMin = Math.min(reqFutureCap, providerDefaultHorizon);
             if (!isChartOnly && radarPayload && Array.isArray(radarPayload.frames) && radarPayload.frames.length > 0) {
                 const maxFutureMin = radarPayload.frames.reduce((max, f) => {
                     const m = Number(f?.mins);
                     return Number.isFinite(m) && m > max ? m : max;
                 }, 0);
                 if (maxFutureMin > 0) {
-                    forecastHorizonMin = Math.max(30, Math.min(120, Math.ceil(maxFutureMin / 15) * 15));
+                    const cappedMaxFuture = Math.min(reqFutureCap, maxFutureMin);
+                    forecastHorizonMin = Math.max(30, Math.min(120, Math.ceil(cappedMaxFuture / 15) * 15));
                 }
             }
             let alignedTimeline = Array.isArray(analysis.rainTimeline)

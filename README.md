@@ -165,10 +165,10 @@ All options are validated against [config.schema.json](config.schema.json).
 | `mapOpacity` | `number \| null` | `null` | Base map opacity (`null` → `0.4` dark / `1.0` bright) |
 | `radarOpacity` | `number` | `0.75` | Radar precipitation overlay opacity (`0.0`–`1.0`) |
 | `mapTileUrl` | `string` | OSM DE | Custom XYZ basemap tile URL template (`{z}`, `{x}`, `{y}`, optional `{s}`) |
-| `showHeader` | `boolean` | `true` | Show the top text overlay box on the map (set `false` for a minimalist radar-only view) |
-| `showTimestamp` | `boolean` | `true` | Show the frame timestamp & label row inside the header overlay (combine `false` with `showCountdown: true` for a countdown-only pill) |
+| `showHeader` | `boolean` | `true` | Show the docked zero-overlay cockpit header above the map (set `false` for a minimalist radar-only view) |
+| `showTimestamp` | `boolean` | `true` | Show the frame offset & clock inside the header (combine `false` with `showCountdown: true` for a countdown-only header) |
 | `showLegend` | `boolean` | `true` | Show the provider-aware color intensity legend |
-| `legendPosition` | `string` | `"bottom"` | `"bottom"`, `"top"` (docked outside map), `"left"`, `"right"` (vertical overlay) |
+| `legendPosition` | `string` | `"top"` | `"top"` (compact inline in cockpit header), `"bottom"` (docked below sparkline), `"left"`, `"right"` (vertical overlay) |
 | `showCountdown` | `boolean` | `true` | Show precipitation start/duration countdown |
 | `showRainChart` | `boolean` | `true` | Show the 2-hour sparkline intensity chart below the map |
 | `showTimeline` | `boolean` | `true` | Show top progress bar with NOW marker |

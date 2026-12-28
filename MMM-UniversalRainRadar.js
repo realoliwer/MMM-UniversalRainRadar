@@ -165,7 +165,7 @@
             showHeader: true,
             showTimestamp: true,
             showLegend: true,
-            legendPosition: "bottom",
+            legendPosition: "top",
             showCountdown: true,
             showRainChart: true,
             showTimeline: true,
@@ -360,11 +360,12 @@
             if (!entry) {
                 bar.replaceChildren();
                 bar.style.display = "none";
-                return;
+            } else {
+                bar.classList.add(`alert-severity-${entry.severity}`);
+                this.populateAlertContent(bar, entry);
+                bar.style.display = "flex";
             }
-            bar.classList.add(`alert-severity-${entry.severity}`);
-            this.populateAlertContent(bar, entry);
-            bar.style.display = "flex";
+            this.updateCockpitVisibility();
         },
 
         stopAlertCycle: function() {
@@ -475,13 +476,8 @@
             if (frames.length > 0) {
                 const idx = Math.min(Math.round(this.animProgress), frames.length - 1);
                 this.updateTimeOverlay(frames[idx]);
-            } else if (this.domRefs.time) {
-                if (this.config.showTimestamp === false && !(this.radarError && this.config.showErrorStatus)) {
-                    this.domRefs.time.style.display = "none";
-                } else {
-                    this.domRefs.time.style.display = "";
-                    this.domRefs.time.textContent = this.getLoadingOrErrorText();
-                }
+            } else {
+                this.updateTimeOverlay(null);
             }
         },
 
@@ -729,7 +725,8 @@
             const hasCountdown = Boolean(showHeader && this.config.showCountdown && this.rainSummary);
             const hasAlert = Boolean(this.formatAlertBadgeText());
             const legendPos = this.getValidLegendPosition();
-            const hasTopLegend = Boolean(this.config.showLegend && legendPos === "top");
+            const hasInlineTopLegend = Boolean(showHeader && this.config.showLegend && legendPos === "top");
+            const hasStandaloneTopLegend = Boolean(!showHeader && this.config.showLegend && legendPos === "top");
             const hasDockedLegend = Boolean(this.config.showLegend && legendPos === "bottom");
 
             wrapper.classList.add(this.config.darkMode === false ? "rainradar-light" : "rainradar-dark");
@@ -738,27 +735,62 @@
             if (hasAlert) wrapper.classList.add("has-alert");
             if (this.radarError && this.config.showErrorStatus) wrapper.classList.add("has-error");
 
-            if (hasTopLegend) {
-                const topLegendBar = el("div", "rainradar-header-legend");
-                topLegendBar.appendChild(this.buildLegendElement(true));
-                wrapper.appendChild(topLegendBar);
-                this.domRefs.topLegendBar = topLegendBar;
-            }
+            if (showHeader) {
+                // Zero-Overlay Cockpit: all text, alerts, countdown, and optional inline top legend live cleanly above the map
+                const cockpitEl = el("div", "rainradar-cockpit rainradar-time");
+                const row1 = el("div", "rainradar-cockpit-row1");
+                const loc = this.getLocationLabel();
+                const locEl = loc ? el("span", "rainradar-location-label", loc) : null;
+                const alertPill = el("div", "rainradar-alert-pill");
+                const timePill = el("span", "rainradar-time-pill");
+                if (locEl) row1.appendChild(locEl);
+                row1.appendChild(alertPill);
+                row1.appendChild(timePill);
 
-            // Dock severe weather alert strip cleanly outside the map stage so it never obscures radar clouds or the center marker
-            const alertBar = el("div", "rainradar-alert-bar");
-            wrapper.appendChild(alertBar);
-            this.domRefs.alertBar = alertBar;
-            this.updateDockedAlertBar();
+                const row2 = el("div", "rainradar-cockpit-row2");
+                const countdownEl = el("div", "rainradar-countdown");
+                const errorInlineEl = el("div", "rainradar-error-inline");
+                row2.appendChild(countdownEl);
+                row2.appendChild(errorInlineEl);
+                if (hasInlineTopLegend) {
+                    row2.appendChild(this.buildLegendElement("inline"));
+                }
+
+                cockpitEl.appendChild(row1);
+                cockpitEl.appendChild(row2);
+                wrapper.appendChild(cockpitEl);
+
+                Object.assign(this.domRefs, {
+                    time: cockpitEl,
+                    cockpitRow1: row1,
+                    cockpitRow2: row2,
+                    locationEl: locEl,
+                    alertBar: alertPill,
+                    timePill,
+                    countdown: countdownEl,
+                    errorInline: errorInlineEl,
+                    hasInlineTopLegend
+                });
+                this.updateDockedAlertBar();
+                this.syncMapTimeOverlay();
+            } else {
+                if (hasStandaloneTopLegend) {
+                    const topLegendBar = el("div", "rainradar-header-legend");
+                    topLegendBar.appendChild(this.buildLegendElement("docked"));
+                    wrapper.appendChild(topLegendBar);
+                    this.domRefs.topLegendBar = topLegendBar;
+                }
+                const alertBar = el("div", "rainradar-alert-bar");
+                wrapper.appendChild(alertBar);
+                this.domRefs.alertBar = alertBar;
+                this.domRefs.time = null;
+                this.updateDockedAlertBar();
+            }
 
             const mapStage = el("div", "rainradar-map-stage");
             const mapEl = el("div", "rainradar-map");
             const canvasEl = el("canvas", "rainradar-canvas");
-            const timeEl = showHeader ? el("div", "rainradar-time", this.getLoadingOrErrorText()) : null;
-            if (timeEl && this.config.showTimestamp === false && !(this.radarError && this.config.showErrorStatus)) {
-                timeEl.style.display = "none";
-            }
-            Object.assign(this.domRefs, { mapStage, map: mapEl, canvas: canvasEl, time: timeEl });
+            Object.assign(this.domRefs, { mapStage, map: mapEl, canvas: canvasEl });
 
             mapStage.appendChild(mapEl);
             mapStage.appendChild(canvasEl);
@@ -768,9 +800,8 @@
                 this.domRefs.searchRadius = radiusRingEl;
             }
             if (this.config.showTimeline) mapStage.appendChild(this.buildTimelineElement());
-            if (timeEl) mapStage.appendChild(timeEl);
-            if (this.config.showLegend && !hasDockedLegend && !hasTopLegend) {
-                mapStage.appendChild(this.buildLegendElement(false));
+            if (this.config.showLegend && !hasDockedLegend && !hasInlineTopLegend && !hasStandaloneTopLegend) {
+                mapStage.appendChild(this.buildLegendElement("vertical"));
             }
 
             const rawMarker = this.config.markerSymbol;
@@ -796,7 +827,7 @@
 
             const footerEl = el("div", "rainradar-footer");
             if (this.config.showRainChart) footerEl.appendChild(this.buildRainChartElement());
-            if (hasDockedLegend) footerEl.appendChild(this.buildLegendElement(true));
+            if (hasDockedLegend) footerEl.appendChild(this.buildLegendElement("docked"));
             footerEl.style.display = (hasChart || hasDockedLegend) ? "flex" : "none";
             wrapper.appendChild(footerEl);
             this.domRefs.footer = footerEl;
@@ -870,10 +901,11 @@
 
         getValidLegendPosition: function() {
             const validPositions = ["top", "bottom", "left", "right"];
-            return validPositions.includes(this.config.legendPosition) ? this.config.legendPosition : "bottom";
+            return validPositions.includes(this.config.legendPosition) ? this.config.legendPosition : "top";
         },
 
-        buildLegendElement: function(docked) {
+        buildLegendElement: function(variant = "docked") {
+            const mode = variant === true ? "docked" : (variant === false ? "vertical" : variant);
             const lightText = this.t("LIGHT");
             const heavyText = this.t("HEAVY");
             const barEl = el("div", "legend-bar");
@@ -881,7 +913,14 @@
             let legendEl;
             let lightLabel;
             let heavyLabel;
-            if (docked) {
+            if (mode === "inline") {
+                legendEl = el("div", "rainradar-custom-legend legend-docked legend-inline");
+                lightLabel = el("span", "legend-docked-label", lightText);
+                heavyLabel = el("span", "legend-docked-label", heavyText);
+                legendEl.appendChild(lightLabel);
+                legendEl.appendChild(barEl);
+                legendEl.appendChild(heavyLabel);
+            } else if (mode === "docked") {
                 legendEl = el("div", "rainradar-custom-legend legend-docked");
                 lightLabel = el("span", "legend-docked-label", lightText);
                 heavyLabel = el("span", "legend-docked-label", heavyText);
@@ -984,7 +1023,6 @@
             }
 
             const barsEl = el("div", "sparkline-bars");
-            const cursorTrackEl = this.isChartOnlyMode() ? null : el("div", "sparkline-cursor-track");
 
             for (const point of points) {
                 const bar = el("div", "sparkline-bar");
@@ -1000,14 +1038,7 @@
                     bar.classList.add("sparkline-bar-dry");
                 }
                 barsEl.appendChild(bar);
-
-                let cursorEl = null;
-                if (cursorTrackEl) {
-                    cursorEl = el("div", "sparkline-cursor-cell");
-                    cursorTrackEl.appendChild(cursorEl);
-                }
-
-                this.sparklineBars.push({ el: bar, cursorEl, mins: Number(point.mins) || 0, isWet });
+                this.sparklineBars.push({ el: bar, mins: Number(point.mins) || 0, isWet });
             }
 
             const horizonMin = Math.max(30, Math.min(120, Math.round(Number(this.forecastHorizonMin) || 120)));
@@ -1017,11 +1048,7 @@
             axisEl.appendChild(el("span", null, this.formatAxisTick(midMin)));
             axisEl.appendChild(el("span", null, this.formatAxisTick(horizonMin)));
 
-            if (cursorTrackEl) {
-                container.replaceChildren(barsEl, cursorTrackEl, axisEl);
-            } else {
-                container.replaceChildren(barsEl, axisEl);
-            }
+            container.replaceChildren(barsEl, axisEl);
         },
 
         updateSparklineCursor: function(frameMins) {
@@ -1044,21 +1071,13 @@
             if (nextIdx === this.activeSparklineIdx) return;
             if (this.activeSparklineIdx >= 0 && this.sparklineBars[this.activeSparklineIdx]) {
                 const prev = this.sparklineBars[this.activeSparklineIdx];
-                prev.el.classList.remove("sparkline-bar-active");
-                if (prev.cursorEl) {
-                    prev.cursorEl.classList.remove("sparkline-cursor-active", "sparkline-cursor-now");
-                }
+                prev.el.classList.remove("sparkline-bar-active", "sparkline-bar-now");
             }
             if (nextIdx >= 0 && this.sparklineBars[nextIdx]) {
                 const next = this.sparklineBars[nextIdx];
-                if (next.isWet) {
-                    next.el.classList.add("sparkline-bar-active");
-                }
-                if (next.cursorEl) {
-                    next.cursorEl.classList.add("sparkline-cursor-active");
-                    if (next.mins === 0) {
-                        next.cursorEl.classList.add("sparkline-cursor-now");
-                    }
+                next.el.classList.add("sparkline-bar-active");
+                if (next.mins === 0) {
+                    next.el.classList.add("sparkline-bar-now");
                 }
             }
             this.activeSparklineIdx = nextIdx;
@@ -1605,58 +1624,93 @@
             return this.t("COUNTDOWN_UPCOMING", { precip, minutes: safeStartsIn, duration });
         },
 
+        updateCockpitVisibility: function() {
+            const cockpit = this.domRefs.time;
+            if (!cockpit || !this.domRefs.cockpitRow1) return;
+            const row1 = this.domRefs.cockpitRow1;
+            const row2 = this.domRefs.cockpitRow2;
+            const hasLoc = Boolean(this.domRefs.locationEl);
+            const hasAlert = Boolean(this.domRefs.alertBar && this.domRefs.alertBar.style.display !== "none");
+            const hasTime = Boolean(this.domRefs.timePill && this.domRefs.timePill.style.display !== "none");
+            const showRow1 = hasLoc || hasAlert || hasTime;
+            row1.style.display = showRow1 ? "flex" : "none";
+
+            const hasCd = Boolean(this.domRefs.countdown && this.domRefs.countdown.style.display !== "none");
+            const hasErr = Boolean(this.domRefs.errorInline && this.domRefs.errorInline.style.display !== "none");
+            const hasInlineLeg = Boolean(this.domRefs.hasInlineTopLegend);
+            const showRow2 = hasCd || hasErr || hasInlineLeg;
+            if (row2) row2.style.display = showRow2 ? "flex" : "none";
+
+            cockpit.style.display = (showRow1 || showRow2) ? "flex" : "none";
+        },
+
         updateTimeOverlay: function(item) {
-            const timeEl = this.domRefs.time;
-            if (!timeEl || !item || this.config.showHeader === false) return;
+            const cockpit = this.domRefs.time;
+            if (!cockpit || this.config.showHeader === false) return;
 
-            const countdownText = this.formatCountdownText();
-            const rows = [];
+            const timePill = this.domRefs.timePill;
+            const countdownEl = this.domRefs.countdown;
+            const errorInlineEl = this.domRefs.errorInline;
 
-            if (this.config.showTimestamp !== false) {
-                const expectedText = countdownText ? "" : this.getExpectedPrecipText();
-                let tag;
-                let tagColor;
-
-                if (item.mins < 0) {
-                    tag = this.t("PAST");
-                    tagColor = "#aaaaaa";
-                } else if (item.mins === 0) {
-                    tag = this.t("NOW") + expectedText;
-                    tagColor = "#ffff00";
+            if (timePill) {
+                if (this.config.showTimestamp === false) {
+                    timePill.replaceChildren();
+                    timePill.style.display = "none";
+                } else if (!item) {
+                    timePill.style.display = "inline-flex";
+                    timePill.replaceChildren(el("span", "rainradar-time-loading", this.getLoadingOrErrorText()));
                 } else {
-                    tag = this.t("FORECAST") + expectedText;
-                    tagColor = "#00ff00";
+                    const isDark = this.config.darkMode !== false;
+                    let dotColor;
+                    let offsetText;
+                    if (item.mins < 0) {
+                        dotColor = isDark ? "#9ca3af" : "#64748b";
+                        offsetText = `${item.mins}m`;
+                    } else if (item.mins === 0) {
+                        dotColor = isDark ? "#facc15" : "#ca8a04";
+                        offsetText = this.t("NOW");
+                    } else {
+                        dotColor = isDark ? "#00ff55" : "#16a34a";
+                        offsetText = `+${item.mins}m`;
+                    }
+
+                    const hasValidTime = item.time instanceof Date && Number.isFinite(item.time.getTime());
+                    const hours = hasValidTime ? String(item.time.getHours()).padStart(2, "0") : "--";
+                    const minutes = hasValidTime ? String(item.time.getMinutes()).padStart(2, "0") : "--";
+
+                    const dot = el("span", "rainradar-status-dot");
+                    dot.style.backgroundColor = dotColor;
+                    const offsetSpan = el("span", "rainradar-time-offset", offsetText);
+                    offsetSpan.style.color = dotColor;
+                    const clockSpan = el("span", "rainradar-time-clock", `${hours}:${minutes}`);
+
+                    timePill.style.display = "inline-flex";
+                    timePill.replaceChildren(dot, offsetSpan, clockSpan);
                 }
+            }
 
-                const minDisplay = item.mins > 0 ? `+${item.mins}` : String(item.mins);
-                const hasValidTime = item.time instanceof Date && Number.isFinite(item.time.getTime());
-                const hours = hasValidTime ? String(item.time.getHours()).padStart(2, "0") : "--";
-                const minutes = hasValidTime ? String(item.time.getMinutes()).padStart(2, "0") : "--";
-
-                const frameRow = el("div", "rainradar-time-row");
-                const loc = this.getLocationLabel();
-                if (loc) {
-                    frameRow.appendChild(el("span", "rainradar-location-label", `${loc} · `));
+            if (countdownEl) {
+                const countdownText = this.formatCountdownText();
+                if (countdownText) {
+                    countdownEl.textContent = countdownText;
+                    countdownEl.style.display = "";
+                } else {
+                    countdownEl.textContent = "";
+                    countdownEl.style.display = "none";
                 }
-                const tagSpan = el("span", "rainradar-tag", tag);
-                tagSpan.style.color = tagColor;
-                frameRow.appendChild(tagSpan);
-                frameRow.appendChild(document.createTextNode(` ${minDisplay} ${this.t("MIN")} (${hours}:${minutes})`));
-                rows.push(frameRow);
             }
 
-            if (countdownText) rows.push(el("div", "rainradar-countdown", countdownText));
-            if (this.radarError && this.config.showErrorStatus) {
-                rows.push(el("div", "rainradar-error-inline", `⚠ ${this.t("ERROR_STALE")} · ${this.formatErrorReason(this.radarError)}`));
+            if (errorInlineEl) {
+                if (this.radarError && this.config.showErrorStatus) {
+                    errorInlineEl.textContent = `⚠ ${this.t("ERROR_STALE")} · ${this.formatErrorReason(this.radarError)}`;
+                    errorInlineEl.style.display = "";
+                } else {
+                    errorInlineEl.textContent = "";
+                    errorInlineEl.style.display = "none";
+                }
             }
 
-            if (rows.length === 0) {
-                timeEl.replaceChildren();
-                timeEl.style.display = "none";
-                return;
-            }
-            timeEl.style.display = "";
-            timeEl.replaceChildren(...rows);
+            this.updateCockpitVisibility();
         },
 
         renderFrameAt: function(progressFloat) {

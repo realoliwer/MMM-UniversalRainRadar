@@ -688,9 +688,9 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         assert.equal(h1.mod.domRefs.wrapper.classList.contains("has-countdown"), false);
         assert.equal(h1.mod.domRefs.timelineProgress !== undefined, true, "Timeline bar still renders when showTimeline: true");
 
-        // 2) showTimestamp: false + showCountdown: true shows only countdown when wet, hides box completely when dry
+        // 2) showTimestamp: false + showCountdown: true + showLegend: false shows only countdown when wet, hides cockpit completely when dry
         const h2 = createModuleHarness("en");
-        h2.mod.config = { alwaysVisible: true, showHeader: true, showTimestamp: false, showCountdown: true };
+        h2.mod.config = { alwaysVisible: true, showHeader: true, showTimestamp: false, showCountdown: true, showLegend: false };
         h2.mod.start();
         h2.mod.socketNotificationReceived("SHOW_RADAR", {
             instanceId: h2.mod.getInstanceId(),
@@ -700,14 +700,39 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
             rainTimeline: [{ mins: 15, rateMmH: 1.5 }]
         });
         h2.mod.updateTimeOverlay({ mins: 15, time: new Date("2026-12-22T12:15:00Z") });
-        assert.equal(h2.mod.domRefs.time.style.display, "");
+        assert.equal(h2.mod.domRefs.time.style.display, "flex");
         assert.equal(collectText(h2.mod.domRefs.time), "Rain in ~15 Min (~25 Min)");
 
-        // Switch to dry -> empty box must hide itself cleanly
+        // Switch to dry -> empty cockpit must hide itself cleanly
         h2.mod.rainSummary = null;
         h2.mod.updateTimeOverlay({ mins: 15, time: new Date("2026-12-22T12:15:00Z") });
         assert.equal(h2.mod.domRefs.time.style.display, "none");
         assert.equal(collectText(h2.mod.domRefs.time), "");
+
+        // 2b) V2 Zero-Overlay Cockpit places inline legend in header when legendPosition="top" and preserves docked footer legend when legendPosition="bottom"
+        const hTop = createModuleHarness("en");
+        hTop.mod.config = { alwaysVisible: true, showHeader: true, showLegend: true, legendPosition: "top" };
+        hTop.mod.start();
+        hTop.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: hTop.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainTimeline: [{ mins: 0, rateMmH: 1.5 }]
+        });
+        assert.equal(hTop.mod.domRefs.legend.className.includes("legend-inline"), true, "Default top legend must dock inline inside cockpit row 2");
+        assert.equal(hTop.mod.domRefs.cockpitRow2.children.includes(hTop.mod.domRefs.legend), true);
+
+        const hBot = createModuleHarness("en");
+        hBot.mod.config = { alwaysVisible: true, showHeader: true, showLegend: true, legendPosition: "bottom" };
+        hBot.mod.start();
+        hBot.mod.socketNotificationReceived("SHOW_RADAR", {
+            instanceId: hBot.mod.getInstanceId(),
+            show: true,
+            providerMeta: { id: "dwd", attribution: "DWD", usesOpenMeteo: false },
+            rainTimeline: [{ mins: 0, rateMmH: 1.5 }]
+        });
+        assert.equal(hBot.mod.domRefs.legend.className.includes("legend-inline"), false, "legendPosition: 'bottom' must keep docked footer legend");
+        assert.equal(hBot.mod.domRefs.footer.children.includes(hBot.mod.domRefs.legend), true);
 
         // 3) Empty-label alert entries must be filtered out of getAlertItems() so cycling never flashes blank
         h2.mod.activeAlert = {
