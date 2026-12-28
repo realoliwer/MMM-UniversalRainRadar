@@ -9,8 +9,8 @@ Here is why it is paired with all non-DWD providers:
 - **DWD / Bright Sky** returns raw numeric 1×1 km precipitation grids (`mm/h` per pixel) plus `/weather` and `/alerts`, so everything can be calculated directly from DWD data.
 - **Image/WMS/Tile & hybrid grid providers** (`geosphere`, `knmi`, `metno`, `eccc`, `iem`, `jma`, `librewxr`, `metno-global`) are paired with Open-Meteo so point-level `mm/h` analysis, rain/snow/sleet/hail detection, smart Auto-Hide, and footer sparklines work consistently worldwide.
 - Pairing them with Open-Meteo unlocks all smart features **worldwide**:
-  1. **Smart Auto-Hide (`alwaysVisible: false`):** Checks Open-Meteo first (~1 KB JSON). If no rain `>= minPrecipitation` is expected within `showIfRainWithin`, the module stays hidden and downloads **zero radar map images**.
-  2. **Radar-Aligned Intensity Sparkline:** Accurate 15-minute bar heights in the footer automatically matched to your active radar's actual forecast horizon (e.g., 1h for LibreWXR/JMA, 75m for ECCC, 2h for DWD/GeoSphere/KNMI/MET Norway).
+  1. **Smart Auto-Hide (`alwaysVisible: false`) & Radar-First Optimization:** Checks Open-Meteo first (~1 KB JSON) when hidden so dry periods download **zero radar map images**. Conversely, when `alwaysVisible: true` on live-analysis providers (`geosphere`, `metno`, US `librewxr`+HRRR), dry polls skip Open-Meteo completely to minimize API traffic.
+  2. **Radar-Aligned Intensity Sparkline:** Bar heights in the footer automatically match your active radar's forecast horizon and step cadence (e.g., 1h for global LibreWXR/JMA, 72m for ECCC, 2h for DWD/GeoSphere/KNMI/MET Norway/US LibreWXR+HRRR/IEM).
   3. **Precipitation Countdown:** Exact start time and duration (e.g., `Rain in ~15 Min (~45 Min)`).
   4. **Precipitation Type:** Distinguishes Rain, Snow, Sleet, and Hail (and even switches ECCC to its snow radar layer automatically).
   5. **`displayMode: "chartOnly"`:** Renders a lightweight 2-hour chart card anywhere on Earth without downloading any map tiles.
@@ -37,8 +37,8 @@ The module is specifically tuned for low-power devices like Raspberry Pi 3/4/5:
 
 ---
 
-### 5. Can I show multiple locations at the same time?
-Yes! Add multiple `MMM-UniversalRainRadar` entries to `config.js`. Every instance is strictly isolated by its MagicMirror² `identifier`, and setting `locationLabel` (e.g. `"Home"`, `"Office"`, `"Tokyo"`) labels both the on-screen header and PM2 log lines:
+### 5. Can I show multiple locations at the same time (or with `MMM-pages` / `MMM-Carousel`)?
+Yes! Add multiple `MMM-UniversalRainRadar` entries to `config.js`. Every instance is strictly isolated by its MagicMirror² `identifier`, and setting `locationLabel` (e.g. `"Home"`, `"Office"`, `"Tokyo"`) labels both the zero-overlay cockpit header and PM2 log lines. When combined with `MMM-pages` or `MMM-Carousel`, hidden slides automatically suspend animations (0% GPU) and defer background polls until visible again:
 
 ```js
 {

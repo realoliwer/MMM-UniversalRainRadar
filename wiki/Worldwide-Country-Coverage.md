@@ -89,7 +89,7 @@ This page lists **all 195 UN-recognized countries** (plus major territories) and
 | **Saint Lucia** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Saint Vincent and the Grenadines** | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Trinidad and Tobago** | `librewxr` | Open-Meteo / `metno-global` | — |
-| **United States** | `librewxr` (all states) | Open-Meteo / `iem` (CONUS) or `metno-global` | Seamless NOAA NEXRAD radar + 60m nowcast (`iem` 2h NEXRAD+HRRR used as CONUS fallback or via `provider: "iem"`) · **Alerts:** NOAA/NWS (all 50 states + territories) |
+| **United States** | `librewxr` *(+ IEM HRRR Hour 2 in CONUS)* | Open-Meteo / `iem` (CONUS) or `metno-global` | Seamless 2h US CONUS hybrid (`LibreWXR -30..+60m` + blended `IEM HRRR +70..+120m` on uniform cadence; standalone numeric `iem` as CONUS fallback or via `provider: "iem"`) · **Alerts:** NOAA/NWS (all 50 states + territories) |
 | **Greenland** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | — |
 | **Puerto Rico** *(territory)* | `librewxr` | Open-Meteo / `metno-global` | **Alerts:** NOAA/NWS |
 

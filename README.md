@@ -18,11 +18,11 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 
 ## Previews
 
-| Full Mirror Mode (Portland, USA) | Rotating Weather Alerts (Tarbes, France) |
+| Full Mirror Mode (Norfolk, USA · 2h Hybrid) | Rotating Weather Alerts (Richmond, USA) |
 | :---: | :---: |
-| ![Full Dark Mirror Mode — Portland, USA](assets/demo-full-dark.gif) | ![Rotating Weather Alerts — Tarbes, France](assets/demo-alerts.gif) |
-| **Bright Dashboard + Sparkline (Bergen, Norway)** | **Minimalist / Headerless Mode (Bilbao, Spain)** |
-| ![Bright Dashboard Mode — Bergen, Norway](assets/demo-bright-dashboard.gif) | ![Minimalist Headerless Mode — Bilbao, Spain](assets/demo-minimal-headerless.gif) |
+| ![Full Dark Mirror Mode — Norfolk, USA](assets/demo-full-dark.gif) | ![Rotating Weather Alerts — Richmond, USA](assets/demo-alerts.gif) |
+| **Bright Dashboard + Sparkline (Washington, DC)** | **Minimalist / Headerless Mode (Philadelphia, USA)** |
+| ![Bright Dashboard Mode — Washington, DC](assets/demo-bright-dashboard.gif) | ![Minimalist Headerless Mode — Philadelphia, USA](assets/demo-minimal-headerless.gif) |
 
 ---
 
@@ -86,7 +86,7 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
         alwaysVisible: true,
         zoomLevel: 8,
         darkMode: true,
-        legendPosition: "bottom",
+        legendPosition: "top",
         language: "auto"
     }
 }
