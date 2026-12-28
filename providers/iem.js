@@ -208,18 +208,29 @@ async function fetchMetadata(metadataCache, log) {
     const loadN0q = async () => {
         log("DEBUG", `[IEM] Fetching NEXRAD metadata`);
         let n0qMeta;
-        try {
-            n0qMeta = await fetchSafeJson(IEM_NEXRAD_META_URL, 64 * 1024, "IEM NEXRAD Meta", 8000);
-        } catch (error) {
+        let lastErr;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                n0qMeta = await fetchSafeJson(IEM_NEXRAD_META_URL, 64 * 1024, "IEM NEXRAD Meta", 10000);
+                lastErr = null;
+                break;
+            } catch (error) {
+                lastErr = error;
+                if (attempt === 1) {
+                    await new Promise(resolve => setTimeout(resolve, 400));
+                }
+            }
+        }
+        if (lastErr) {
             if (metadataCache) {
                 metadataCache.set(n0qKey, {
                     unavailable: true,
-                    message: error.message,
-                    errorCode: error.errorCode || (error.httpStatus === 429 ? "RATE_LIMIT" : (error.httpStatus ? "API_HTTP" : "TIMEOUT")),
-                    httpStatus: Number.isInteger(error.httpStatus) ? error.httpStatus : null
-                }, 90 * 1000);
+                    message: lastErr.message,
+                    errorCode: lastErr.errorCode || (lastErr.httpStatus === 429 ? "RATE_LIMIT" : (lastErr.httpStatus ? "API_HTTP" : "TIMEOUT")),
+                    httpStatus: Number.isInteger(lastErr.httpStatus) ? lastErr.httpStatus : null
+                }, 45 * 1000);
             }
-            throw error;
+            throw lastErr;
         }
         const validMs = Date.parse(n0qMeta?.meta?.valid);
         if (!Number.isFinite(validMs)) {
