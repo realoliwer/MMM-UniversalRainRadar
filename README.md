@@ -24,9 +24,14 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 | **Bright Dashboard + Sparkline (Bergen, Norway · MET Norway)** | **Minimalist / Headerless Mode (Fukuoka, Japan · JMA)** |
 | ![Bright Dashboard Mode — Bergen, Norway (MET Norway)](assets/demo-bright-dashboard.gif) | ![Minimalist Headerless Mode — Fukuoka, Japan (JMA)](assets/demo-minimal-headerless.gif) |
 
+<p align="center">
+  <strong>Compact Chart-Only Mode — Dark &amp; Bright (<code>displayMode: "chartOnly"</code>)</strong><br/>
+  <img src="assets/demo-chart-only.png" alt="Compact Chart-Only Mode — Dark (New York) and Bright (Zurich)" />
+</p>
+
 ---
 
-## Supported Providers (v1.0.0)
+## Supported Providers (v1.0.1)
 
 | Provider ID | Agency / Service | Auto-Routed Region | Map Forecast Horizon | Notes |
 |---|---|---|---|---|

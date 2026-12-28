@@ -55,6 +55,7 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
   - Past observations: `DATASET=radar_reflectivity_composites`, `LAYERS=precipitation`
   - Live + 2-hour nowcast: `DATASET=radar_forecast`, `LAYERS=precipitationfc` (+ `DIM_REFERENCE_TIME`)
 - **Time Window:** `-60 .. +120 min` (5-minute native, automatically stepped to 10–15 min to respect budget).
+- **Numeric Decoding & Unified Visuals:** Decodes KNMI's official ADAGUC `precip-smooth-white-to-purple/bilinear` RGB ramp into numeric `mm/h` (`tilePixelMode: "knmi-radar"`) for unified smooth clouds, automatic blue snow coloring, unified Dark/Light colors, and 1:1 radar-to-sparkline synchronization.
 - **Rate Limits & Fair-Use:** Enforces a strict **1 req/s per IP** limit plus a **shared anonymous hourly pool (`5,000 req/h`)**. `providers/knmi.js` uses a global `1100 ms` start-paced queue, caps cold-start loads to 14 frames, caches unchanged frames for 45 min, and automatically falls back to `dwd` (or `librewxr`) if HTTP 403/429 occurs.
 
 ### `metno` — MET Norway / Yr (Nordics: Norway, Sweden, Finland, Denmark)
@@ -70,6 +71,7 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 - **Protocol:** WMS 1.3.0 (`EPSG:3857`) with strict ISO8601 timestamps (no milliseconds):
   - Rain: `RADAR_1KM_RRAI` (past/live) + `Radar_1km_RainPrecipRate-Extrapolation` (forecast)
   - Snow (auto-switched when Open-Meteo detects snow): `RADAR_1KM_RSNO` + `Radar_1km_SnowPrecipRate-Extrapolation`
+- **Numeric Decoding & Unified Visuals:** Both rain and snow layers share ECCC's official GeoMet RGB ramp, decoded into numeric `mm/h` (`tilePixelMode: "eccc-radar"`) for DWD-grade value-space cloud smoothing (`cloudBlur`), smooth transparent-to-cyan cloud edges, unified Dark/Light colors, and 1:1 radar-to-sparkline synchronization.
 - **Time Window:** `-60 .. +72 min` in Canada's native **6-minute radar scan cadence** (`PT6M` = 10 scans/hour; ECCC provides 12 extrapolation steps × 6 min = `+72 min`, up to 24 frames). If the extrapolation `GetCapabilities` document times out, `+6 .. +72 min` timestamps are synthesized automatically so forecast frames still load.
 - **Auto-Route Note:** Separated from US CONUS using a piecewise US–Canada border curve (`getUsCanadaBorderLat`) so Toronto, Ottawa, Montreal, Vancouver, and Halifax route cleanly to `eccc`.
 
@@ -83,7 +85,8 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 ### `jma` — JMA Bosai Nowcast (Japan)
 - **Agency / Source:** Japan Meteorological Agency ([JMA Bosai](https://www.jma.go.jp/bosai/nowc/)).
 - **License / Attribution:** JMA Public Data · Displayed as `JMA`.
-- **Protocol:** XYZ PNG tiles (`z ≤ 10`, high-resolution precipitation nowcast `hrpns`) discovered via `targetTimes_N1.json` (observed) and `targetTimes_N2.json` (forecast).
+- **Protocol:** XYZ PNG tiles (high-resolution precipitation nowcast `hrpns`, automatically snapped to JMA's populated even zoom levels `4, 6, 8, 10`) discovered via `targetTimes_N1.json` (observed) and `targetTimes_N2.json` (forecast).
+- **Numeric Decoding & Unified Visuals:** Decodes JMA's official 8-color `hrpns` palette into numeric `mm/h` (`tilePixelMode: "jma-hrpns"`) for DWD-grade value-space cloud smoothing (`cloudBlur`), advection morphing, unified Dark/Light color palette, and 1:1 radar-to-sparkline synchronization.
 - **Time Window:** Up to `-60 .. +60 min` in native 5-minute steps (default `timePast: 30` keeps the loop snappy and forecast-focused).
 
 ### `librewxr` — LibreWXR (Global Forecast Fallback & US CONUS 2h Hybrid)
