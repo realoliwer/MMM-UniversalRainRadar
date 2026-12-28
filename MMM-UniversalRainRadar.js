@@ -799,9 +799,6 @@
                 this.domRefs.searchRadius = radiusRingEl;
             }
             if (this.config.showTimeline) mapStage.appendChild(this.buildTimelineElement());
-            if (this.config.showLegend && !hasDockedLegend && !hasInlineTopLegend && !hasStandaloneTopLegend) {
-                mapStage.appendChild(this.buildLegendElement("vertical"));
-            }
 
             const rawMarker = this.config.markerSymbol;
             const hideMarker = rawMarker === null || rawMarker === false
@@ -822,7 +819,21 @@
             this.populateAttributionElement(attributionEl, true);
             mapStage.appendChild(attributionEl);
 
-            wrapper.appendChild(mapStage);
+            const hasSideLegend = Boolean(this.config.showLegend && !hasDockedLegend && !hasInlineTopLegend && !hasStandaloneTopLegend);
+            if (hasSideLegend) {
+                const stageRow = el("div", "rainradar-stage-row");
+                const sideLegendEl = this.buildLegendElement("vertical");
+                if (legendPos === "left") {
+                    stageRow.appendChild(sideLegendEl);
+                    stageRow.appendChild(mapStage);
+                } else {
+                    stageRow.appendChild(mapStage);
+                    stageRow.appendChild(sideLegendEl);
+                }
+                wrapper.appendChild(stageRow);
+            } else {
+                wrapper.appendChild(mapStage);
+            }
 
             const footerEl = el("div", "rainradar-footer");
             if (this.config.showRainChart) footerEl.appendChild(this.buildRainChartElement());

@@ -251,7 +251,7 @@
     "legendPosition": {
       "type": "string",
       "title": "Legend Position",
-      "description": "Placement of the color scale legend ('top' docks compactly inline in the cockpit header with zero extra height; 'bottom' docks below the sparkline; 'left' and 'right' render as vertical map overlays).",
+      "description": "Placement of the color scale legend ('top' docks compactly inline in the cockpit header with zero extra height; 'bottom' docks below the sparkline; 'left' and 'right' dock as slim vertical zero-overlay rails beside the map).",
       "enum": ["top", "bottom", "left", "right"],
       "default": "top"
     },
