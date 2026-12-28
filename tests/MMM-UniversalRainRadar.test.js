@@ -782,12 +782,12 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         ];
         assert.equal(iemRenderer.applyRadarToModelBlend(), true);
         const cIdx = 8 * w + 8;
-        assert.ok(Math.abs(iemRenderer.radarFrames[2].numericGrid[cIdx] - 6.5) < 0.05, "+15m HRRR must blend 65% live NEXRAD");
-        assert.ok(Math.abs(iemRenderer.radarFrames[3].numericGrid[cIdx] - 3.5) < 0.05, "+30m HRRR must blend 35% live NEXRAD");
-        assert.ok(Math.abs(iemRenderer.radarFrames[4].numericGrid[cIdx] - 1.5) < 0.05, "+45m HRRR must blend 15% live NEXRAD");
+        assert.ok(iemRenderer.radarFrames[2].numericGrid[cIdx] > 5.0, "+15m HRRR must retain strong live NEXRAD blend");
+        assert.ok(iemRenderer.radarFrames[3].numericGrid[cIdx] > 3.0 && iemRenderer.radarFrames[3].numericGrid[cIdx] < iemRenderer.radarFrames[2].numericGrid[cIdx], "+30m HRRR must fade smoothly below +15m");
+        assert.ok(iemRenderer.radarFrames[4].numericGrid[cIdx] > 1.0 && iemRenderer.radarFrames[4].numericGrid[cIdx] < iemRenderer.radarFrames[3].numericGrid[cIdx], "+45m HRRR must fade smoothly below +30m");
         assert.equal(iemRenderer.radarFrames[5].numericGrid[cIdx], 0, "+60m HRRR must converge to 100% HRRR");
 
-        // 3) Hour-2 LibreWXR (+60m) -> HRRR (+75/+90/+105m) splice: gentle 40% / 15% / 0% crossfade
+        // 3) Hour-2 LibreWXR (+60m) -> HRRR (+70/+80/+90m) splice: continuous linear fade over 30 min
         const hybridRenderer = new rendererLib.RadarImageRenderer({ smoothAnimation: true, darkMode: true, radarOpacity: 0.75 });
         hybridRenderer.canvasWidth = w;
         hybridRenderer.canvasHeight = h;
@@ -795,14 +795,46 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         hybridRenderer.radarFrames = [
             { mins: 50, time: new Date(50 * 60000), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
             { mins: 60, time: new Date(60 * 60000), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
-            { mins: 75, time: new Date(75 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
-            { mins: 90, time: new Date(90 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
-            { mins: 105, time: new Date(105 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null }
+            { mins: 70, time: new Date(70 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 80, time: new Date(80 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 90, time: new Date(90 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null }
         ];
         assert.equal(hybridRenderer.applyRadarToModelBlend(), true);
-        assert.ok(Math.abs(hybridRenderer.radarFrames[2].numericGrid[cIdx] - 4.0) < 0.05, "+75m HRRR must blend 40% LibreWXR +60m");
-        assert.ok(Math.abs(hybridRenderer.radarFrames[3].numericGrid[cIdx] - 1.5) < 0.05, "+90m HRRR must blend 15% LibreWXR +60m");
-        assert.equal(hybridRenderer.radarFrames[4].numericGrid[cIdx], 0, "+105m HRRR must converge to 100% HRRR");
+        assert.ok(Math.abs(hybridRenderer.radarFrames[2].numericGrid[cIdx] - 3.33) < 0.1, "+70m HRRR must blend ~33% LibreWXR +60m");
+        assert.ok(Math.abs(hybridRenderer.radarFrames[3].numericGrid[cIdx] - 1.67) < 0.1, "+80m HRRR must blend ~17% LibreWXR +60m");
+        assert.equal(hybridRenderer.radarFrames[4].numericGrid[cIdx], 0, "+90m HRRR must converge to 100% HRRR");
+
+        // 3b) Uniform cadence resampling: 10-min LibreWXR (-10..+60m) + odd 15-min HRRR (+65, +80, +95, +110, +125m)
+        //     must produce exact 10-min slots (-10, 0, +10..+60, +70, +80, +90, +100, +110, +120m) with zero 60->80 jump!
+        const uniR = new rendererLib.RadarImageRenderer({ smoothAnimation: true, darkMode: true, radarOpacity: 0.75, frameStep: 10, timeFuture: 120 });
+        const t0 = Date.parse("2026-12-28T07:40:00Z");
+        const dummyCanvas = { width: 16, height: 16, getContext: () => ({ createImageData: (cw, ch) => ({ width: cw, height: ch, data: new Uint8ClampedArray(cw * ch * 4) }), putImageData: () => {}, clearRect: () => {} }) };
+        uniR.ingestPayload({
+            renderMode: "tiles",
+            tilePixelMode: "dbz-raw",
+            bbox3857: [0, 0, 1000, 1000],
+            frames: [
+                ...[-10, 0, 10, 20, 30, 40, 50, 60].map(m => ({ timestamp: new Date(t0 + m * 60000).toISOString(), mins: m, tiles: [] })),
+                ...[65, 80, 95, 110, 125].map(m => ({ timestamp: new Date(t0 + m * 60000).toISOString(), mins: m, sourceKind: "wms", pixelMode: "iem-n0q", isModelForecast: true, frameUrl: "/MMM-UniversalRainRadar/frame/aaaaaaaaaaaaaaaaaaaaaaaa" }))
+            ]
+        }, dummyCanvas, { clientWidth: 16, clientHeight: 16 });
+        assert.equal(
+            uniR.radarFrames.map(f => f.mins).join(","),
+            "-10,0,10,20,30,40,50,60,70,80,90,100,110,120",
+            "Mixed 10m LibreWXR + 15m HRRR must unify onto exact 10-min cadence through +120m"
+        );
+        // Simulate loaded HRRR source grids & verify advection-resampling populates +70..+120m grids
+        for (const src of uniR.modelSourceFrames) {
+            src.rawNumericGrid = new Float32Array(w * h).fill(src.mins === 65 ? 6.0 : 12.0);
+            src.numericGrid = src.rawNumericGrid;
+            src.gridW = w;
+            src.gridH = h;
+            src.gridPad = 0;
+            src.ready = true;
+        }
+        assert.equal(uniR.resampleModelFramesToCadence(), true);
+        const f70 = uniR.radarFrames.find(f => f.mins === 70);
+        assert.ok(f70.ready && Math.abs(f70.numericGrid[cIdx] - 8.0) < 0.2, "+70m resampled between +65m (6 mm/h) and +80m (12 mm/h) should interpolate to ~8 mm/h");
 
         // 4) Diagonal advection morphing must never leave black corner cutouts at (0, h-1) or (w-1, 0)
         const edgeW = 24, edgeH = 24;

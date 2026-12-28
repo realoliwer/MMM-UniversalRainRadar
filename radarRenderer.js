@@ -1303,6 +1303,7 @@
             this.sourceBbox3857 = null;
             this.tileZoom = 7;
             this.radarFrames = [];
+            this.modelSourceFrames = [];
             this.motionVectors = [];
             this.colorLut = buildColorLut(config.radarOpacity, config.darkMode !== false);
             this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
@@ -1368,6 +1369,9 @@
                     this.processFramePixels(frame);
                 }
             }
+            for (const src of this.modelSourceFrames) {
+                if (src.img) this.processFramePixels(src);
+            }
             this.recomputeMotionVectors();
         }
 
@@ -1391,15 +1395,18 @@
         }
 
         scheduleMotionRecompute(seq) {
-            const needsModelBlend = isNumericPixelMode(this.tilePixelMode) && this.radarFrames.some(f => f.isModelForecast);
+            const needsModelBlend = isNumericPixelMode(this.tilePixelMode)
+                && (this.modelSourceFrames.length > 0 || this.radarFrames.some(f => f.isModelForecast));
             if ((!this.config.smoothAnimation && !needsModelBlend) || this.radarFrames.length <= 1) return;
-            const allReady = this.radarFrames.every(f => f.ready);
+            const allReady = this.radarFrames.every(f => f.sourceKind === "resampled-model" || f.ready)
+                && this.modelSourceFrames.every(f => f.ready);
             if (allReady) {
                 if (this.motionRecomputeTimer) {
                     clearTimeout(this.motionRecomputeTimer);
                     this.motionRecomputeTimer = null;
                 }
                 this.recomputeMotionVectors();
+                if (typeof this.onFrameReady === "function") this.onFrameReady();
                 return;
             }
             if (this.motionRecomputeTimer) return;
@@ -1411,6 +1418,7 @@
                 this.motionRecomputeTimer = null;
                 if (seq !== this.ingestSeq) return;
                 this.recomputeMotionVectors();
+                if (typeof this.onFrameReady === "function") this.onFrameReady();
             }, 100);
         }
 
@@ -1563,6 +1571,125 @@
         }
 
         /**
+         * Advection-resamples 15-min HRRR source frames onto the exact uniform radar cadence
+         * (e.g. +70, +80, +90, +100, +110, +120 min for 10-min LibreWXR, or +10..+120 for IEM)
+         * so there is zero step-size jump, zero odd timestamps, and constant animation speed.
+         */
+        resampleModelFramesToCadence() {
+            if (!this.modelSourceFrames || this.modelSourceFrames.length === 0) return false;
+            const readySources = this.modelSourceFrames
+                .filter(s => s && s.numericGrid)
+                .sort((a, b) => a.mins - b.mins);
+            if (readySources.length === 0) return false;
+
+            let anchor = null;
+            for (let i = this.radarFrames.length - 1; i >= 0; i--) {
+                const f = this.radarFrames[i];
+                if (!f.isModelForecast && f.numericGrid) {
+                    anchor = f;
+                    break;
+                }
+            }
+
+            const chain = (anchor && anchor.mins < readySources[0].mins)
+                ? [anchor, ...readySources]
+                : readySources;
+            const w = readySources[0].gridW || this.gridWidth || this.canvasWidth;
+            const h = readySources[0].gridH || this.gridHeight || this.canvasHeight;
+            const pad = Number.isFinite(readySources[0].gridPad) ? readySources[0].gridPad : (this.gridPad || 0);
+            if (w <= 0 || h <= 0) return false;
+            const maxX = w - 1;
+            const maxY = h - 1;
+            const scaleX = w / MOTION_GRID_DIM;
+            const scaleY = h / MOTION_GRID_DIM;
+
+            // Precompute motion vectors between consecutive chain frames
+            const chainMvs = [];
+            for (let i = 0; i < chain.length - 1; i++) {
+                const a = chain[i];
+                const b = chain[i + 1];
+                if (a.motionGrid && b.motionGrid) {
+                    const mv = estimateMotionVector(a.motionGrid, b.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, 10);
+                    chainMvs.push(mv.confidence > 0.2
+                        ? { dx: mv.dx * scaleX, dy: mv.dy * scaleY }
+                        : { dx: 0, dy: 0 });
+                } else {
+                    chainMvs.push({ dx: 0, dy: 0 });
+                }
+            }
+
+            let didResample = false;
+            for (const target of this.radarFrames) {
+                if (target.sourceKind !== "resampled-model") continue;
+                const tm = target.mins;
+                let segIdx = -1;
+                let exactSrc = null;
+
+                for (let i = 0; i < chain.length; i++) {
+                    if (Math.abs(chain[i].mins - tm) <= 1) {
+                        exactSrc = chain[i];
+                        break;
+                    }
+                    if (i < chain.length - 1 && chain[i].mins < tm && chain[i + 1].mins > tm) {
+                        segIdx = i;
+                        break;
+                    }
+                }
+
+                let outGrid;
+                if (exactSrc) {
+                    outGrid = exactSrc.rawNumericGrid || exactSrc.numericGrid;
+                } else if (segIdx >= 0) {
+                    const srcA = chain[segIdx];
+                    const srcB = chain[segIdx + 1];
+                    const gA = srcA.rawNumericGrid || srcA.numericGrid;
+                    const gB = srcB.rawNumericGrid || srcB.numericGrid;
+                    const span = Math.max(1, srcB.mins - srcA.mins);
+                    const frac = (tm - srcA.mins) / span;
+                    const invFrac = 1 - frac;
+                    const mv = chainMvs[segIdx] || { dx: 0, dy: 0 };
+                    const shiftAx = -frac * mv.dx;
+                    const shiftAy = -frac * mv.dy;
+                    const shiftBx = invFrac * mv.dx;
+                    const shiftBy = invFrac * mv.dy;
+
+                    outGrid = new Float32Array(w * h);
+                    for (let py = 0; py < h; py++) {
+                        const rowOff = py * w;
+                        const ra = py + shiftAy;
+                        const rb = py + shiftBy;
+                        const raC = ra < 0 ? 0 : (ra > maxY ? maxY : ra);
+                        const rbC = rb < 0 ? 0 : (rb > maxY ? maxY : rb);
+                        for (let px = 0; px < w; px++) {
+                            const ca = px + shiftAx;
+                            const cb = px + shiftBx;
+                            const caC = ca < 0 ? 0 : (ca > maxX ? maxX : ca);
+                            const cbC = cb < 0 ? 0 : (cb > maxX ? maxX : cb);
+                            const va = sampleGridBilinear(gA, w, maxX, maxY, caC, raC);
+                            const vb = sampleGridBilinear(gB, w, maxX, maxY, cbC, rbC);
+                            const val = invFrac * va + frac * vb;
+                            outGrid[rowOff + px] = val > 0.05 ? val : 0;
+                        }
+                    }
+                } else {
+                    const fallbackSrc = tm < chain[0].mins ? chain[0] : chain[chain.length - 1];
+                    outGrid = fallbackSrc.rawNumericGrid || fallbackSrc.numericGrid;
+                }
+
+                target.rawNumericGrid = outGrid;
+                target.numericGrid = outGrid;
+                target.gridW = w;
+                target.gridH = h;
+                target.gridPad = pad;
+                target.gridBounds = computeGridBounds(outGrid, h, w);
+                target.motionGrid = target.gridBounds ? downsampleNumericToMotionGrid(outGrid, h, w) : null;
+                target.ready = true;
+                didResample = true;
+            }
+            return didResample;
+        }
+
+        /**
          * DWD-style radar-to-NWP value-space blending for hybrid NEXRAD/LibreWXR -> HRRR timelines:
          * smoothly advects the last live/nowcast radar frame forward using its optical-flow velocity
          * and blends it with early HRRR model frames so clouds never abruptly vanish at NOW or +60m.
@@ -1617,14 +1744,11 @@
                 let wRadar = 0;
                 if (dtMin > 0) {
                     if (isHourTwoSplice) {
-                        // LibreWXR (+60m) -> IEM HRRR (+75..+120m): gentle crossfade at +75m/+90m
-                        if (dtMin <= 20) wRadar = 0.40;
-                        else if (dtMin <= 35) wRadar = 0.15;
+                        // LibreWXR (+60m) -> IEM HRRR (+70..+120m): continuous linear fade over 30 min
+                        if (dtMin < 30) wRadar = 0.50 * (1 - dtMin / 30);
                     } else {
-                        // Standalone IEM NEXRAD (0m) -> HRRR (+15..+120m): smooth DWD-style ramp over +15/+30/+45m
-                        if (dtMin <= 20) wRadar = 0.65;
-                        else if (dtMin <= 35) wRadar = 0.35;
-                        else if (dtMin <= 50) wRadar = 0.15;
+                        // Standalone IEM NEXRAD (0m) -> HRRR (+10..+120m): continuous DWD-style ramp over 55 min
+                        if (dtMin < 55) wRadar = 0.80 * (1 - dtMin / 55);
                     }
                 }
 
@@ -1685,6 +1809,7 @@
         recomputeMotionVectors() {
             const isNumeric = isNumericPixelMode(this.tilePixelMode);
             if (isNumeric) {
+                this.resampleModelFramesToCadence();
                 this.applyRadarToModelBlend();
             }
             if (!this.config.smoothAnimation || this.radarFrames.length <= 1) {
@@ -1795,7 +1920,15 @@
             if (validFrames.length === 0) return false;
 
             this.motionVectors = [];
-            this.radarFrames = validFrames.map(frame => {
+            this.modelSourceFrames = [];
+
+            const radarRaw = validFrames.filter(f => !f.isModelForecast);
+            const modelRaw = validFrames.filter(f => f.isModelForecast);
+            const shouldUnifyModelCadence = isNumericPixelMode(this.tilePixelMode)
+                && radarRaw.length >= 1
+                && modelRaw.length >= 1;
+
+            const createLoadableEntry = (frame) => {
                 const frameKind = (frame.sourceKind === "wms" || frame.sourceKind === "tiles") ? frame.sourceKind : mode;
                 const framePixelMode = (isNumericPixelMode(frame.pixelMode) || frame.pixelMode === "rgba")
                     ? frame.pixelMode
@@ -1863,7 +1996,58 @@
                     entry.ready = true;
                 }
                 return entry;
-            });
+            };
+
+            if (shouldUnifyModelCadence) {
+                const radarEntries = radarRaw.map(createLoadableEntry);
+                this.modelSourceFrames = modelRaw.map(createLoadableEntry);
+
+                // Match the live radar's actual step interval (respecting frameStep config: 10, 15, 20, 30 min...)
+                let cadenceMin = parseFiniteNumber(this.config.frameStep, 10, 5, 60);
+                if (radarEntries.length >= 2) {
+                    const deltas = [];
+                    for (let i = 1; i < radarEntries.length; i++) {
+                        const d = Math.round(radarEntries[i].mins - radarEntries[i - 1].mins);
+                        if (d > 0) deltas.push(d);
+                    }
+                    if (deltas.length > 0) {
+                        deltas.sort((a, b) => a - b);
+                        cadenceMin = Math.max(5, Math.min(60, deltas[Math.floor(deltas.length / 2)]));
+                    }
+                }
+
+                const lastRadar = radarEntries[radarEntries.length - 1];
+                const anchorTimeMs = lastRadar.time.getTime() - lastRadar.mins * 60000;
+                const configuredFuture = parseFiniteNumber(this.config.timeFuture, 120, 0, 120);
+                const maxModelMin = Math.max(...this.modelSourceFrames.map(f => f.mins));
+                const maxReachable = Math.min(configuredFuture, maxModelMin);
+                const targetMaxMin = Math.floor(maxReachable / cadenceMin) * cadenceMin;
+
+                const uniformModelSlots = [];
+                for (let m = lastRadar.mins + cadenceMin; m <= targetMaxMin; m += cadenceMin) {
+                    uniformModelSlots.push({
+                        time: new Date(anchorTimeMs + m * 60000),
+                        mins: m,
+                        sourceKind: "resampled-model",
+                        pixelMode: this.tilePixelMode,
+                        isModelForecast: true,
+                        img: null,
+                        loadedTiles: [],
+                        composite: null,
+                        rawNumericGrid: null,
+                        numericGrid: null,
+                        gridBounds: null,
+                        premul: null,
+                        pixelBounds: null,
+                        motionGrid: null,
+                        ready: false
+                    });
+                }
+
+                this.radarFrames = [...radarEntries, ...uniformModelSlots];
+            } else {
+                this.radarFrames = validFrames.map(createLoadableEntry);
+            }
 
             return this.radarFrames.length > 0;
         }
@@ -2093,6 +2277,7 @@
                 this.motionRecomputeTimer = null;
             }
             this.radarFrames = [];
+            this.modelSourceFrames = [];
             this.motionVectors = [];
             this.sourceBbox3857 = null;
             this.viewportBbox3857 = null;

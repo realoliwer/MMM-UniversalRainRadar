@@ -18,7 +18,7 @@ const IEM_NEXRAD_WMST_URL = "https://mesonet.agron.iastate.edu/cgi-bin/wms/nexra
 const IEM_HRRR_META_URL = "https://mesonet.agron.iastate.edu/data/gis/images/4326/hrrr/refd_0000.json";
 const IEM_HRRR_WMS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/wms/hrrr/refd.cgi";
 const IEM_MAX_PAST_FRAMES = 9;
-const IEM_MAX_FUTURE_FRAMES = 8;
+const IEM_MAX_FUTURE_FRAMES = 9;
 const HRRR_MAX_SUBHOURLY_MIN = 1080;
 
 // Gentle global pacing prevents multi-instance cold starts from saturating IEM's CGI WMS backend
@@ -131,7 +131,6 @@ async function fetchHrrrExtensionFrames({
     anchorMs,
     startAfterMin = 60,
     maxFutureMin = 120,
-    stepMin = 15,
     viewport,
     frameCache,
     metadataCache,
@@ -141,20 +140,21 @@ async function fetchHrrrExtensionFrames({
     const hrrrInitMs = await fetchHrrrMetadata(metadataCache, log);
     if (!Number.isFinite(hrrrInitMs)) return [];
 
-    const futureStep = Math.max(15, Math.round(stepMin / 15) * 15);
-    const firstMin = startAfterMin + futureStep;
-    const minValidMs = anchorMs + (startAfterMin + 5) * 60000;
+    const futureStep = 15;
+    const minValidMs = anchorMs + (startAfterMin + 4) * 60000;
+    const targetEndMs = anchorMs + maxFutureMin * 60000;
     const usedOffsets = new Set();
     const targets = [];
 
-    for (let m = firstMin; m <= maxFutureMin + 10 && targets.length < IEM_MAX_FUTURE_FRAMES; m += futureStep) {
+    for (let m = startAfterMin + 5; m <= maxFutureMin + 20 && targets.length < IEM_MAX_FUTURE_FRAMES; m += futureStep) {
         const targetMs = anchorMs + m * 60000;
         const offsetMin = computeHrrrOffsetMinutes(targetMs, hrrrInitMs);
         if (offsetMin !== null && !usedOffsets.has(offsetMin)) {
             usedOffsets.add(offsetMin);
             const actualValidMs = hrrrInitMs + offsetMin * 60000;
-            if (actualValidMs >= minValidMs && actualValidMs <= anchorMs + (maxFutureMin + 10) * 60000) {
+            if (actualValidMs >= minValidMs && actualValidMs <= targetEndMs + 15 * 60000) {
                 targets.push({ validMs: actualValidMs, offsetMin });
+                if (actualValidMs >= targetEndMs) break;
             }
         }
     }
@@ -268,19 +268,20 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
         ? pastTargets.filter((_, i) => i === 0 || i === pastTargets.length - 1 || i % Math.ceil(pastTargets.length / IEM_MAX_PAST_FRAMES) === 0)
         : pastTargets;
 
-    // Build future HRRR 15-min forecast frames aligned to model_init_utc
+    // Build future HRRR 15-min forecast frames aligned to model_init_utc (stops once >= clampedFuture)
     const futureTargets = [];
     if (clampedFuture > 0 && Number.isFinite(meta.hrrrInitMs)) {
-        const futureStep = Math.max(15, Math.round(configuredStep / 15) * 15);
+        const targetEndMs = anchorMs + clampedFuture * 60000;
         const usedOffsets = new Set();
-        for (let m = futureStep; m <= clampedFuture && futureTargets.length < IEM_MAX_FUTURE_FRAMES; m += futureStep) {
+        for (let m = 15; m <= clampedFuture + 15 && futureTargets.length < IEM_MAX_FUTURE_FRAMES; m += 15) {
             const targetMs = anchorMs + m * 60000;
             const offsetMin = computeHrrrOffsetMinutes(targetMs, meta.hrrrInitMs);
             if (offsetMin !== null && !usedOffsets.has(offsetMin)) {
                 usedOffsets.add(offsetMin);
                 const actualValidMs = meta.hrrrInitMs + offsetMin * 60000;
-                if (actualValidMs > anchorMs) {
+                if (actualValidMs > anchorMs && actualValidMs <= targetEndMs + 15 * 60000) {
                     futureTargets.push({ validMs: actualValidMs, offsetMin });
+                    if (actualValidMs >= targetEndMs) break;
                 }
             }
         }
