@@ -35,9 +35,9 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 | `knmi` | **KNMI** | Netherlands & Belgium core (`lon ≤ 6.0°E`) | `+120 min` (10–15 min) | Radar & forecast map with built-in request throttling and caching |
 | `metno` | **MET Norway / Yr** | Scandinavia / Nordics (NO, SE, FI, DK) | `+115 min` (5 min) | Yr radar observations and nowcast, smooth animation (CC BY 4.0) |
 | `eccc` | **ECCC MSC GeoMet** | Canada (separated via US/CA border curve) | `+72 min` (6 min) | 1 km radar and forecast; automatically switches between rain and snow |
-| `iem` | **IEM NEXRAD + HRRR** | USA CONUS (fallback / manual) | `+120 min` (15 min HRRR) | Institutional NEXRAD + 2h HRRR model fallback (selectable manually via `provider: "iem"`) |
+| `iem` | **IEM NEXRAD + HRRR** | USA CONUS (fallback / manual) | `+120 min` (15 min HRRR) | Numeric NEXRAD + 2h HRRR with optical-flow NOW-blend (fallback or manual via `provider: "iem"`) |
 | `jma` | **JMA Bosai Nowcast** | Japan | `+60 min` (5 min) | High-resolution Japan precipitation nowcast |
-| `librewxr` | **LibreWXR** | USA & Worldwide fallback (UK, IE, FR, ES, PT, IT, Baltics, AU, BR, …) | `+60 min` (10 min) | Seamless radar mosaic + optical-flow nowcast with smooth animation; supports `customApiUrl` |
+| `librewxr` | **LibreWXR** | USA CONUS (2h hybrid) & Worldwide fallback (UK, IE, FR, ES, PT, IT, Baltics, AU, BR, …) | `+120 min` (USA) / `+60 min` (global) | Seamless radar mosaic + optical-flow nowcast, extended to `+120 min` in US CONUS via blended IEM HRRR; supports `customApiUrl` |
 | `metno-global` | **MET Norway Global** | Worldwide resilience fallback / manual | `+3h+` (1h) | Global precipitation forecast backup |
 
 > For full technical details, European API audit, and a complete 195+ country lookup table, see the **[Wiki: Providers & Coverage](wiki/Providers-and-Coverage.md)**, **[Wiki: Worldwide Country Coverage](wiki/Worldwide-Country-Coverage.md)**, and **[Wiki: FAQ](wiki/FAQ.md)**.

@@ -909,4 +909,114 @@ describe("providers/alerts.js — Worldwide Official Severe Weather Warnings", (
         assert.equal(jmaRes2.frames.length, 2);
         assert.equal(jmaTileCalls, callsAfterFirst, "Second poll must serve cached dry JMA tiles without re-fetching 404s");
     });
+
+    it("decodes IEM N0Q palette, upgrades standalone IEM to numeric mode, and extends US CONUS LibreWXR to +120m with HRRR (with soft fallback)", async () => {
+        // 1) Palette decoding & clutter rejection
+        assert.equal(base.decodeIemN0qRgbToMmH(0, 0, 0, 255), 0);
+        assert.equal(base.decodeIemN0qRgbToMmH(138, 123, 133, 255), 0, "Clear-air clutter (< 5 dBZ) must map to 0");
+        assert.equal(base.decodeIemN0qRgbToMmH(16, 205, 23, 0), 0, "Transparent pixel must map to 0");
+        const mmh23 = base.decodeIemN0qRgbToMmH(16, 205, 23, 255);
+        assert.ok(mmh23 >= 0.9 && mmh23 <= 1.1, `23 dBZ green should decode near 1.0 mm/h, got ${mmh23}`);
+        const mmh43 = base.decodeIemN0qRgbToMmH(255, 196, 0, 255);
+        assert.ok(mmh43 >= 16 && mmh43 <= 19, `43 dBZ yellow should decode near 17.8 mm/h, got ${mmh43}`);
+
+        // Minimal 1x1 PNG buffer helper (valid PNG signature + IHDR + IDAT + IEND)
+        const fakePng = Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIAAAUAAeImBZsAAAAASUVORK5CYII=",
+            "base64"
+        );
+        const nowMs = Date.parse("2026-12-23T12:00:00Z");
+        const hrrrInitIso = "2026-12-23T10:00:00Z";
+        const usViewport = base.computeViewportSpec({ lat: 47.61, lon: -122.33, zoomLevel: 8, width: "250px", height: "250px" });
+
+        // 2) Standalone IEM returns numeric tilePixelMode + isModelForecast flags
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("n0q_0.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ meta: { valid: "2026-12-23T12:00:00Z" } })
+                };
+            }
+            if (s.includes("refd_0000.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ model_init_utc: hrrrInitIso })
+                };
+            }
+            return {
+                ok: true, status: 200, headers: new Headers({ "content-type": "image/png" }),
+                arrayBuffer: async () => fakePng.buffer.slice(fakePng.byteOffset, fakePng.byteOffset + fakePng.byteLength)
+            };
+        };
+
+        const iemRes = await iem.fetchData({
+            config: { timePast: 15, timeFuture: 60, frameStep: 15 },
+            viewport: usViewport,
+            frameCache: new base.FrameCache(),
+            metadataCache: new base.MetadataCache()
+        });
+        assert.equal(iemRes.tilePixelMode, "iem-n0q");
+        const nexradFrames = iemRes.frames.filter(f => f.mins <= 0);
+        const hrrrFrames = iemRes.frames.filter(f => f.mins > 0);
+        assert.ok(nexradFrames.length >= 2 && nexradFrames.every(f => f.isModelForecast === false && f.pixelMode === "iem-n0q"));
+        assert.ok(hrrrFrames.length >= 2 && hrrrFrames.every(f => f.isModelForecast === true && f.pixelMode === "iem-n0q"));
+
+        // 3) US CONUS LibreWXR seamlessly extends +75..+120m with IEM HRRR + uniform 15-min 2h sparkline
+        const librePast = [-20, -10, 0].map(m => ({ time: Math.floor((nowMs + m * 60000) / 1000), path: `/v2/radar/${m}` }));
+        const libreNowcast = [10, 20, 30, 40, 50, 60].map(m => ({ time: Math.floor((nowMs + m * 60000) / 1000), path: `/v2/radar/fc_${m}` }));
+        let hrrrFail = false;
+        global.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes("weather-maps.json")) {
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ host: "https://tilecache.librewxr.net", radar: { past: librePast, nowcast: libreNowcast } })
+                };
+            }
+            if (s.includes("refd_0000.json")) {
+                if (hrrrFail) return { ok: false, status: 503, headers: new Headers() };
+                return {
+                    ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+                    json: async () => ({ model_init_utc: hrrrInitIso })
+                };
+            }
+            return {
+                ok: true, status: 200, headers: new Headers({ "content-type": "image/png" }),
+                arrayBuffer: async () => fakePng.buffer.slice(fakePng.byteOffset, fakePng.byteOffset + fakePng.byteLength)
+            };
+        };
+
+        const hybridRes = await librewxr.fetchData({
+            config: { timePast: 20, timeFuture: 120, frameStep: 10 },
+            nowMs,
+            viewport: usViewport,
+            frameCache: new base.FrameCache(),
+            metadataCache: new base.MetadataCache()
+        });
+        assert.equal(hybridRes.extendedByHrrr, true);
+        assert.ok(Array.isArray(hybridRes.bbox3857) && hybridRes.bbox3857.length === 4);
+        const maxHybridMin = Math.max(...hybridRes.frames.map(f => f.mins));
+        assert.equal(maxHybridMin, 120, "US CONUS LibreWXR+HRRR must reach +120 min");
+        const modelExtFrames = hybridRes.frames.filter(f => f.isModelForecast);
+        assert.equal(modelExtFrames.length, 4, "Should append 4 HRRR frames (+75, +90, +105, +120 min)");
+        assert.ok(modelExtFrames.every(f => f.sourceKind === "wms" && f.pixelMode === "iem-n0q"));
+        assert.deepEqual(
+            hybridRes.radarAnalysis.rainTimeline.map(p => p.mins),
+            [0, 15, 30, 45, 60, 75, 90, 105, 120],
+            "Extended 2h sparkline must use uniform 15-min slots so +1h aligns with +60m"
+        );
+
+        // 4) Soft fallback: if IEM HRRR fails, LibreWXR still returns its full -20..+60m timeline
+        hrrrFail = true;
+        const softFallbackRes = await librewxr.fetchData({
+            config: { timePast: 20, timeFuture: 120, frameStep: 10 },
+            nowMs,
+            viewport: usViewport,
+            frameCache: new base.FrameCache(),
+            metadataCache: new base.MetadataCache()
+        });
+        assert.equal(softFallbackRes.extendedByHrrr, undefined);
+        assert.equal(Math.max(...softFallbackRes.frames.map(f => f.mins)), 60);
+    });
 });

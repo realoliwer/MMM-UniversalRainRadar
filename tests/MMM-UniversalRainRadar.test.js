@@ -742,4 +742,66 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         gr.buildProjectionLut(gridCanvas, { clientWidth: 4, clientHeight: 4 });
         assert.equal(gridClears, 1, "Re-allocating buffers at identical canvas size must clearRect so stale pixels cannot linger");
     });
+
+    it("decodes IEM N0Q pixels to numeric mm/h and smoothly blends live radar into HRRR model frames across NOW and +60m", () => {
+        const rendererLib = createModuleHarness("en").context.MMMUniversalRainRadar;
+        // 1) Palette decoding in browser renderer (clutter stripped, rain decoded via Marshall-Palmer)
+        const imgData = {
+            width: 3,
+            height: 1,
+            data: new Uint8ClampedArray([
+                138, 123, 133, 255, // clear-air clutter (< 5 dBZ) -> 0
+                16, 205, 23, 255,   // 23 dBZ green -> ~1.0 mm/h
+                255, 196, 0, 255    // 43 dBZ yellow -> ~17.8 mm/h
+            ])
+        };
+        const decoded = rendererLib.decodeIemN0qImageDataToMmH(imgData);
+        assert.equal(decoded[0], 0, "Clear-air clutter must decode to 0 mm/h");
+        assert.ok(decoded[1] >= 0.9 && decoded[1] <= 1.1, `23 dBZ green should decode near 1.0 mm/h, got ${decoded[1]}`);
+        assert.ok(decoded[2] >= 16 && decoded[2] <= 19, `43 dBZ yellow should decode near 17.8 mm/h, got ${decoded[2]}`);
+
+        // 2) Standalone IEM NOW blend: NEXRAD wet (10 mm/h) -> HRRR dry (0 mm/h) must ramp smoothly instead of vanishing
+        const w = 16, h = 16;
+        const wetGrid = new Float32Array(w * h);
+        const dryGrid = new Float32Array(w * h);
+        for (let y = 6; y <= 10; y++) {
+            for (let x = 6; x <= 10; x++) wetGrid[y * w + x] = 10.0;
+        }
+        const wetBounds = { minCol: 6, maxCol: 10, minRow: 6, maxRow: 10 };
+        const iemRenderer = new rendererLib.RadarImageRenderer({ smoothAnimation: true, darkMode: true, radarOpacity: 0.75 });
+        iemRenderer.canvasWidth = w;
+        iemRenderer.canvasHeight = h;
+        iemRenderer.tilePixelMode = "iem-n0q";
+        iemRenderer.radarFrames = [
+            { mins: -15, time: new Date(0), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
+            { mins: 0, time: new Date(15 * 60000), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
+            { mins: 15, time: new Date(30 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 30, time: new Date(45 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 45, time: new Date(60 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 60, time: new Date(75 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null }
+        ];
+        assert.equal(iemRenderer.applyRadarToModelBlend(), true);
+        const cIdx = 8 * w + 8;
+        assert.ok(Math.abs(iemRenderer.radarFrames[2].numericGrid[cIdx] - 6.5) < 0.05, "+15m HRRR must blend 65% live NEXRAD");
+        assert.ok(Math.abs(iemRenderer.radarFrames[3].numericGrid[cIdx] - 3.5) < 0.05, "+30m HRRR must blend 35% live NEXRAD");
+        assert.ok(Math.abs(iemRenderer.radarFrames[4].numericGrid[cIdx] - 1.5) < 0.05, "+45m HRRR must blend 15% live NEXRAD");
+        assert.equal(iemRenderer.radarFrames[5].numericGrid[cIdx], 0, "+60m HRRR must converge to 100% HRRR");
+
+        // 3) Hour-2 LibreWXR (+60m) -> HRRR (+75/+90/+105m) splice: gentle 40% / 15% / 0% crossfade
+        const hybridRenderer = new rendererLib.RadarImageRenderer({ smoothAnimation: true, darkMode: true, radarOpacity: 0.75 });
+        hybridRenderer.canvasWidth = w;
+        hybridRenderer.canvasHeight = h;
+        hybridRenderer.tilePixelMode = "dbz-raw";
+        hybridRenderer.radarFrames = [
+            { mins: 50, time: new Date(50 * 60000), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
+            { mins: 60, time: new Date(60 * 60000), isModelForecast: false, numericGrid: wetGrid, gridBounds: wetBounds, motionGrid: null },
+            { mins: 75, time: new Date(75 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 90, time: new Date(90 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null },
+            { mins: 105, time: new Date(105 * 60000), isModelForecast: true, rawNumericGrid: dryGrid, numericGrid: dryGrid, gridBounds: null, motionGrid: null }
+        ];
+        assert.equal(hybridRenderer.applyRadarToModelBlend(), true);
+        assert.ok(Math.abs(hybridRenderer.radarFrames[2].numericGrid[cIdx] - 4.0) < 0.05, "+75m HRRR must blend 40% LibreWXR +60m");
+        assert.ok(Math.abs(hybridRenderer.radarFrames[3].numericGrid[cIdx] - 1.5) < 0.05, "+90m HRRR must blend 15% LibreWXR +60m");
+        assert.equal(hybridRenderer.radarFrames[4].numericGrid[cIdx], 0, "+105m HRRR must converge to 100% HRRR");
+    });
 });

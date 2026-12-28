@@ -7,6 +7,8 @@ const {
     formatWmsTimeIso,
     parseFiniteNumber,
     isInsideUsConus,
+    samplePngCenter3x3,
+    decodeIemN0qRgbToMmH,
     mapWithConcurrency
 } = require("./base.js");
 
@@ -70,9 +72,114 @@ function computeHrrrOffsetMinutes(targetMs, modelInitMs) {
     return rounded;
 }
 
+/**
+ * Pure Node.js (zero-dep) PNG 3x3 center-pixel sampler for IEM N0Q / HRRR WMS frames.
+ */
+function sampleIemPngMmH(buf, px, py) {
+    return samplePngCenter3x3(buf, px, py, decodeIemN0qRgbToMmH);
+}
+
+async function fetchHrrrMetadata(metadataCache, log = () => {}) {
+    const hrrrKey = "iem:meta:hrrr";
+    const loadHrrr = async () => {
+        log("DEBUG", `[IEM] Fetching HRRR metadata`);
+        const hrrrMeta = await fetchSafeJson(IEM_HRRR_META_URL, 64 * 1024, "IEM HRRR Meta", 8000).catch(() => null);
+        const hrrrInitMs = Date.parse(hrrrMeta?.model_init_utc);
+        const valid = Number.isFinite(hrrrInitMs) ? hrrrInitMs : null;
+        if (!valid) {
+            log("INFO", "[iem] HRRR forecast metadata temporarily unavailable; showing live radar only (retrying in 30s).");
+        }
+        return { hrrrInitMs: valid };
+    };
+    const hrrrRes = await fetchWithMetaCache(
+        metadataCache,
+        hrrrKey,
+        (val) => (val?.hrrrInitMs ? 15 * 60 * 1000 : 30 * 1000),
+        loadHrrr
+    );
+    return hrrrRes?.hrrrInitMs ?? null;
+}
+
+/**
+ * Fetches IEM HRRR 15-min model forecast frames strictly after `startAfterMin` (e.g. +75..+120 min)
+ * for seamless Hour-2 extension of US CONUS LibreWXR radar timelines.
+ */
+async function fetchHrrrExtensionFrames({
+    anchorMs,
+    startAfterMin = 60,
+    maxFutureMin = 120,
+    stepMin = 15,
+    viewport,
+    frameCache,
+    metadataCache,
+    log = () => {}
+}) {
+    if (!Number.isFinite(anchorMs) || !viewport || maxFutureMin <= startAfterMin) return [];
+    const hrrrInitMs = await fetchHrrrMetadata(metadataCache, log);
+    if (!Number.isFinite(hrrrInitMs)) return [];
+
+    const futureStep = Math.max(15, Math.round(stepMin / 15) * 15);
+    const firstMin = startAfterMin + futureStep;
+    const minValidMs = anchorMs + (startAfterMin + 5) * 60000;
+    const usedOffsets = new Set();
+    const targets = [];
+
+    for (let m = firstMin; m <= maxFutureMin + 10 && targets.length < IEM_MAX_FUTURE_FRAMES; m += futureStep) {
+        const targetMs = anchorMs + m * 60000;
+        const offsetMin = computeHrrrOffsetMinutes(targetMs, hrrrInitMs);
+        if (offsetMin !== null && !usedOffsets.has(offsetMin)) {
+            usedOffsets.add(offsetMin);
+            const actualValidMs = hrrrInitMs + offsetMin * 60000;
+            if (actualValidMs >= minValidMs && actualValidMs <= anchorMs + (maxFutureMin + 10) * 60000) {
+                targets.push({ validMs: actualValidMs, offsetMin });
+            }
+        }
+    }
+    if (targets.length === 0) return [];
+
+    const centerPx = Math.max(0, Math.min(viewport.wmsW - 1, Math.floor(viewport.wmsW / 2)));
+    const centerPy = Math.max(0, Math.min(viewport.wmsH - 1, Math.floor(viewport.wmsH / 2)));
+
+    const frames = await mapWithConcurrency(targets, 4, async (item) => {
+        const timeIso = formatWmsTimeIso(item.validMs);
+        const { layer, url } = buildHrrrWmsUrl(item.offsetMin, viewport);
+        const cacheKey = `iem|hrrr|${hrrrInitMs}|${layer}|${viewport.bboxStr}|${viewport.wmsW}x${viewport.wmsH}`;
+        try {
+            const frameUrl = await fetchCachedImageUrl({
+                cacheKey,
+                url,
+                label: "IEM HRRR WMS",
+                frameCache,
+                ttlMs: 75 * 60 * 1000
+            });
+            if (!frameUrl) return null;
+            let centerRateMmH = null;
+            const token = frameUrl.split("/").pop();
+            const cachedEntry = frameCache?.getByToken ? frameCache.getByToken(token) : null;
+            if (cachedEntry?.buffer) {
+                centerRateMmH = sampleIemPngMmH(cachedEntry.buffer, centerPx, centerPy);
+            }
+            return {
+                timestamp: timeIso,
+                timestampMs: item.validMs,
+                mins: Math.round((item.validMs - anchorMs) / 60000),
+                frameUrl,
+                sourceKind: "wms",
+                pixelMode: "iem-n0q",
+                isModelForecast: true,
+                centerRateMmH
+            };
+        } catch (error) {
+            log("DEBUG", `[IEM] Skipping HRRR extension frame ${layer}: ${error.message}`);
+            return null;
+        }
+    });
+
+    return frames.filter(Boolean).sort((a, b) => a.timestampMs - b.timestampMs);
+}
+
 async function fetchMetadata(metadataCache, log) {
     const n0qKey = "iem:meta:n0q";
-    const hrrrKey = "iem:meta:hrrr";
 
     const loadN0q = async () => {
         log("DEBUG", `[IEM] Fetching NEXRAD metadata`);
@@ -99,20 +206,9 @@ async function fetchMetadata(metadataCache, log) {
         return { validMs };
     };
 
-    const loadHrrr = async () => {
-        log("DEBUG", `[IEM] Fetching HRRR metadata`);
-        const hrrrMeta = await fetchSafeJson(IEM_HRRR_META_URL, 64 * 1024, "IEM HRRR Meta", 8000).catch(() => null);
-        const hrrrInitMs = Date.parse(hrrrMeta?.model_init_utc);
-        const valid = Number.isFinite(hrrrInitMs) ? hrrrInitMs : null;
-        if (!valid) {
-            log("INFO", "[iem] HRRR forecast metadata temporarily unavailable; showing NEXRAD observations only (retrying in 30s).");
-        }
-        return { hrrrInitMs: valid };
-    };
-
-    const [n0qRes, hrrrRes] = await Promise.all([
+    const [n0qRes, hrrrInitMs] = await Promise.all([
         fetchWithMetaCache(metadataCache, n0qKey, 4.5 * 60 * 1000, loadN0q),
-        fetchWithMetaCache(metadataCache, hrrrKey, (val) => (val?.hrrrInitMs ? 15 * 60 * 1000 : 30 * 1000), loadHrrr)
+        fetchHrrrMetadata(metadataCache, log)
     ]);
 
     if (n0qRes?.unavailable) {
@@ -124,7 +220,7 @@ async function fetchMetadata(metadataCache, log) {
 
     return {
         validMs: n0qRes.validMs,
-        hrrrInitMs: hrrrRes?.hrrrInitMs ?? null
+        hrrrInitMs
     };
 }
 
@@ -184,7 +280,16 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
                     frameCache,
                     ttlMs: 60 * 60 * 1000
                 });
-                return frameUrl ? { timestamp: timeIso, mins: Math.round((job.ts - anchorMs) / 60000), frameUrl } : null;
+                return frameUrl
+                    ? {
+                        timestamp: timeIso,
+                        mins: Math.round((job.ts - anchorMs) / 60000),
+                        frameUrl,
+                        sourceKind: "wms",
+                        pixelMode: "iem-n0q",
+                        isModelForecast: false
+                    }
+                    : null;
             } catch (error) {
                 log("DEBUG", `[IEM] Skipping NEXRAD frame ${timeIso}: ${error.message}`);
                 return null;
@@ -201,7 +306,16 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
                 frameCache,
                 ttlMs: 75 * 60 * 1000
             });
-            return frameUrl ? { timestamp: timeIso, mins: Math.round((job.ts - anchorMs) / 60000), frameUrl } : null;
+            return frameUrl
+                ? {
+                    timestamp: timeIso,
+                    mins: Math.round((job.ts - anchorMs) / 60000),
+                    frameUrl,
+                    sourceKind: "wms",
+                    pixelMode: "iem-n0q",
+                    isModelForecast: true
+                }
+                : null;
         } catch (error) {
             log("DEBUG", `[IEM] Skipping HRRR frame ${layer}: ${error.message}`);
             return null;
@@ -217,6 +331,7 @@ async function fetchData({ config, viewport, frameCache, metadataCache, log = ()
 
     return {
         renderMode: "wms",
+        tilePixelMode: "iem-n0q",
         bbox3857: viewport.bbox3857,
         frames: validFrames
     };
@@ -228,6 +343,7 @@ module.exports = {
     attribution: "IEM / NOAA NEXRAD & HRRR",
     attributionUrl: "https://mesonet.agron.iastate.edu/ogc/",
     renderMode: "wms",
+    tilePixelMode: "iem-n0q",
     supportsForecast: true,
     supportsAlerts: false,
     nativePrecipitationData: false,
@@ -237,13 +353,16 @@ module.exports = {
     nativeStepMin: 15,
     minVisiblePollIntervalMs: 5 * 60 * 1000,
     legendGradient: {
-        dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #d500f9)",
-        light: "linear-gradient(to right, #0284c7, #16a34a, #ca8a04, #ea580c, #dc2626, #9333ea)"
+        dark: "linear-gradient(to right, #00e5ff, #00ff55, #ffee00, #ff8800, #ff1744, #ff00ff)",
+        light: "linear-gradient(to right, #0077ff, #00b844, #e6b800, #f06400, #d50032, #a300c4)"
     },
     isAvailable,
     isAutoRouteUs: isInsideUsConus,
     computeHrrrOffsetMinutes,
     buildNexradWmstUrl,
     buildHrrrWmsUrl,
+    sampleIemPngMmH,
+    fetchHrrrMetadata,
+    fetchHrrrExtensionFrames,
     fetchData
 };

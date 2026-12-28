@@ -15,6 +15,7 @@ const {
     parseValidCoordinate,
     parseFiniteNumber,
     computeViewportSpec,
+    isInsideUsConus,
     sanitizeHttpsUrl
 } = require("./providers/base.js");
 const { fetchOpenMeteoForecast } = require("./providers/openMeteo.js");
@@ -506,11 +507,15 @@ module.exports = NodeHelper.create({
                 );
             }
             const reqFuture = Number(config.timeFuture);
-            if (Number.isFinite(reqFuture) && Number.isFinite(activeProvider.maxFutureMin) && reqFuture > activeProvider.maxFutureMin) {
+            const hasUsHrrrExt = pid === "librewxr"
+                && !sanitizeHttpsUrl(config.customApiUrl)
+                && isInsideUsConus(Number(config.lat), Number(config.lon));
+            const effectiveMaxFutureMin = hasUsHrrrExt ? 120 : activeProvider.maxFutureMin;
+            if (Number.isFinite(reqFuture) && Number.isFinite(effectiveMaxFutureMin) && reqFuture > effectiveMaxFutureMin) {
                 this.logNoticeOnce(
                     state,
                     `clamp:future:${pid}`,
-                    `[${pid}] Configured timeFuture=${reqFuture} min exceeds provider forecast horizon (max ${activeProvider.maxFutureMin} min); using ${activeProvider.maxFutureMin} min.`
+                    `[${pid}] Configured timeFuture=${reqFuture} min exceeds provider forecast horizon (max ${effectiveMaxFutureMin} min); using ${effectiveMaxFutureMin} min.`
                 );
             }
             const reqZoom = Number(config.zoomLevel);
@@ -652,12 +657,17 @@ module.exports = NodeHelper.create({
         };
 
         // Fast path: when alwaysVisible=true and the radar provider natively extracts 1:1 mm/h rates covering
-        // the full forecast horizon (GeoSphere, MET Norway, or LibreWXR with showIfRainWithin <= 60m),
+        // the full forecast horizon (GeoSphere, MET Norway, US LibreWXR+HRRR, or LibreWXR with showIfRainWithin <= 60m),
         // fetch radar first and skip Open-Meteo completely when dry (~85% fewer Open-Meteo requests).
+        const hasUsHrrrHorizon = provider?.id === "librewxr"
+            && !sanitizeHttpsUrl(config.customApiUrl)
+            && isInsideUsConus(lat, lon)
+            && parseFiniteNumber(config.timeFuture, 120, 0, 120) > 60;
+        const expectedRadarHorizonMin = hasUsHrrrHorizon ? 120 : (Number(provider?.maxFutureMin) || 0);
         const radarFirstEligible = alwaysVisible
             && !isChartOnly
             && Boolean(provider?.hasRadarAnalysis)
-            && (Number(provider.maxFutureMin) || 0) >= clampedShowWithin - 5;
+            && expectedRadarHorizonMin >= clampedShowWithin - 5;
 
         let analysis;
         let activeProvider = provider;
@@ -669,8 +679,9 @@ module.exports = NodeHelper.create({
             activeProvider = fetched.activeProvider;
             radarPayload = fetched.radarPayload;
 
-            if (radarPayload && radarPayload.radarAnalysis && Array.isArray(radarPayload.radarAnalysis.rainTimeline) && radarPayload.radarAnalysis.rainTimeline.length > 0) {
-                const { radarAnalysis: ra, ...payloadWithoutAnalysis } = radarPayload;
+            const coversFullHorizon = !hasUsHrrrHorizon || Boolean(radarPayload?.extendedByHrrr);
+            if (radarPayload && radarPayload.radarAnalysis && Array.isArray(radarPayload.radarAnalysis.rainTimeline) && radarPayload.radarAnalysis.rainTimeline.length > 0 && coversFullHorizon) {
+                const { radarAnalysis: ra, extendedByHrrr, ...payloadWithoutAnalysis } = radarPayload;
                 let precipType = null;
                 if (ra.hasPrecipitation) {
                     const om = await loadOpenMeteo(true);
@@ -693,6 +704,7 @@ module.exports = NodeHelper.create({
                     precipType,
                     activeAlert: null,
                     radarPayload: payloadWithoutAnalysis,
+                    extendedByHrrr: Boolean(extendedByHrrr),
                     openMeteoFailed,
                     usesOpenMeteo
                 };
@@ -714,9 +726,12 @@ module.exports = NodeHelper.create({
         // align the footer sparkline & countdown directly with the radar map without mutating cached payloads.
         let effectiveAnalysis = analysis;
         let cleanRadarPayload = radarPayload;
+        const extendedByHrrr = Boolean(radarPayload?.extendedByHrrr);
         if (radarPayload && radarPayload.radarAnalysis && Array.isArray(radarPayload.radarAnalysis.rainTimeline) && radarPayload.radarAnalysis.rainTimeline.length > 0) {
-            const { radarAnalysis: ra, ...payloadWithoutAnalysis } = radarPayload;
-            cleanRadarPayload = payloadWithoutAnalysis;
+            const ra = radarPayload.radarAnalysis;
+            cleanRadarPayload = Object.assign({}, radarPayload);
+            delete cleanRadarPayload.radarAnalysis;
+            delete cleanRadarPayload.extendedByHrrr;
 
             const radarMaxMin = Number.isFinite(ra.maxHorizonMin)
                 ? ra.maxHorizonMin
@@ -764,6 +779,9 @@ module.exports = NodeHelper.create({
                     stats: ra.stats
                 };
             }
+        } else if (extendedByHrrr && radarPayload) {
+            cleanRadarPayload = Object.assign({}, radarPayload);
+            delete cleanRadarPayload.extendedByHrrr;
         }
 
         return {
@@ -773,6 +791,7 @@ module.exports = NodeHelper.create({
             precipType: effectiveAnalysis.precipType,
             activeAlert: null,
             radarPayload: cleanRadarPayload,
+            extendedByHrrr,
             openMeteoFailed,
             usesOpenMeteo
         };
@@ -1055,7 +1074,12 @@ module.exports = NodeHelper.create({
             this.sendSocketNotification("SHOW_RADAR", {
                 instanceId: state.instanceId,
                 show: shouldShow,
-                providerMeta: getProviderPublicMeta(activeProvider, usesOpenMeteo, Boolean(alertSource)),
+                providerMeta: getProviderPublicMeta(
+                    activeProvider,
+                    usesOpenMeteo,
+                    Boolean(alertSource),
+                    result.extendedByHrrr ? { attribution: "LibreWXR & IEM/NOAA HRRR" } : null
+                ),
                 forecastHorizonMin,
                 precipType,
                 activeAlert,

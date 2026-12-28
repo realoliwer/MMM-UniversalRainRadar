@@ -42,6 +42,30 @@
         { r: 122, g: 0, b: 135, mmh: 22.0 }
     ];
 
+    // Official IEM N0Q / HRRR shared 0.5-dBZ RGB color table anchors (clutter < 5 dBZ -> 0; 5..75 dBZ -> Marshall-Palmer mm/h)
+    const IEM_N0Q_PALETTE = [
+        ...[
+            [0, 0, 0], [133, 113, 143], [138, 123, 133], [143, 133, 124],
+            [155, 151, 91], [176, 175, 126], [199, 202, 166], [192, 196, 180],
+            [164, 171, 180], [144, 152, 180], [108, 125, 170]
+        ].map(([r, g, b]) => ({ r, g, b, mmh: 0 })),
+        ...[
+            [103, 121, 169, 5], [87, 109, 164, 7], [67, 94, 159, 9], [72, 111, 170, 11],
+            [81, 139, 187, 13], [94, 173, 207, 15], [103, 201, 224, 17], [89, 214, 179, 19],
+            [60, 214, 109, 21], [16, 205, 23, 23], [15, 183, 20, 25], [13, 166, 18, 27],
+            [12, 149, 16, 29], [10, 128, 14, 31], [9, 111, 12, 33], [9, 94, 9, 35],
+            [111, 146, 7, 37], [193, 189, 5, 39], [255, 216, 0, 41], [255, 196, 0, 43],
+            [255, 177, 0, 45], [255, 153, 0, 47], [255, 133, 0, 49], [241, 0, 0, 51],
+            [205, 0, 0, 53], [177, 0, 0, 55], [148, 0, 0, 57], [113, 0, 0, 59],
+            [255, 223, 255, 61], [255, 179, 255, 63], [252, 107, 253, 65], [240, 64, 241, 67],
+            [225, 11, 227, 69], [155, 0, 244, 71], [121, 0, 226, 73], [5, 235, 240, 75]
+        ].map(([r, g, b, dbz]) => ({ r, g, b, mmh: Math.pow(10, (dbz - 23.0103) / 16) }))
+    ];
+
+    function isNumericPixelMode(mode) {
+        return mode === "yr-chroma" || mode === "dbz-raw" || mode === "iem-n0q";
+    }
+
     function calcStereoT(phi) {
         const eSin = DWD_E * Math.sin(phi);
         return Math.tan(Math.PI / 4 - phi / 2) / Math.pow((1 - eSin) / (1 + eSin), DWD_E / 2);
@@ -628,6 +652,41 @@
                 }
             }
             grid[i] = bestMmh;
+        }
+        return grid;
+    }
+
+    /**
+     * Decodes IEM NEXRAD (n0q) and IEM HRRR (refd) WMS pixels using their shared 0.5-dBZ color table
+     * into numeric Float32Array (mm/h) while filtering clear-air clutter (< 5 dBZ) to 0.
+     */
+    function decodeIemN0qImageDataToMmH(imageData) {
+        const w = imageData.width;
+        const h = imageData.height;
+        const d = imageData.data;
+        const grid = new Float32Array(w * h);
+
+        for (let i = 0, p = 0; i < grid.length; i++, p += 4) {
+            const a = d[p + 3];
+            if (a < 16) continue;
+            const r = d[p];
+            const g = d[p + 1];
+            const b = d[p + 2];
+            let bestDist = Infinity;
+            let bestMmh = 0;
+            for (let k = 0; k < IEM_N0Q_PALETTE.length; k++) {
+                const c = IEM_N0Q_PALETTE[k];
+                const dr = r - c.r;
+                const dg = g - c.g;
+                const db = b - c.b;
+                const dist = dr * dr + dg * dg + db * db;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestMmh = c.mmh;
+                    if (dist === 0) break;
+                }
+            }
+            if (bestDist <= 2200) grid[i] = bestMmh;
         }
         return grid;
     }
@@ -1261,7 +1320,7 @@
             const { cssW, cssH } = getCssViewportDimensions(this.config, mapContainer);
             if (cssW <= 0 || cssH <= 0) return false;
 
-            const isNumeric = this.tilePixelMode === "yr-chroma" || this.tilePixelMode === "dbz-raw";
+            const isNumeric = isNumericPixelMode(this.tilePixelMode);
             const maxDim = isNumeric ? MAX_CANVAS_DIM : MAX_IMAGE_CANVAS_DIM;
             const scale = Math.min(1, maxDim / Math.max(cssW, cssH));
             const canvasW = Math.max(1, Math.round(cssW * scale));
@@ -1290,9 +1349,10 @@
         onResize(canvasEl, mapContainer) {
             this.syncCanvasDimensions(canvasEl, mapContainer);
             for (const frame of this.radarFrames) {
-                if (this.renderMode === "wms" && frame.img) {
+                const kind = frame.sourceKind || this.renderMode;
+                if (kind === "wms" && frame.img) {
                     this.processFramePixels(frame);
-                } else if (this.renderMode === "tiles" && frame.loadedTiles && frame.loadedTiles.length > 0) {
+                } else if (kind === "tiles" && frame.loadedTiles && frame.loadedTiles.length > 0) {
                     this.processFramePixels(frame);
                 }
             }
@@ -1319,7 +1379,8 @@
         }
 
         scheduleMotionRecompute(seq) {
-            if (!this.config.smoothAnimation || this.radarFrames.length <= 1) return;
+            const needsModelBlend = isNumericPixelMode(this.tilePixelMode) && this.radarFrames.some(f => f.isModelForecast);
+            if ((!this.config.smoothAnimation && !needsModelBlend) || this.radarFrames.length <= 1) return;
             const allReady = this.radarFrames.every(f => f.ready);
             if (allReady) {
                 if (this.motionRecomputeTimer) {
@@ -1386,13 +1447,16 @@
                 ctx.clearRect(0, 0, off.width, off.height);
             }
 
-            const isYr = this.tilePixelMode === "yr-chroma";
-            const isDbzRaw = this.tilePixelMode === "dbz-raw";
-            const isNumeric = isYr || isDbzRaw;
+            const frameKind = frame.sourceKind || this.renderMode;
+            const pixelMode = frame.pixelMode || this.tilePixelMode;
+            const isYr = pixelMode === "yr-chroma";
+            const isDbzRaw = pixelMode === "dbz-raw";
+            const isIemN0q = pixelMode === "iem-n0q";
+            const isNumeric = isYr || isDbzRaw || isIemN0q;
             // CRITICAL for palette/dBZ tiles: disable smoothing before decoding exact pixel values so no edge halos appear
             ctx.imageSmoothingEnabled = !isNumeric;
 
-            if (this.renderMode === "wms") {
+            if (frameKind === "wms") {
                 if (!frame.img) return;
                 const rect = this.computeWmsDrawRect();
                 ctx.drawImage(frame.img, rect.dx, rect.dy, rect.dw, rect.dh);
@@ -1428,12 +1492,23 @@
                 if (isNumeric) {
                     const rawGrid = isYr
                         ? decodeYrImageDataToMmH(imgData)
-                        : decodeDbzRawImageDataToMmH(imgData);
-                    const zoomDiff = Math.max(0, parseFiniteNumber(this.config.zoomLevel, 8, 1, 18) - this.tileZoom);
-                    const numBlur = isYr
-                        ? Math.max(Number(this.config.cloudBlur) || 12, 10 + zoomDiff * 6)
-                        : Math.max(Number(this.config.cloudBlur) || 8, 6 + zoomDiff * 4);
+                        : (isDbzRaw ? decodeDbzRawImageDataToMmH(imgData) : decodeIemN0qImageDataToMmH(imgData));
+                    const zoomDiff = frameKind === "tiles"
+                        ? Math.max(0, parseFiniteNumber(this.config.zoomLevel, 8, 1, 18) - this.tileZoom)
+                        : 0;
+                    const baseBlur = Number(this.config.cloudBlur);
+                    const safeBlur = Number.isFinite(baseBlur) ? Math.max(0, baseBlur) : 12;
+                    let numBlur;
+                    if (isYr) {
+                        numBlur = Math.max(safeBlur, 10 + zoomDiff * 6);
+                    } else if (isIemN0q) {
+                        // Smooth 3 km HRRR model grid & sharp NEXRAD pixels in value space into organic contours
+                        numBlur = safeBlur > 0 ? Math.max(safeBlur, frame.isModelForecast ? 14 : 8) : 0;
+                    } else {
+                        numBlur = Math.max(safeBlur, 6 + zoomDiff * 4);
+                    }
                     const smoothed = smoothGridInValueSpace(rawGrid, off.height, off.width, numBlur);
+                    frame.rawNumericGrid = frame.isModelForecast ? smoothed : null;
                     frame.numericGrid = smoothed;
                     frame.gridBounds = computeGridBounds(smoothed, off.height, off.width);
                     frame.motionGrid = frame.gridBounds
@@ -1469,12 +1544,134 @@
             }
         }
 
+        /**
+         * DWD-style radar-to-NWP value-space blending for hybrid NEXRAD/LibreWXR -> HRRR timelines:
+         * smoothly advects the last live/nowcast radar frame forward using its optical-flow velocity
+         * and blends it with early HRRR model frames so clouds never abruptly vanish at NOW or +60m.
+         */
+        applyRadarToModelBlend() {
+            const w = this.canvasWidth;
+            const h = this.canvasHeight;
+            if (w <= 0 || h <= 0 || this.radarFrames.length < 2) return false;
+
+            let lastRadarIdx = -1;
+            let hasModelFrames = false;
+            for (let i = 0; i < this.radarFrames.length; i++) {
+                const f = this.radarFrames[i];
+                if (f.isModelForecast) {
+                    if (f.rawNumericGrid) hasModelFrames = true;
+                } else if (f.numericGrid) {
+                    lastRadarIdx = i;
+                }
+            }
+            if (lastRadarIdx < 0 || !hasModelFrames) return false;
+
+            const anchor = this.radarFrames[lastRadarIdx];
+            // Estimate cloud velocity (pixels per minute) from the radar transition leading into the anchor
+            let vxPerMin = 0;
+            let vyPerMin = 0;
+            if (lastRadarIdx >= 1 && anchor.motionGrid) {
+                const prev = this.radarFrames[lastRadarIdx - 1];
+                const dtMin = Math.max(1, anchor.mins - prev.mins);
+                if (prev.motionGrid) {
+                    const mv = estimateMotionVector(prev.motionGrid, anchor.motionGrid, MOTION_GRID_DIM, MOTION_GRID_DIM, 10);
+                    if (mv.confidence > 0.25) {
+                        const scaleX = w / MOTION_GRID_DIM;
+                        const scaleY = h / MOTION_GRID_DIM;
+                        vxPerMin = Math.max(-1.2, Math.min(1.2, (mv.dx * scaleX) / dtMin));
+                        vyPerMin = Math.max(-1.2, Math.min(1.2, (mv.dy * scaleY) / dtMin));
+                    }
+                }
+            }
+
+            const isHourTwoSplice = anchor.mins >= 45;
+            const maxX = w - 1;
+            const maxY = h - 1;
+            const anchorGrid = anchor.numericGrid;
+            const anchorHasRain = Boolean(anchor.gridBounds);
+            let didBlend = false;
+
+            for (let i = lastRadarIdx + 1; i < this.radarFrames.length; i++) {
+                const f = this.radarFrames[i];
+                if (!f.isModelForecast || !f.rawNumericGrid) continue;
+                const dtMin = f.mins - anchor.mins;
+                let wRadar = 0;
+                if (dtMin > 0) {
+                    if (isHourTwoSplice) {
+                        // LibreWXR (+60m) -> IEM HRRR (+75..+120m): gentle crossfade at +75m/+90m
+                        if (dtMin <= 20) wRadar = 0.40;
+                        else if (dtMin <= 35) wRadar = 0.15;
+                    } else {
+                        // Standalone IEM NEXRAD (0m) -> HRRR (+15..+120m): smooth DWD-style ramp over +15/+30/+45m
+                        if (dtMin <= 20) wRadar = 0.65;
+                        else if (dtMin <= 35) wRadar = 0.35;
+                        else if (dtMin <= 50) wRadar = 0.15;
+                    }
+                }
+
+                if (wRadar <= 0) {
+                    if (f.numericGrid !== f.rawNumericGrid) {
+                        f.numericGrid = f.rawNumericGrid;
+                        f.gridBounds = computeGridBounds(f.numericGrid, h, w);
+                        f.motionGrid = f.gridBounds ? downsampleNumericToMotionGrid(f.numericGrid, h, w) : null;
+                        didBlend = true;
+                    }
+                    continue;
+                }
+
+                const modelGrid = f.rawNumericGrid;
+                const blended = new Float32Array(w * h);
+                const shiftX = -vxPerMin * dtMin;
+                const shiftY = -vyPerMin * dtMin;
+                const edgeFeather = Math.min(16, Math.max(1, Math.min(w, h) * 0.1));
+
+                for (let py = 0; py < h; py++) {
+                    const rowOff = py * w;
+                    const sy = py + shiftY;
+                    const inY = anchorHasRain && sy >= 0 && sy <= maxY;
+                    const fy = !inY
+                        ? 0
+                        : (shiftY > 0.01
+                            ? Math.min(1, (maxY - sy) / edgeFeather)
+                            : (shiftY < -0.01 ? Math.min(1, sy / edgeFeather) : 1));
+                    for (let px = 0; px < w; px++) {
+                        const idx = rowOff + px;
+                        const mVal = modelGrid[idx];
+                        let combined = mVal;
+                        if (fy > 0) {
+                            const sx = px + shiftX;
+                            if (sx >= 0 && sx <= maxX) {
+                                const fx = shiftX > 0.01
+                                    ? Math.min(1, (maxX - sx) / edgeFeather)
+                                    : (shiftX < -0.01 ? Math.min(1, sx / edgeFeather) : 1);
+                                const localWRadar = wRadar * fx * fy;
+                                if (localWRadar > 0) {
+                                    const rVal = sampleGridBilinear(anchorGrid, w, maxX, maxY, sx, sy);
+                                    combined = localWRadar * rVal + (1 - localWRadar) * mVal;
+                                }
+                            }
+                        }
+                        blended[idx] = combined > 0.05 ? combined : 0;
+                    }
+                }
+
+                f.numericGrid = blended;
+                f.gridBounds = computeGridBounds(blended, h, w);
+                f.motionGrid = f.gridBounds ? downsampleNumericToMotionGrid(blended, h, w) : null;
+                didBlend = true;
+            }
+            return didBlend;
+        }
+
         recomputeMotionVectors() {
+            const isNumeric = isNumericPixelMode(this.tilePixelMode);
+            if (isNumeric) {
+                this.applyRadarToModelBlend();
+            }
             if (!this.config.smoothAnimation || this.radarFrames.length <= 1) {
                 this.motionVectors = [];
                 return;
             }
-            const isNumeric = this.tilePixelMode === "yr-chroma" || this.tilePixelMode === "dbz-raw";
             const scaleX = this.canvasWidth / MOTION_GRID_DIM;
             const scaleY = this.canvasHeight / MOTION_GRID_DIM;
             const half = Math.floor(MOTION_GRID_DIM / 2);
@@ -1553,7 +1750,7 @@
             }
             const mode = payload.renderMode === "tiles" ? "tiles" : "wms";
             this.renderMode = mode;
-            this.tilePixelMode = (payload.tilePixelMode === "yr-chroma" || payload.tilePixelMode === "dbz-raw")
+            this.tilePixelMode = isNumericPixelMode(payload.tilePixelMode)
                 ? payload.tilePixelMode
                 : "rgba";
             this.sourceBbox3857 = Array.isArray(payload.bbox3857) && payload.bbox3857.length === 4 && payload.bbox3857.every(Number.isFinite)
@@ -1578,12 +1775,20 @@
 
             this.motionVectors = [];
             this.radarFrames = validFrames.map(frame => {
+                const frameKind = (frame.sourceKind === "wms" || frame.sourceKind === "tiles") ? frame.sourceKind : mode;
+                const framePixelMode = (isNumericPixelMode(frame.pixelMode) || frame.pixelMode === "rgba")
+                    ? frame.pixelMode
+                    : this.tilePixelMode;
                 const entry = {
                     time: new Date(frame.timestamp),
                     mins: Number(frame.mins),
+                    sourceKind: frameKind,
+                    pixelMode: framePixelMode,
+                    isModelForecast: Boolean(frame.isModelForecast),
                     img: null,
                     loadedTiles: [],
                     composite: null,
+                    rawNumericGrid: null,
                     numericGrid: null,
                     gridBounds: null,
                     premul: null,
@@ -1592,7 +1797,7 @@
                     ready: false
                 };
 
-                if (mode === "wms") {
+                if (frameKind === "wms") {
                     this.loadBrowserImage(
                         frame.frameUrl,
                         seq,
@@ -1818,7 +2023,7 @@
                 const frameA = this.radarFrames[idxA];
                 const frameB = this.radarFrames[idxB];
 
-                const isNumeric = this.tilePixelMode === "yr-chroma" || this.tilePixelMode === "dbz-raw";
+                const isNumeric = isNumericPixelMode(this.tilePixelMode);
                 if (isNumeric && (frameA.numericGrid || frameB.numericGrid) && this.imageData) {
                     const useA = frameA.numericGrid ? frameA : frameB;
                     const useB = frameB.numericGrid ? frameB : useA;
@@ -1900,6 +2105,7 @@
         applyYrChromaKey,
         decodeYrImageDataToMmH,
         decodeDbzRawImageDataToMmH,
+        decodeIemN0qImageDataToMmH,
         extractPremultipliedFrameData,
         renderOsmBasemap,
         RadarGridRenderer,

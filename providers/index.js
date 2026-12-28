@@ -103,13 +103,13 @@ function resolveProvider(config, lat, lon) {
     return { provider: librewxr, fallbackProvider: metnoGlobal, errorCode: null, requestedId: "auto" };
 }
 
-function getProviderPublicMeta(provider, usesOpenMeteo, hasExternalAlerts = false) {
+function getProviderPublicMeta(provider, usesOpenMeteo, hasExternalAlerts = false, overrides = null) {
     if (!provider) return null;
     return {
         id: provider.id,
-        name: provider.name,
-        attribution: provider.attribution,
-        attributionUrl: provider.attributionUrl || null,
+        name: overrides?.name || provider.name,
+        attribution: overrides?.attribution || provider.attribution,
+        attributionUrl: overrides?.attributionUrl || provider.attributionUrl || null,
         renderMode: provider.renderMode,
         supportsForecast: Boolean(provider.supportsForecast),
         supportsAlerts: Boolean(provider.supportsAlerts || hasExternalAlerts),

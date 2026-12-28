@@ -17,9 +17,9 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 | 3 | `geosphere` | **GeoSphere Austria (INCA)** | Austria, Slovenia, Western Slovakia (Bratislava), Northern Croatia (Zagreb), Western Hungary, South Tyrol / NE Italy | `45.51–49.47°N`, `8.10–17.74°E` | Raw 1×1 km numeric grid (`latlon` projection) + smooth advection | `-60 .. +120 min` (15 min; up to `+180 min`) | `dwd` (where inside grid) or `librewxr` |
 | 4 | `dwd` | **DWD / Bright Sky** | Germany, Switzerland, Liechtenstein, Czechia, Luxembourg, Eastern France, Western Poland (interior margin of DWD RV grid) | Full `1200×1100` DWD RV polar-stereographic grid | Raw 1×1 km numeric grid + `/weather` + `/alerts` | `-120 .. +120 min` (5 min) | `geosphere` (where inside grid) or `librewxr` |
 | 5 | `eccc` | **ECCC MSC GeoMet** | Canada (separated from US CONUS via piecewise border curve) | `20.0–70.0°N`, `-165.0..-50.0°E` | WMS 1.3.0 (`EPSG:3857`), 1 km rain/snow + extrapolation | `-60 .. +72 min` (6 min) | `librewxr` |
-| 6 | `librewxr` | **LibreWXR** | USA CONUS (`24.0–49.5°N`, `-125.5..-66.5°E`, south of CA border) & Worldwide | Worldwide (`-85..85°N`, `-180..180°E`) | XYZ PNG tiles (`z ≤ 9`, raw dBZ scheme `0` decoded to mm/h + DWD-grade advection & radar-synced sparkline) | `-120 .. +60 min` (10 min; default past 30 min) | `iem` (USA CONUS) or `metno-global` (rest of world) |
+| 6 | `librewxr` | **LibreWXR** *(+ IEM HRRR in US)* | USA CONUS (`24.0–49.5°N`, `-125.5..-66.5°E`, south of CA border) & Worldwide | Worldwide (`-85..85°N`, `-180..180°E`) | XYZ PNG tiles (`z ≤ 9`, raw dBZ scheme `0` decoded to mm/h) + blended IEM HRRR Hour-2 WMS in US CONUS | `-120 .. +120 min` (USA) / `-120 .. +60 min` (global) | `iem` (USA CONUS) or `metno-global` (rest of world) |
 | 7 | `jma` | **JMA Bosai Nowcast** | Japan (`24.0–46.0°N`, `122.0–149.0°E`) | `20.0–48.0°N`, `120.0–154.0°E` | XYZ PNG tiles (`z ≤ 10`, high-res nowcast `hrpns`) | `-60 .. +60 min` (5 min; default past 30 min) | `librewxr` |
-| 8 | `iem` | **IEM NEXRAD + HRRR** | USA CONUS institutional fallback / manual (`provider: "iem"`) | `24.0–50.0°N`, `-126.0..-66.0°E` | WMS 1.3.0 (`n0q-t` past + `hrrr/refd` 15-min model forecast) | `-60 .. +120 min` | `librewxr` |
+| 8 | `iem` | **IEM NEXRAD + HRRR** | USA CONUS institutional fallback / manual (`provider: "iem"`) | `24.0–50.0°N`, `-126.0..-66.0°E` | WMS 1.3.0 (`n0q-t` + `hrrr/refd`) decoded via official N0Q palette to numeric mm/h + optical-flow NOW-blend | `-60 .. +120 min` | `librewxr` |
 | 9 | `metno-global` | **MET Norway Global** | Automatic institutional fallback if LibreWXR is unreachable (or selectable manually) | Worldwide (`-85..85°N`, `-180..180°E`) | XYZ PNG tiles (`z ≤ 5`, `precipitation-amount`) | `-1h .. +6h` (1h) | — |
 
 ### Companion Point-Forecast API: Open-Meteo
@@ -73,11 +73,12 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 - **Time Window:** `-60 .. +72 min` in Canada's native **6-minute radar scan cadence** (`PT6M` = 10 scans/hour; ECCC provides 12 extrapolation steps × 6 min = `+72 min`, up to 24 frames). If the extrapolation `GetCapabilities` document times out, `+6 .. +72 min` timestamps are synthesized automatically so forecast frames still load.
 - **Auto-Route Note:** Separated from US CONUS using a piecewise US–Canada border curve (`getUsCanadaBorderLat`) so Toronto, Ottawa, Montreal, Vancouver, and Halifax route cleanly to `eccc`.
 
-### `iem` — IEM NEXRAD + HRRR (USA CONUS Fallback & Manual 2h Model Option)
+### `iem` — IEM NEXRAD + HRRR (USA CONUS Institutional Fallback & Manual 2h Option)
 - **Agency / Source:** Iowa Environmental Mesonet ([mesonet.agron.iastate.edu](https://mesonet.agron.iastate.edu/ogc/)).
 - **License / Attribution:** Public Domain (NOAA/NWS NEXRAD & NCEP HRRR via IEM) · Displayed as `IEM / NOAA NEXRAD & HRRR`.
 - **Protocol:** WMS 1.3.0 (`EPSG:3857`) combining past/live NEXRAD base reflectivity (`nexrad-n0q-wmst`) with 15-minute HRRR simulated reflectivity forecast (`hrrr/refd`, layers `refd_XXXX`).
-- **Why `auto` prefers `librewxr` in the USA:** Because `iem` splices live Doppler NEXRAD (`-30..0 min`) with the 3 km numerical HRRR model (`+15..+120 min`), clouds can jump or disappear across the `NOW` frame when the 1–2h-old HRRR run disagrees with live radar. `librewxr` renders a continuous, smooth NOAA NEXRAD mosaic + optical-flow radar nowcast (`-30..+60 min`) with `iem` acting as automatic institutional US fallback (or selectable manually via `provider: "iem"` if you prefer the 2h HRRR model).
+- **Numeric Decoding & Optical-Flow NOW-Blend:** Both NEXRAD and HRRR share IEM's official 0.5-dBZ N0Q color table. `RadarImageRenderer` decodes every pixel back to numeric `mm/h` (`tilePixelMode: "iem-n0q"`), strips clear-air radar clutter (`< 5 dBZ`), smooths the 3 km HRRR grid in value space (`cloudBlur`), renders through the unified Dark/Light LUT, and blends the advected live NEXRAD frame smoothly into early HRRR frames (`65%` at `+15m`, `35%` at `+30m`, `15%` at `+45m`, `0%` from `+60m`) so precipitation never vanishes abruptly at `NOW`.
+- **Role in `auto`:** Acts as the automatic Hour-2 extension (`+65/+75..+120 min`) for US CONUS `librewxr` and as full institutional fallback (or selectable standalone via `provider: "iem"`).
 
 ### `jma` — JMA Bosai Nowcast (Japan)
 - **Agency / Source:** Japan Meteorological Agency ([JMA Bosai](https://www.jma.go.jp/bosai/nowc/)).
@@ -85,11 +86,12 @@ When `provider` is left at `"auto"` (the default), `providers/index.js` selects 
 - **Protocol:** XYZ PNG tiles (`z ≤ 10`, high-resolution precipitation nowcast `hrpns`) discovered via `targetTimes_N1.json` (observed) and `targetTimes_N2.json` (forecast).
 - **Time Window:** Up to `-60 .. +60 min` in native 5-minute steps (default `timePast: 30` keeps the loop snappy and forecast-focused).
 
-### `librewxr` — LibreWXR (Global Forecast Fallback)
-- **Agency / Source:** [LibreWXR](https://librewxr.net/) (`https://api.librewxr.net/public/weather-maps.json`).
-- **License / Attribution:** CC BY 4.0 (community-hosted open-source RainViewer-v2-compatible radar + nowcast service) · Displayed as `LibreWXR`.
+### `librewxr` — LibreWXR (Global Forecast Fallback & US CONUS 2h Hybrid)
+- **Agency / Source:** [LibreWXR](https://librewxr.net/) (`https://api.librewxr.net/public/weather-maps.json`), automatically paired with [IEM HRRR](https://mesonet.agron.iastate.edu/ogc/) for Hour 2 in US CONUS.
+- **License / Attribution:** CC BY 4.0 (community-hosted open-source RainViewer-v2-compatible radar + nowcast service) · Displayed as `LibreWXR` globally and `LibreWXR & IEM/NOAA HRRR` when US Hour-2 HRRR frames are attached.
 - **Protocol:** XYZ PNG tiles (`z ≤ 9`, raw dBZ color scheme `0` / `0_0`, ~6× smaller than pre-colored PNGs), start-paced at `120 ms` and cached for 30 min. `RadarImageRenderer` decodes `dBZ = R - 32` to numeric `mm/h` via Marshall-Palmer (`Z = 200·R^1.6`) for DWD-grade value-space smoothing, advection morphing, and unified Dark/Light colors. Simultaneously, `providers/librewxr.js` samples the center 3×3 neighborhood at your GPS coordinates so the footer sparkline and countdown match the live radar map 1-to-1.
-- **Time Window:** Up to `-120 .. +60 min` in 10-minute steps (default `timePast: 30` keeps the loop snappy and forecast-focused while allowing users to configure up to 120 min if desired).
+- **Seamless 2-Hour US CONUS Hybrid:** Inside the contiguous United States (`timeFuture > 60`), `providers/librewxr.js` fetches IEM HRRR WMS frames (`+65/+75..+120 min`) in parallel, decodes them into the exact same numeric `mm/h` scale, blends the Hour-1→Hour-2 transition (`40%` at `+75m`, `15%` at `+90m`) with directional edge-feathering, and resamples the radar-synced footer sparkline onto uniform 15-minute slots (`0..+120 min`). If IEM HRRR is temporarily unreachable, LibreWXR continues seamlessly with `-30..+60 min`.
+- **Time Window:** Up to `-120 .. +120 min` in US CONUS (`10-min` LibreWXR + `15-min` HRRR) and `-120 .. +60 min` globally (default `timePast: 30`).
 - **Self-Hosting (`customApiUrl`):** Point to your own HTTPS LibreWXR instance at any time:
   ```js
   config: {

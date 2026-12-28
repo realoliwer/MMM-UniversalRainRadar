@@ -10,10 +10,12 @@ const {
     selectFrameTimestamps,
     sanitizeHttpsUrl,
     parseFiniteNumber,
+    isInsideUsConus,
     samplePngCenter3x3,
     buildRadarAnalysisFromTimeline,
     mapWithConcurrency
 } = require("./base.js");
+const { fetchHrrrExtensionFrames } = require("./iem.js");
 
 const DEFAULT_LIBREWXR_URL = "https://api.librewxr.net/public/weather-maps.json";
 const LIBREWXR_MAX_ZOOM = 9;
@@ -101,6 +103,46 @@ async function fetchMetadata(apiUrl, metadataCache, log) {
     return fetchWithMetaCache(metadataCache, cacheKey, 9 * 60 * 1000, fetcher);
 }
 
+/**
+ * Resamples a mixed-cadence timeline (10-min LibreWXR + 15-min HRRR) onto uniform 15-min slots
+ * so the footer sparkline's +1h midpoint label aligns precisely with +60 min.
+ */
+function resampleTimelineTo15Min(points, maxHorizonMin, anchorMs) {
+    if (!Array.isArray(points) || points.length === 0) return [];
+    const sorted = [...points].sort((a, b) => a.mins - b.mins);
+    const maxSlot = Math.min(120, Math.max(15, Math.ceil(maxHorizonMin / 15) * 15));
+    const resampled = [];
+    for (let m = 0; m <= maxSlot; m += 15) {
+        let rate = null;
+        for (let i = 0; i < sorted.length; i++) {
+            const p = sorted[i];
+            if (Math.abs(p.mins - m) <= 2) {
+                rate = p.rateMmH;
+                break;
+            }
+            if (p.mins > m) {
+                if (i > 0) {
+                    const prev = sorted[i - 1];
+                    const span = Math.max(1, p.mins - prev.mins);
+                    const t = (m - prev.mins) / span;
+                    rate = Number((prev.rateMmH + t * (p.rateMmH - prev.rateMmH)).toFixed(2));
+                } else if (p.mins - m <= 10) {
+                    rate = p.rateMmH;
+                }
+                break;
+            }
+        }
+        if (rate === null) {
+            const last = sorted[sorted.length - 1];
+            if (Math.abs(m - last.mins) <= 10) rate = last.rateMmH;
+        }
+        if (rate !== null) {
+            resampled.push({ mins: m, rateMmH: rate, timestampMs: anchorMs + m * 60000 });
+        }
+    }
+    return resampled;
+}
+
 async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, log = () => {} }) {
     const apiUrl = getEffectiveApiUrl(config);
     const meta = await fetchMetadata(apiUrl, metadataCache, log);
@@ -112,7 +154,8 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
 
     const anchorMs = meta.latestPastMs || nowMs;
     const clampedPast = parseFiniteNumber(config.timePast, 30, 0, LIBREWXR_MAX_PAST_MIN);
-    const clampedFuture = parseFiniteNumber(config.timeFuture, LIBREWXR_MAX_FUTURE_MIN, 0, LIBREWXR_MAX_FUTURE_MIN);
+    const requestedFuture = parseFiniteNumber(config.timeFuture, 120, 0, 120);
+    const clampedFuture = Math.min(requestedFuture, LIBREWXR_MAX_FUTURE_MIN);
     const configuredStep = parseFiniteNumber(config.frameStep, 10, 10, 60);
 
     const byTs = new Map(meta.entries.map(e => [e.ts, e]));
@@ -134,74 +177,143 @@ async function fetchData({ config, nowMs, viewport, frameCache, metadataCache, l
     const { tileZoom, tiles } = computeVisibleTiles(viewport, LIBREWXR_MAX_ZOOM, 1);
     const { centerTileX, centerTileY, centerPx, centerPy } = computeCenterTilePixel(viewport, tileZoom);
 
-    const frames = await mapWithConcurrency(selectedTs, 4, async (ts) => {
-        const entry = byTs.get(ts);
-        let centerRateMmH = null;
-        const settled = await Promise.all(tiles.map(async (tile) => {
-            const tileUrl = `${meta.host}${entry.path}/256/${tile.z}/${tile.x}/${tile.y}/${LIBREWXR_COLOR_SCHEME}/${LIBREWXR_TILE_OPTIONS}.png`;
-            const cacheKey = `librewxr|${tileUrl}`;
-            try {
-                const proxiedUrl = await fetchCachedImageUrl({
-                    cacheKey,
-                    url: tileUrl,
-                    label: "LibreWXR Tile",
-                    frameCache,
-                    rateLimiter: librewxrLimiter,
-                    ttlMs: entry.isForecast ? 30 * 60 * 1000 : 60 * 60 * 1000
-                });
-                if (proxiedUrl) {
-                    if (tile.x === centerTileX && tile.y === centerTileY) {
-                        const token = proxiedUrl.split("/").pop();
-                        const cachedEntry = frameCache.getByToken(token);
-                        if (cachedEntry?.buffer) {
-                            centerRateMmH = sampleDbzPngMmH(cachedEntry.buffer, centerPx, centerPy);
-                        }
-                    }
-                    return { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl };
-                }
-            } catch (error) {
-                log("DEBUG", `[LibreWXR] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
-            }
-            return null;
-        }));
-        const frameTiles = settled.filter(Boolean);
-        return frameTiles.length > 0
-            ? {
-                timestamp: new Date(ts).toISOString(),
-                timestampMs: ts,
-                mins: Math.round((ts - anchorMs) / 60000),
-                centerRateMmH,
-                tiles: frameTiles
-            }
-            : null;
-    });
+    // In US CONUS, seamlessly extend Hour 2 (+65/+75..+120 min) in parallel with IEM HRRR WMS frames
+    const lastSelectedLibreMin = Math.max(0, Math.round((selectedTs[selectedTs.length - 1] - anchorMs) / 60000));
+    const wantsUsHrrrExt = apiUrl === DEFAULT_LIBREWXR_URL
+        && isInsideUsConus(viewport.lat, viewport.lon)
+        && requestedFuture > lastSelectedLibreMin;
+    const hrrrExtPromise = wantsUsHrrrExt
+        ? fetchHrrrExtensionFrames({
+            anchorMs,
+            startAfterMin: lastSelectedLibreMin,
+            maxFutureMin: requestedFuture,
+            stepMin: Math.max(15, configuredStep),
+            viewport,
+            frameCache,
+            metadataCache,
+            log
+        }).catch((err) => {
+            log("DEBUG", `[LibreWXR+HRRR] Optional US 2h HRRR extension skipped: ${err.message}`);
+            return [];
+        })
+        : Promise.resolve([]);
 
-    const validFrames = frames.filter(Boolean);
-    if (validFrames.length === 0) {
+    const [frames, rawHrrrFrames] = await Promise.all([
+        mapWithConcurrency(selectedTs, 4, async (ts) => {
+            const entry = byTs.get(ts);
+            let centerRateMmH = null;
+            const settled = await Promise.all(tiles.map(async (tile) => {
+                const tileUrl = `${meta.host}${entry.path}/256/${tile.z}/${tile.x}/${tile.y}/${LIBREWXR_COLOR_SCHEME}/${LIBREWXR_TILE_OPTIONS}.png`;
+                const cacheKey = `librewxr|${tileUrl}`;
+                try {
+                    const proxiedUrl = await fetchCachedImageUrl({
+                        cacheKey,
+                        url: tileUrl,
+                        label: "LibreWXR Tile",
+                        frameCache,
+                        rateLimiter: librewxrLimiter,
+                        ttlMs: entry.isForecast ? 30 * 60 * 1000 : 60 * 60 * 1000
+                    });
+                    if (proxiedUrl) {
+                        if (tile.x === centerTileX && tile.y === centerTileY) {
+                            const token = proxiedUrl.split("/").pop();
+                            const cachedEntry = frameCache.getByToken(token);
+                            if (cachedEntry?.buffer) {
+                                centerRateMmH = sampleDbzPngMmH(cachedEntry.buffer, centerPx, centerPy);
+                            }
+                        }
+                        return { z: tile.z, x: tile.x, y: tile.y, tx: tile.tx, url: proxiedUrl };
+                    }
+                } catch (error) {
+                    log("DEBUG", `[LibreWXR] Tile failed (${tile.z}/${tile.x}/${tile.y}): ${error.message}`);
+                }
+                return null;
+            }));
+            const frameTiles = settled.filter(Boolean);
+            return frameTiles.length > 0
+                ? {
+                    timestamp: new Date(ts).toISOString(),
+                    timestampMs: ts,
+                    mins: Math.round((ts - anchorMs) / 60000),
+                    sourceKind: "tiles",
+                    pixelMode: "dbz-raw",
+                    isModelForecast: false,
+                    centerRateMmH,
+                    tiles: frameTiles
+                }
+                : null;
+        }),
+        hrrrExtPromise
+    ]);
+
+    const validLibreFrames = frames.filter(Boolean);
+    if (validLibreFrames.length === 0) {
         const err = new Error("All LibreWXR tile requests failed");
         err.errorCode = "NO_DATA";
         throw err;
     }
 
-    const futurePoints = validFrames
+    const lastLibreMin = validLibreFrames.reduce((m, f) => Math.max(m, f.mins), 0);
+    const hrrrFrames = Array.isArray(rawHrrrFrames)
+        ? rawHrrrFrames.filter(f => f && f.mins > lastLibreMin)
+        : [];
+    const extendedByHrrr = hrrrFrames.length > 0;
+    const combinedFrames = extendedByHrrr
+        ? [...validLibreFrames, ...hrrrFrames].sort((a, b) => a.timestampMs - b.timestampMs)
+        : validLibreFrames;
+
+    if (extendedByHrrr) {
+        log(
+            "DEBUG",
+            `[LibreWXR+HRRR] Extended US forecast with ${hrrrFrames.length} IEM HRRR frames (+${hrrrFrames[0].mins}..+${hrrrFrames[hrrrFrames.length - 1].mins} min).`
+        );
+    }
+
+    const rawFuturePoints = combinedFrames
         .filter(f => f.mins >= 0 && typeof f.centerRateMmH === "number")
         .map(f => ({ mins: f.mins, rateMmH: f.centerRateMmH, timestampMs: f.timestampMs }));
-    const radarAnalysis = futurePoints.length >= 2
-        ? buildRadarAnalysisFromTimeline(futurePoints, config.minPrecipitation ?? 0.1, config.showIfRainWithin ?? 120, { nowMs })
+    const timelinePoints = extendedByHrrr && rawFuturePoints.length >= 2
+        ? resampleTimelineTo15Min(rawFuturePoints, hrrrFrames[hrrrFrames.length - 1].mins, anchorMs)
+        : rawFuturePoints;
+    const radarAnalysis = timelinePoints.length >= 2
+        ? buildRadarAnalysisFromTimeline(
+            timelinePoints,
+            config.minPrecipitation ?? 0.1,
+            config.showIfRainWithin ?? 120,
+            extendedByHrrr ? { nowMs, slotMinutes: 15 } : { nowMs }
+        )
         : null;
 
-    return {
+    const payload = {
         renderMode: "tiles",
         tilePixelMode: "dbz-raw",
         tileZoom,
         maxZoom: LIBREWXR_MAX_ZOOM,
         radarAnalysis,
-        frames: validFrames.map(({ timestamp, mins, tiles: frameTiles }) => ({
-            timestamp,
-            mins,
-            tiles: frameTiles
-        }))
+        frames: combinedFrames.map((f) => (
+            f.sourceKind === "wms"
+                ? {
+                    timestamp: f.timestamp,
+                    mins: f.mins,
+                    sourceKind: "wms",
+                    pixelMode: f.pixelMode || "iem-n0q",
+                    isModelForecast: true,
+                    frameUrl: f.frameUrl
+                }
+                : {
+                    timestamp: f.timestamp,
+                    mins: f.mins,
+                    tiles: f.tiles
+                }
+        ))
     };
+
+    if (extendedByHrrr) {
+        payload.bbox3857 = viewport.bbox3857;
+        payload.extendedByHrrr = true;
+    }
+
+    return payload;
 }
 
 module.exports = {
@@ -228,6 +340,7 @@ module.exports = {
     isAvailable,
     getEffectiveApiUrl,
     sampleDbzPngMmH,
+    resampleTimelineTo15Min,
     buildRadarAnalysisFromTimeline,
     fetchData
 };
