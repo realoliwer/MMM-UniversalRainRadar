@@ -4,6 +4,7 @@
     const DEFAULT_MAP_TILE_URL = "https://tile.openstreetmap.de/{z}/{x}/{y}.png";
     const MAX_CANVAS_DIM = 180;
     const MAX_IMAGE_CANVAS_DIM = 220;
+    const OVERSCAN_PAD = 14;
     const MOTION_GRID_DIM = 48;
     const MAX_CSS_DIM = 4096;
     const MAX_TILES = 100;
@@ -920,7 +921,7 @@
     function renderNumericAdvectedField(renderer, ctx, opts) {
         const {
             gridA, gridB, bA, bB, rows, cols, isMorphed, idxA, frac,
-            pCol = null, pRow = null, normalizeEdges = false, canvasResized = false
+            pCol = null, pRow = null, padX = 0, padY = 0, normalizeEdges = false, canvasResized = false
         } = opts;
         const w = renderer.canvasWidth;
         const h = renderer.canvasHeight;
@@ -954,16 +955,16 @@
         if (bA) {
             const sX = isMorphed ? shiftAx : 0;
             const sY = isMorphed ? shiftAy : 0;
-            activeMinCol = Math.min(activeMinCol, bA.minCol - 1 - sX);
-            activeMaxCol = Math.max(activeMaxCol, bA.maxCol + 1 - sX);
-            activeMinRow = Math.min(activeMinRow, bA.minRow - 1 - sY);
-            activeMaxRow = Math.max(activeMaxRow, bA.maxRow + 1 - sY);
+            activeMinCol = Math.min(activeMinCol, (normalizeEdges && bA.minCol === 0) ? 0 : bA.minCol - 1 - sX);
+            activeMaxCol = Math.max(activeMaxCol, (normalizeEdges && bA.maxCol === maxCol) ? maxCol : bA.maxCol + 1 - sX);
+            activeMinRow = Math.min(activeMinRow, (normalizeEdges && bA.minRow === 0) ? 0 : bA.minRow - 1 - sY);
+            activeMaxRow = Math.max(activeMaxRow, (normalizeEdges && bA.maxRow === maxRow) ? maxRow : bA.maxRow + 1 - sY);
         }
         if (bB) {
-            activeMinCol = Math.min(activeMinCol, bB.minCol - 1 - shiftBx);
-            activeMaxCol = Math.max(activeMaxCol, bB.maxCol + 1 - shiftBx);
-            activeMinRow = Math.min(activeMinRow, bB.minRow - 1 - shiftBy);
-            activeMaxRow = Math.max(activeMaxRow, bB.maxRow + 1 - shiftBy);
+            activeMinCol = Math.min(activeMinCol, (normalizeEdges && bB.minCol === 0) ? 0 : bB.minCol - 1 - shiftBx);
+            activeMaxCol = Math.max(activeMaxCol, (normalizeEdges && bB.maxCol === maxCol) ? maxCol : bB.maxCol + 1 - shiftBx);
+            activeMinRow = Math.min(activeMinRow, (normalizeEdges && bB.minRow === 0) ? 0 : bB.minRow - 1 - shiftBy);
+            activeMaxRow = Math.max(activeMaxRow, (normalizeEdges && bB.maxRow === maxRow) ? maxRow : bB.maxRow + 1 - shiftBy);
         }
 
         let dirtyMinX = w;
@@ -974,33 +975,38 @@
 
         for (let py = 0; py < h; py++) {
             const rowBase = py * w;
-            const inY = isProjected || (py >= activeMinRow && py <= activeMaxRow);
+            const fixedRow = py + padY;
+            const inY = isProjected || (fixedRow >= activeMinRow && fixedRow <= activeMaxRow);
             for (let px = 0; px < w; px++) {
                 const i = rowBase + px;
-                const col = isProjected ? pCol[i] : px;
-                const row = isProjected ? pRow[i] : py;
+                const col = isProjected ? pCol[i] : (px + padX);
+                const row = isProjected ? pRow[i] : fixedRow;
                 let rate = 0;
 
                 if (inY && col >= activeMinCol && col <= activeMaxCol && (!isProjected || (row >= activeMinRow && row <= activeMaxRow))) {
                     if (isMorphed) {
                         const ca = col + shiftAx;
                         const ra = row + shiftAy;
-                        const inA = ca >= 0 && ra >= 0 && ca <= maxCol && ra <= maxRow;
-                        const va = (inA && bA && gridA) ? sampleGridBilinear(gridA, cols, maxCol, maxRow, ca, ra) : 0;
-
                         const cb = col + shiftBx;
                         const rb = row + shiftBy;
-                        const inB = cb >= 0 && rb >= 0 && cb <= maxCol && rb <= maxRow;
-                        const vb = (inB && bB && gridB) ? sampleGridBilinear(gridB, cols, maxCol, maxRow, cb, rb) : 0;
-
                         if (normalizeEdges) {
-                            const wSum = (inA ? invFrac : 0) + (inB ? frac : 0);
-                            rate = wSum > 0 ? (invFrac * va + frac * vb) / wSum : 0;
+                            // Overscan halo supplies real off-viewport clouds; edge clamp prevents any corner/border cutout
+                            const caC = ca < 0 ? 0 : (ca > maxCol ? maxCol : ca);
+                            const raC = ra < 0 ? 0 : (ra > maxRow ? maxRow : ra);
+                            const cbC = cb < 0 ? 0 : (cb > maxCol ? maxCol : cb);
+                            const rbC = rb < 0 ? 0 : (rb > maxRow ? maxRow : rb);
+                            const va = (bA && gridA) ? sampleGridBilinear(gridA, cols, maxCol, maxRow, caC, raC) : 0;
+                            const vb = (bB && gridB) ? sampleGridBilinear(gridB, cols, maxCol, maxRow, cbC, rbC) : 0;
+                            rate = invFrac * va + frac * vb;
                         } else {
+                            const inA = ca >= 0 && ra >= 0 && ca <= maxCol && ra <= maxRow;
+                            const va = (inA && bA && gridA) ? sampleGridBilinear(gridA, cols, maxCol, maxRow, ca, ra) : 0;
+                            const inB = cb >= 0 && rb >= 0 && cb <= maxCol && rb <= maxRow;
+                            const vb = (inB && bB && gridB) ? sampleGridBilinear(gridB, cols, maxCol, maxRow, cb, rb) : 0;
                             rate = invFrac * va + frac * vb;
                         }
                     } else if (!isProjected) {
-                        rate = gridA ? gridA[i] : 0;
+                        rate = gridA ? gridA[row * cols + col] : 0;
                     } else if (gridA && col >= 0 && row >= 0 && col <= maxCol && row <= maxRow) {
                         rate = sampleGridBilinear(gridA, cols, maxCol, maxRow, col, row);
                     }
@@ -1302,6 +1308,9 @@
             this.colorLut32 = new Uint32Array(this.colorLut.buffer, this.colorLut.byteOffset, LUT_SIZE);
             this.canvasWidth = 0;
             this.canvasHeight = 0;
+            this.gridPad = 0;
+            this.gridWidth = 0;
+            this.gridHeight = 0;
             this.cssWidth = 350;
             this.cssHeight = 350;
             this.viewportBbox3857 = null;
@@ -1335,6 +1344,9 @@
             this.cssHeight = cssH;
             this.canvasWidth = canvasW;
             this.canvasHeight = canvasH;
+            this.gridPad = OVERSCAN_PAD;
+            this.gridWidth = canvasW + 2 * OVERSCAN_PAD;
+            this.gridHeight = canvasH + 2 * OVERSCAN_PAD;
             this.viewportBbox3857 = computeViewportMercatorBbox(this.config, cssW, cssH);
 
             if (!sameCanvasDims) {
@@ -1440,9 +1452,12 @@
                 this.scratchCanvas = off;
                 this.scratchCtx = ctx;
             }
-            if (off.width !== this.canvasWidth || off.height !== this.canvasHeight) {
-                off.width = this.canvasWidth;
-                off.height = this.canvasHeight;
+            const pad = this.gridPad || 0;
+            const gw = this.canvasWidth + 2 * pad;
+            const gh = this.canvasHeight + 2 * pad;
+            if (off.width !== gw || off.height !== gh) {
+                off.width = gw;
+                off.height = gh;
             } else if (typeof ctx.clearRect === "function") {
                 ctx.clearRect(0, 0, off.width, off.height);
             }
@@ -1459,7 +1474,7 @@
             if (frameKind === "wms") {
                 if (!frame.img) return;
                 const rect = this.computeWmsDrawRect();
-                ctx.drawImage(frame.img, rect.dx, rect.dy, rect.dw, rect.dh);
+                ctx.drawImage(frame.img, rect.dx + pad, rect.dy + pad, rect.dw, rect.dh);
             } else {
                 const loadedTiles = frame.loadedTiles;
                 if (!loadedTiles || loadedTiles.length === 0) return;
@@ -1473,8 +1488,8 @@
                     const tx = Number.isFinite(item.tx) ? item.tx : item.x;
                     const leftCss = (this.cssWidth / 2) + (tx - centerTileX) * scaledTileCss;
                     const topCss = (this.cssHeight / 2) + (item.y - centerTileY) * scaledTileCss;
-                    const dx = leftCss * ratioX;
-                    const dy = topCss * ratioY;
+                    const dx = leftCss * ratioX + pad;
+                    const dy = topCss * ratioY + pad;
                     const dw = scaledTileCss * ratioX + (isNumeric ? 0.25 : 0.75);
                     const dh = scaledTileCss * ratioY + (isNumeric ? 0.25 : 0.75);
                     ctx.drawImage(item.img, dx, dy, dw, dh);
@@ -1489,6 +1504,9 @@
 
             try {
                 const imgData = ctx.getImageData(0, 0, off.width, off.height);
+                frame.gridW = off.width;
+                frame.gridH = off.height;
+                frame.gridPad = pad;
                 if (isNumeric) {
                     const rawGrid = isYr
                         ? decodeYrImageDataToMmH(imgData)
@@ -1550,9 +1568,7 @@
          * and blends it with early HRRR model frames so clouds never abruptly vanish at NOW or +60m.
          */
         applyRadarToModelBlend() {
-            const w = this.canvasWidth;
-            const h = this.canvasHeight;
-            if (w <= 0 || h <= 0 || this.radarFrames.length < 2) return false;
+            if (this.radarFrames.length < 2) return false;
 
             let lastRadarIdx = -1;
             let hasModelFrames = false;
@@ -1567,6 +1583,9 @@
             if (lastRadarIdx < 0 || !hasModelFrames) return false;
 
             const anchor = this.radarFrames[lastRadarIdx];
+            const w = anchor.gridW || this.gridWidth || this.canvasWidth;
+            const h = anchor.gridH || this.gridHeight || this.canvasHeight;
+            if (w <= 0 || h <= 0) return false;
             // Estimate cloud velocity (pixels per minute) from the radar transition leading into the anchor
             let vxPerMin = 0;
             let vyPerMin = 0;
@@ -1672,8 +1691,10 @@
                 this.motionVectors = [];
                 return;
             }
-            const scaleX = this.canvasWidth / MOTION_GRID_DIM;
-            const scaleY = this.canvasHeight / MOTION_GRID_DIM;
+            const refW = this.gridWidth || this.canvasWidth;
+            const refH = this.gridHeight || this.canvasHeight;
+            const scaleX = refW / MOTION_GRID_DIM;
+            const scaleY = refH / MOTION_GRID_DIM;
             const half = Math.floor(MOTION_GRID_DIM / 2);
             const rawGlobal = [];
             const rawQuads = isNumeric ? null : [[], [], [], []];
@@ -1849,13 +1870,18 @@
 
         renderNumericAdvected(ctx, frameA, frameB, idxA, idxB, frac) {
             const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.numericGrid);
+            const gw = frameA.gridW || this.canvasWidth;
+            const gh = frameA.gridH || this.canvasHeight;
+            const pad = Number.isFinite(frameA.gridPad) ? frameA.gridPad : 0;
             renderNumericAdvectedField(this, ctx, {
                 gridA: frameA.numericGrid,
                 gridB: frameB.numericGrid,
                 bA: frameA.gridBounds,
                 bB: isMorphed ? frameB.gridBounds : null,
-                rows: this.canvasHeight,
-                cols: this.canvasWidth,
+                rows: gh,
+                cols: gw,
+                padX: pad,
+                padY: pad,
                 isMorphed,
                 idxA,
                 frac,
@@ -1866,6 +1892,9 @@
         renderRgbaAdvected(ctx, frameA, frameB, idxA, idxB, frac) {
             const w = this.canvasWidth;
             const h = this.canvasHeight;
+            const gw = frameA.gridW || w;
+            const gh = frameA.gridH || h;
+            const pad = Number.isFinite(frameA.gridPad) ? frameA.gridPad : 0;
             const isMorphed = Boolean(this.config.smoothAnimation) && frac > 0.002 && idxA !== idxB && Boolean(frameB.premul);
             const bA = frameA.pixelBounds;
             const bB = isMorphed ? frameB.pixelBounds : null;
@@ -1893,30 +1922,30 @@
             const blendT = (maxShiftX < 0.75 && maxShiftY < 0.75) ? smoothstep(0, 1, frac) : frac;
             const invBlendT = 1 - blendT;
             const invFrac = 1 - frac;
-            const maxX = w - 1;
-            const maxY = h - 1;
-            const invW = 1 / Math.max(1, maxX);
-            const invH = 1 / Math.max(1, maxY);
+            const maxX = gw - 1;
+            const maxY = gh - 1;
+            const invW = 1 / Math.max(1, w - 1);
+            const invH = 1 / Math.max(1, h - 1);
 
-            let minX = w;
+            let minX = gw;
             let maxXActive = -1;
-            let minY = h;
+            let minY = gh;
             let maxYActive = -1;
             if (bA) {
                 const padX = isMorphed ? Math.ceil(frac * maxShiftX) + 2 : 1;
                 const padY = isMorphed ? Math.ceil(frac * maxShiftY) + 2 : 1;
-                minX = Math.min(minX, bA.minX - padX);
-                maxXActive = Math.max(maxXActive, bA.maxX + padX);
-                minY = Math.min(minY, bA.minY - padY);
-                maxYActive = Math.max(maxYActive, bA.maxY + padY);
+                minX = Math.min(minX, bA.minX === 0 ? 0 : bA.minX - padX);
+                maxXActive = Math.max(maxXActive, bA.maxX === maxX ? maxX : bA.maxX + padX);
+                minY = Math.min(minY, bA.minY === 0 ? 0 : bA.minY - padY);
+                maxYActive = Math.max(maxYActive, bA.maxY === maxY ? maxY : bA.maxY + padY);
             }
             if (bB) {
                 const padX = Math.ceil(invFrac * maxShiftX) + 2;
                 const padY = Math.ceil(invFrac * maxShiftY) + 2;
-                minX = Math.min(minX, bB.minX - padX);
-                maxXActive = Math.max(maxXActive, bB.maxX + padX);
-                minY = Math.min(minY, bB.minY - padY);
-                maxYActive = Math.max(maxYActive, bB.maxY + padY);
+                minX = Math.min(minX, bB.minX === 0 ? 0 : bB.minX - padX);
+                maxXActive = Math.max(maxXActive, bB.maxX === maxX ? maxX : bB.maxX + padX);
+                minY = Math.min(minY, bB.minY === 0 ? 0 : bB.minY - padY);
+                maxYActive = Math.max(maxYActive, bB.maxY === maxY ? maxY : bB.maxY + padY);
             }
 
             let dirtyMinX = w;
@@ -1928,7 +1957,8 @@
 
             for (let py = 0; py < h; py++) {
                 const rowBase = py * w;
-                const inY = py >= minY && py <= maxYActive;
+                const gy = py + pad;
+                const inY = gy >= minY && gy <= maxYActive;
                 const uy = py * invH;
                 const dxTop = q00.dx + (q01.dx - q00.dx) * uy;
                 const dxBot = q10.dx + (q11.dx - q10.dx) * uy;
@@ -1936,39 +1966,36 @@
                 const dyBot = q10.dy + (q11.dy - q10.dy) * uy;
                 for (let px = 0; px < w; px++) {
                     const outOff = (rowBase + px) * 4;
+                    const gx = px + pad;
                     acc.pr = 0;
                     acc.pg = 0;
                     acc.pb = 0;
                     acc.pa = 0;
 
-                    if (inY && px >= minX && px <= maxXActive) {
+                    if (inY && gx >= minX && gx <= maxXActive) {
                         if (isMorphed) {
                             const ux = px * invW;
                             const localDx = dxTop + (dxBot - dxTop) * ux;
                             const localDy = dyTop + (dyBot - dyTop) * ux;
-                            const xa = px - frac * localDx;
-                            const ya = py - frac * localDy;
-                            const inA = xa >= 0 && ya >= 0 && xa <= maxX && ya <= maxY;
-                            if (inA && bA && pA) addPremulBilinearSample(pA, w, maxX, maxY, xa, ya, invBlendT, acc);
+                            const xa = gx - frac * localDx;
+                            const ya = gy - frac * localDy;
+                            const xaC = xa < 0 ? 0 : (xa > maxX ? maxX : xa);
+                            const yaC = ya < 0 ? 0 : (ya > maxY ? maxY : ya);
+                            if (bA && pA) addPremulBilinearSample(pA, gw, maxX, maxY, xaC, yaC, invBlendT, acc);
 
-                            const xb = px + invFrac * localDx;
-                            const yb = py + invFrac * localDy;
-                            const inB = xb >= 0 && yb >= 0 && xb <= maxX && yb <= maxY;
-                            if (inB && bB && pB) addPremulBilinearSample(pB, w, maxX, maxY, xb, yb, blendT, acc);
-
-                            const wSum = (inA ? invBlendT : 0) + (inB ? blendT : 0);
-                            if (wSum > 0 && wSum < 0.999) {
-                                const invWSum = 1 / wSum;
-                                acc.pr *= invWSum;
-                                acc.pg *= invWSum;
-                                acc.pb *= invWSum;
-                                acc.pa *= invWSum;
+                            const xb = gx + invFrac * localDx;
+                            const yb = gy + invFrac * localDy;
+                            const xbC = xb < 0 ? 0 : (xb > maxX ? maxX : xb);
+                            const ybC = yb < 0 ? 0 : (yb > maxY ? maxY : yb);
+                            if (bB && pB) addPremulBilinearSample(pB, gw, maxX, maxY, xbC, ybC, blendT, acc);
+                        } else if (pA) {
+                            const srcOff = (gy * gw + gx) * 4;
+                            if (pA[srcOff + 3] > 1) {
+                                acc.pr = pA[srcOff];
+                                acc.pg = pA[srcOff + 1];
+                                acc.pb = pA[srcOff + 2];
+                                acc.pa = pA[srcOff + 3];
                             }
-                        } else if (pA && pA[outOff + 3] > 1) {
-                            acc.pr = pA[outOff];
-                            acc.pg = pA[outOff + 1];
-                            acc.pb = pA[outOff + 2];
-                            acc.pa = pA[outOff + 3];
                         }
                     }
 

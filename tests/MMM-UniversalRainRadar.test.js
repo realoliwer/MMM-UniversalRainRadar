@@ -803,5 +803,33 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         assert.ok(Math.abs(hybridRenderer.radarFrames[2].numericGrid[cIdx] - 4.0) < 0.05, "+75m HRRR must blend 40% LibreWXR +60m");
         assert.ok(Math.abs(hybridRenderer.radarFrames[3].numericGrid[cIdx] - 1.5) < 0.05, "+90m HRRR must blend 15% LibreWXR +60m");
         assert.equal(hybridRenderer.radarFrames[4].numericGrid[cIdx], 0, "+105m HRRR must converge to 100% HRRR");
+
+        // 4) Diagonal advection morphing must never leave black corner cutouts at (0, h-1) or (w-1, 0)
+        const edgeW = 24, edgeH = 24;
+        const fullWet = new Float32Array(edgeW * edgeH).fill(8.0);
+        const fullBounds = { minCol: 0, maxCol: edgeW - 1, minRow: 0, maxRow: edgeH - 1 };
+        const edgeImg = { width: edgeW, height: edgeH, data: new Uint8ClampedArray(edgeW * edgeH * 4) };
+        const edgeCtx = {
+            createImageData: () => edgeImg,
+            putImageData: () => {},
+            clearRect: () => {}
+        };
+        const edgeCanvas = { width: edgeW, height: edgeH, getContext: () => edgeCtx };
+        const edgeR = new rendererLib.RadarImageRenderer({ smoothAnimation: true, darkMode: true, radarOpacity: 0.8 });
+        edgeR.canvasWidth = edgeW;
+        edgeR.canvasHeight = edgeH;
+        edgeR.tilePixelMode = "dbz-raw";
+        edgeR.imageData = edgeImg;
+        edgeR.imageData32 = new Uint32Array(edgeImg.data.buffer);
+        edgeR.radarFrames = [
+            { mins: 0, time: new Date(0), numericGrid: fullWet, gridBounds: fullBounds, gridW: edgeW, gridH: edgeH, gridPad: 0 },
+            { mins: 10, time: new Date(600000), numericGrid: fullWet, gridBounds: fullBounds, gridW: edgeW, gridH: edgeH, gridPad: 0 }
+        ];
+        edgeR.motionVectors = [{ dx: -10, dy: -10 }];
+        edgeR.renderAtProgress(0.5, edgeCanvas);
+        const alphaAt = (x, y) => edgeImg.data[(y * edgeW + x) * 4 + 3];
+        assert.ok(alphaAt(0, edgeH - 1) > 100, "Bottom-left corner must remain wet during diagonal advection");
+        assert.ok(alphaAt(edgeW - 1, 0) > 100, "Top-right corner must remain wet during diagonal advection");
+        assert.ok(alphaAt(0, 0) > 100 && alphaAt(edgeW - 1, edgeH - 1) > 100, "All four corners must stay artifact-free");
     });
 });
