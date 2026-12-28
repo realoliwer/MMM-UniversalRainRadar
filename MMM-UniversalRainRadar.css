@@ -126,51 +126,11 @@
 .rainradar-location-label {
     font-weight: bold;
     color: #f1f5f9;
-    flex: 0 1 auto;
+    flex: 1 1 auto;
     min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-}
-
-.rainradar-alert-pill {
-    flex: 0 1 auto;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 1px 5px;
-    border-radius: 4px;
-    font-size: 10.5px;
-    font-weight: bold;
-    line-height: 1.25;
-    border: 1px solid transparent;
-    box-sizing: border-box;
-    overflow: hidden;
-}
-
-.rainradar-alert-pill.alert-severity-minor {
-    background: rgba(255, 235, 59, 0.18);
-    border-color: rgba(255, 235, 59, 0.55);
-    color: #ffee58;
-}
-
-.rainradar-alert-pill.alert-severity-moderate {
-    background: rgba(255, 152, 0, 0.22);
-    border-color: rgba(255, 152, 0, 0.65);
-    color: #ffb74d;
-}
-
-.rainradar-alert-pill.alert-severity-severe {
-    background: rgba(244, 67, 54, 0.26);
-    border-color: rgba(244, 67, 54, 0.72);
-    color: #ff7b7b;
-}
-
-.rainradar-alert-pill.alert-severity-extreme {
-    background: rgba(213, 0, 249, 0.26);
-    border-color: rgba(213, 0, 249, 0.75);
-    color: #ea80fc;
 }
 
 .rainradar-time-pill {
@@ -215,14 +175,14 @@
     text-overflow: ellipsis;
 }
 
-/* Compact docked severe weather alert strip outside the map (zero map occlusion) */
+/* Compact full-width docked severe weather alert strip above the cockpit (100% readable, zero map occlusion) */
 .rainradar-alert-bar {
     flex-shrink: 0;
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 3px 9px;
-    font-size: 11px;
+    padding: 2px 8px;
+    font-size: 10.5px;
     font-weight: bold;
     line-height: 1.3;
     font-family: Arial, sans-serif;
@@ -601,30 +561,6 @@
     color: #0284c7;
 }
 
-.rainradar-wrapper.rainradar-light .rainradar-alert-pill.alert-severity-minor {
-    background: #fef9c3;
-    border-color: #eab308;
-    color: #713f12;
-}
-
-.rainradar-wrapper.rainradar-light .rainradar-alert-pill.alert-severity-moderate {
-    background: #ffedd5;
-    border-color: #f97316;
-    color: #9a3412;
-}
-
-.rainradar-wrapper.rainradar-light .rainradar-alert-pill.alert-severity-severe {
-    background: #fee2e2;
-    border-color: #ef4444;
-    color: #991b1b;
-}
-
-.rainradar-wrapper.rainradar-light .rainradar-alert-pill.alert-severity-extreme {
-    background: #f3e8ff;
-    border-color: #a855f7;
-    color: #581c87;
-}
-
 .rainradar-wrapper.rainradar-light .rainradar-footer,
 .rainradar-wrapper.rainradar-light .rainradar-header-legend {
     background: #f8fafc;
@@ -891,11 +827,6 @@
         font-size: 10px;
     }
 
-    .rainradar-alert-pill {
-        font-size: 9.5px;
-        padding: 1px 4px;
-    }
-
     .rainradar-alert-bar {
         font-size: 10px;
         padding: 2px 6px;
@@ -1006,7 +937,6 @@
         font-size: 9.5px;
     }
 
-    .rainradar-alert-pill,
     .rainradar-alert-bar,
     .rainradar-alert-badge {
         font-size: 9px;

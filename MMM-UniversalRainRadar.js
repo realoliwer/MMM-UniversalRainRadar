@@ -735,16 +735,19 @@
             if (hasAlert) wrapper.classList.add("has-alert");
             if (this.radarError && this.config.showErrorStatus) wrapper.classList.add("has-error");
 
+            // Dock severe weather alert strip at full module width above the cockpit so long warnings stay 100% readable
+            const alertBar = el("div", "rainradar-alert-bar");
+            wrapper.appendChild(alertBar);
+            this.domRefs.alertBar = alertBar;
+
             if (showHeader) {
-                // Zero-Overlay Cockpit: all text, alerts, countdown, and optional inline top legend live cleanly above the map
+                // Zero-Overlay Cockpit: location, tabular-nums timestamp, countdown, and optional inline top legend live cleanly above the map
                 const cockpitEl = el("div", "rainradar-cockpit rainradar-time");
                 const row1 = el("div", "rainradar-cockpit-row1");
                 const loc = this.getLocationLabel();
                 const locEl = loc ? el("span", "rainradar-location-label", loc) : null;
-                const alertPill = el("div", "rainradar-alert-pill");
                 const timePill = el("span", "rainradar-time-pill");
                 if (locEl) row1.appendChild(locEl);
-                row1.appendChild(alertPill);
                 row1.appendChild(timePill);
 
                 const row2 = el("div", "rainradar-cockpit-row2");
@@ -765,7 +768,6 @@
                     cockpitRow1: row1,
                     cockpitRow2: row2,
                     locationEl: locEl,
-                    alertBar: alertPill,
                     timePill,
                     countdown: countdownEl,
                     errorInline: errorInlineEl,
@@ -780,9 +782,6 @@
                     wrapper.appendChild(topLegendBar);
                     this.domRefs.topLegendBar = topLegendBar;
                 }
-                const alertBar = el("div", "rainradar-alert-bar");
-                wrapper.appendChild(alertBar);
-                this.domRefs.alertBar = alertBar;
                 this.domRefs.time = null;
                 this.updateDockedAlertBar();
             }
@@ -1630,9 +1629,8 @@
             const row1 = this.domRefs.cockpitRow1;
             const row2 = this.domRefs.cockpitRow2;
             const hasLoc = Boolean(this.domRefs.locationEl);
-            const hasAlert = Boolean(this.domRefs.alertBar && this.domRefs.alertBar.style.display !== "none");
             const hasTime = Boolean(this.domRefs.timePill && this.domRefs.timePill.style.display !== "none");
-            const showRow1 = hasLoc || hasAlert || hasTime;
+            const showRow1 = hasLoc || hasTime;
             row1.style.display = showRow1 ? "flex" : "none";
 
             const hasCd = Boolean(this.domRefs.countdown && this.domRefs.countdown.style.display !== "none");
