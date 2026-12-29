@@ -2,6 +2,14 @@
 
 All notable changes to `MMM-UniversalRainRadar` are documented in this file.
 
+## [1.0.2] - 2026-12-29
+
+### Fixed & Improved
+- Addressed all automated MagicMirror² 3rd-party module check suggestions (Issue #1):
+  - Replaced ASCII control-character regular expressions in `lib/analysis.js` and `node_helper.js` with a shared `stripControlChars()` helper (zero `no-control-regex` warnings even with ESLint `--no-inline-config`, zero inline `eslint-disable` comments remaining).
+  - Added `.github/dependabot.yaml` for monthly `github-actions` and `npm` update checks.
+  - Added a dedicated `## Update` section and standardized `## Configuration` examples with copy-pasteable trailing commas in `README.md`.
+
 ## [1.0.1] - 2026-12-28
 
 ### Improved & Fixed

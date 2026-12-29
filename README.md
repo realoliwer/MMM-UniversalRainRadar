@@ -31,7 +31,7 @@ Based on [MMM-RainRadarDWD](https://github.com/realoliwer/MMM-RainRadarDWD), it 
 
 ---
 
-## Supported Providers (v1.0.1)
+## Supported Providers (v1.0.2)
 
 | Provider ID | Agency / Service | Auto-Routed Region | Map Forecast Horizon | Notes |
 |---|---|---|---|---|
@@ -62,7 +62,20 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
 
 ---
 
-## Quick Configuration
+## Update
+
+To update the module to the latest version, pull the latest changes in your module folder and restart MagicMirror²:
+
+```bash
+cd ~/MagicMirror/modules/MMM-UniversalRainRadar
+git pull
+```
+
+---
+
+## Configuration
+
+Add the module entry to the `modules` array in your `config/config.js` file. All parameters except `lat` and `lon` are optional and fall back to defaults.
 
 ### Minimal Configuration (Automatic Provider Selection)
 
@@ -74,7 +87,7 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
         lat: 53.5511,
         lon: 9.9937
     }
-}
+},
 ```
 
 ### Selecting a Provider Explicitly & Showing Always
@@ -94,7 +107,7 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
         legendPosition: "top",
         language: "auto"
     }
-}
+},
 ```
 
 ### Minimalist / Headerless Radar-Only Mode
@@ -113,7 +126,7 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
         showLegend: false,
         showAlerts: false
     }
-}
+},
 ```
 
 ### Compact Chart-Only Mode (Without Map)
@@ -130,7 +143,7 @@ No `npm install` is required to run the module (runtime `dependencies` is comple
         locationLabel: "Tokyo",
         width: "260px"
     }
-}
+},
 ```
 
 ---

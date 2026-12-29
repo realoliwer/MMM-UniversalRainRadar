@@ -16,7 +16,8 @@ const {
     parseFiniteNumber,
     computeViewportSpec,
     isInsideUsConus,
-    sanitizeHttpsUrl
+    sanitizeHttpsUrl,
+    stripControlChars
 } = require("./providers/base.js");
 const { fetchOpenMeteoForecast } = require("./providers/openMeteo.js");
 const { fetchExternalAlert, resolveAlertSource } = require("./providers/alerts.js");
@@ -34,8 +35,7 @@ const MAX_INSTANCES = 64;
 const FRAME_ROUTE_PREFIX = "/MMM-UniversalRainRadar/frame";
 
 function sanitizeLogValue(value, maxLen = 80) {
-    return String(value ?? "")
-        .replace(/[\x00-\x1f\x7f]+/g, " ") // eslint-disable-line no-control-regex
+    return stripControlChars(value)
         .trim()
         .slice(0, maxLen);
 }
