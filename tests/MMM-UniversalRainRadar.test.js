@@ -1017,4 +1017,54 @@ describe("MMM-UniversalRainRadar.js, radarRenderer.js, schema & translations", (
         const snowLutBlue = snowRenderer.colorLut[512 * 4 + 2]; // blue channel mid-intensity for snow
         assert.ok(snowLutBlue > 200 && snowRenderer.colorLut[512 * 4 + 1] !== rainLutByte, "Snow LUT must shift radar clouds to blue tones");
     });
+
+    it("resolves local frame URLs with MagicMirror basePath and rejects unsafe basePath values", () => {
+        const token = "0123456789abcdef01234567";
+        const rawUrl = `/MMM-UniversalRainRadar/frame/${token}`;
+
+        const loadRendererInContext = (extraGlobals = {}) => {
+            const ctx = vm.createContext({
+                console,
+                Math,
+                Date,
+                Number,
+                Array,
+                Object,
+                Map,
+                Set,
+                Float32Array,
+                Uint8Array,
+                Uint8ClampedArray,
+                Uint32Array,
+                Int32Array,
+                ...extraGlobals
+            });
+            ctx.globalThis = ctx;
+            vm.runInContext(rendererSource, ctx);
+            return ctx.MMMUniversalRainRadar;
+        };
+
+        // Default root basePath
+        const rootLib = loadRendererInContext();
+        assert.equal(rootLib.sanitizeLocalFrameUrl(rawUrl), rawUrl);
+        assert.equal(rootLib.sanitizeLocalFrameUrl(`MMM-UniversalRainRadar/frame/${token}`), rawUrl);
+        assert.equal(rootLib.sanitizeLocalFrameUrl("https://evil.example/frame.png"), null);
+
+        // Explicit MagicMirror config.basePath (with and without trailing slash)
+        const subSlashLib = loadRendererInContext({ config: { basePath: "/mirror/" } });
+        assert.equal(subSlashLib.sanitizeLocalFrameUrl(rawUrl), `/mirror/MMM-UniversalRainRadar/frame/${token}`);
+
+        const subNoSlashLib = loadRendererInContext({ config: { basePath: "/home/mm" } });
+        assert.equal(subNoSlashLib.sanitizeLocalFrameUrl(rawUrl), `/home/mm/MMM-UniversalRainRadar/frame/${token}`);
+
+        // Fallback to location.pathname when config.basePath is absent
+        const locLib = loadRendererInContext({ location: { pathname: "/magicmirror/index.html" } });
+        assert.equal(locLib.sanitizeLocalFrameUrl(rawUrl), `/magicmirror/MMM-UniversalRainRadar/frame/${token}`);
+
+        // Unsafe basePath values must fall back safely to "/"
+        for (const badBase of ["//evil.com/", "https://evil.com/", "/../secret/", "/mirror?x=1", "/mirror#frag"]) {
+            const badLib = loadRendererInContext({ config: { basePath: badBase } });
+            assert.equal(badLib.sanitizeLocalFrameUrl(rawUrl), rawUrl, `Unsafe basePath '${badBase}' must fall back to '/'`);
+        }
+    });
 });

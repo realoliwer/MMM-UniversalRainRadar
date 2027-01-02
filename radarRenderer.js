@@ -226,13 +226,38 @@
         return DEFAULT_MAP_TILE_URL;
     }
 
+    function normalizeBasePath(raw) {
+        if (typeof raw !== "string") return null;
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        if (trimmed === "/") return "/";
+        if (!trimmed.startsWith("/")) return null;
+        const normalized = trimmed.endsWith("/") ? trimmed : `${trimmed}/`;
+        if (!/^\/(?:[A-Za-z0-9._-]+\/)*$/.test(normalized)) return null;
+        if (normalized.includes("/../") || normalized.includes("/./")) return null;
+        return normalized;
+    }
+
+    function resolveBasePath() {
+        const cfgBase = typeof globalThis !== "undefined"
+            && globalThis.config
+            && typeof globalThis.config.basePath === "string"
+            ? normalizeBasePath(globalThis.config.basePath)
+            : null;
+        if (cfgBase) return cfgBase;
+
+        const locPath = typeof location !== "undefined" && typeof location.pathname === "string"
+            ? normalizeBasePath(location.pathname.replace(/[^/]*$/, ""))
+            : null;
+        return locPath || "/";
+    }
+
     function sanitizeLocalFrameUrl(url) {
         if (typeof url !== "string") return null;
         const trimmed = url.trim();
-        if (/^\/MMM-UniversalRainRadar\/frame\/[a-f0-9]{24}$/.test(trimmed)) {
-            return trimmed;
-        }
-        return null;
+        const match = /^\/?MMM-UniversalRainRadar\/frame\/([a-f0-9]{24})$/.exec(trimmed);
+        if (!match) return null;
+        return `${resolveBasePath()}MMM-UniversalRainRadar/frame/${match[1]}`;
     }
 
     function computeViewportMercatorBbox(config, cssW, cssH) {
